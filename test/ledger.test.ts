@@ -588,9 +588,10 @@ export function parseResult(o) { return { status: "done", summary: o.trim(), art
   const id = rt.jobStore.dispatch(u, "p");
   const r = await createWaitTool(rt).handler({ jobIds: [id], timeoutMs: 10_000 });
   const results = r.structuredContent!.results as Record<string, unknown>[];
-  expect(results).toEqual([
+  expect(results).toMatchObject([
     { jobId: id, adapter: "echo", kind: "default", status: "done", summary: "hello result", artifacts: ["/a.png"] },
   ]);
+  expect(typeof results[0]!.logPath).toBe("string");
   expect(results[0]).not.toHaveProperty("raw");
   expect(r.content[0]!.text).toContain("hello result");
   expect(r.content[0]!.text).toContain("echo/default");

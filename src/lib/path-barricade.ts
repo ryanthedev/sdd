@@ -1,32 +1,162 @@
 /**
- * Shared path-traversal barricade for optional `--add-dir` arguments across
- * agent adapters. Mirrors the containment semantics in `_agy-vision.ts` and
- * `image-contract.ts`:
- *   - Absent (`undefined`) → returns `undefined`.
- *   - Non-string or empty string → throws `TypeError` before spawn.
- *   - Already-absolute path → explicit caller target, returned as-is.
+ * Shared path-traversal barricade for optional `--add-dir` and output/input
+ * path arguments across adapters:
+ *   - Non-string, empty, leading `-` (option injection), or control characters
+ *     → throws `TypeError` before spawn.
+ *   - Sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`,
+ *     `~/.config/sdd`) → rejected even for absolute paths (after symlink
+ *     resolution).
  *   - Relative path → resolved against `opts.cwd` (or `process.cwd()`);
- *     escaping via `..` throws `TypeError` before spawn.
+ *     escaping via `..` OR via symlinks inside `cwd` throws `TypeError`.
  */
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DispatchOpts } from "../types.ts";
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+const MAX_SYMLINK_HOPS = 16;
+
+/**
+ * Resolve symlinks on `target` — including dangling symlinks pointing to a
+ * not-yet-existing file — so a symlink inside `cwd` targeting an outside path
+ * cannot bypass containment. Walks existing ancestors when the leaf doesn't
+ * exist yet, resolving any intermediate symlink components along the way.
+ */
+export function realpathOrNearest(target: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) {
+    throw new TypeError(`path-barricade: too many symlink hops resolving ${target}`);
+  }
+  const abs = resolve(target);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Check if `abs` itself is a dangling symlink (lstat succeeds while realpath fails).
+    try {
+      const lst = lstatSync(abs);
+      if (lst.isSymbolicLink()) {
+        const linkTarget = readlinkSync(abs);
+        const resolvedLink = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(abs), linkTarget);
+        return realpathOrNearest(resolvedLink, hops + 1);
+      }
+    } catch {
+      // Truly does not exist yet — walk up to nearest existing ancestor.
+    }
+
+    const parts: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      parts.unshift(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+      cur = parent;
+      let lst: ReturnType<typeof lstatSync> | undefined;
+      try {
+        lst = lstatSync(cur);
+      } catch {
+        lst = undefined;
+      }
+      if (lst) {
+        if (lst.isSymbolicLink()) {
+          const linkTarget = readlinkSync(cur);
+          const resolvedLink = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cur), linkTarget);
+          return realpathOrNearest(join(resolvedLink, ...parts), hops + 1);
+        }
+        if (existsSync(cur)) {
+          try {
+            return join(realpathSync(cur), ...parts);
+          } catch {
+            return abs;
+          }
+        }
+      }
+    }
+  }
+}
+
+function sensitiveDirs(): string[] {
+  const dirs: string[] = [];
+  const home = homedir();
+  if (home) {
+    dirs.push(
+      join(home, ".ssh"),
+      join(home, ".aws"),
+      join(home, ".gnupg"),
+      join(home, ".config", "sdd"),
+    );
+  }
+  const xdgConfig = process.env.XDG_CONFIG_HOME;
+  if (typeof xdgConfig === "string" && xdgConfig.length > 0) {
+    dirs.push(join(xdgConfig, "sdd"));
+  }
+  return dirs.map((d) => realpathOrNearest(d));
+}
+
+/** Reject paths pointing into high-value credential directories. */
+export function assertNotSensitivePath(adapterName: string, targetPath: string, label: string): void {
+  const canon = realpathOrNearest(targetPath);
+  for (const dir of sensitiveDirs()) {
+    if (canon === dir || canon.startsWith(`${dir}${sep}`)) {
+      throw new TypeError(
+        `${adapterName}: ${label} targets a protected credential directory: ${targetPath}`,
+      );
+    }
+  }
+}
+
+/**
+ * Validate and resolve a path option (`addDir`, `outputPath`, etc.) with
+ * option-injection, control-char, sensitive-dir, and symlink-aware `cwd`
+ * containment checks.
+ */
+export function resolveContainedPath(
+  adapterName: string,
+  raw: unknown,
+  cwd: string | undefined,
+  label: string,
+): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new TypeError(`${adapterName}: ${label} must be a non-empty string if provided, got: ${JSON.stringify(raw)}`);
+  }
+  if (raw.startsWith("-")) {
+    throw new TypeError(`${adapterName}: ${label} must not start with '-' (option-injection risk), got: ${raw.slice(0, 80)}`);
+  }
+  if (hasControlChar(raw)) {
+    throw new TypeError(`${adapterName}: ${label} must not contain control characters`);
+  }
+  if (isAbsolute(raw)) {
+    if (raw.includes(`${sep}..${sep}`) || raw.endsWith(`${sep}..`)) {
+      throw new TypeError(`${adapterName}: ${label} must not contain '..' segments in an absolute path: ${raw}`);
+    }
+    assertNotSensitivePath(adapterName, raw, label);
+    return raw;
+  }
+
+  const base = typeof cwd === "string" && cwd.length > 0 ? resolve(cwd) : process.cwd();
+  const resolved = resolve(base, raw);
+  const realBase = realpathOrNearest(base);
+  const realTarget = realpathOrNearest(resolved);
+  const rel = relative(realBase, realTarget);
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new TypeError(
+      `${adapterName}: ${label} escapes the job cwd via '..' or symlink: ${raw} (resolved: ${realTarget}, cwd: ${realBase})`,
+    );
+  }
+  assertNotSensitivePath(adapterName, realTarget, label);
+  return resolved;
+}
 
 export function resolveOptionalAddDir(adapterName: string, opts: DispatchOpts): string | undefined {
   const raw = opts.addDir;
   if (raw === undefined) return undefined;
-  if (typeof raw !== "string" || raw.length === 0) {
-    throw new TypeError(`${adapterName}: opts.addDir must be a non-empty string if provided, got: ${JSON.stringify(raw)}`);
-  }
-  if (isAbsolute(raw)) return raw;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `${adapterName}: opts.addDir escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
+  return resolveContainedPath(adapterName, raw, opts.cwd, "opts.addDir");
 }
 
 /**

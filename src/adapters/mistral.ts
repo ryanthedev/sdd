@@ -36,9 +36,11 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, _stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode);
+export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr);
 }
 
-const _check: FlatAdapterModule = { name, binary, supportsReadOnly, buildArgs, injectContract, parseResult };
+export const envAllowlist: readonly string[] = ["MISTRAL_*", "VIBE_*"];
+
+const _check: FlatAdapterModule = { name, binary, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

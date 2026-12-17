@@ -74,6 +74,18 @@ export type ModelsProbe =
  * own contract and parser, so "one output contract per unit" still holds. That
  * invariant lives here now instead of in the filename.
  */
+/**
+ * Execution context passed to `parseResult` by `JobStore`. Optional so pure
+ * unit tests that call `parseResult(stdout, stderr, exitCode)` directly stay
+ * simple, while production runs can verify exact requested paths and freshness
+ * (rejecting stale pre-existing files from prior runs).
+ */
+export interface RunContext {
+  cwd: string;
+  opts: DispatchOpts;
+  startedAtMs: number;
+}
+
 export interface Capability {
   /**
    * Build the child-process argv for this work unit.
@@ -97,7 +109,7 @@ export interface Capability {
    * regardless of exitCode (the backstop for a harness that exits 0 but never
    * actually did the work).
    */
-  parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult;
+  parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult;
 
   /**
    * OPTIONAL pure extraction of what the job spent. Separate from `parseResult`
@@ -120,6 +132,12 @@ export interface WorkUnit extends Capability {
   name: string;
   /** Capability kind this unit was resolved from; recorded on the job and ledger. */
   kind?: string;
+  /**
+   * Optional list of additional env var names/prefixes (trailing `*`) this
+   * harness needs beyond the safe base environment. When declared, JobStore
+   * filters child env to base + allowlist instead of forwarding all of process.env.
+   */
+  envAllowlist?: readonly string[];
 }
 
 /** Capability key used when an adapter exposes a single, unnamed capability. */
@@ -202,6 +220,13 @@ export interface Adapter {
   models?: readonly ModelInfo[];
 
   /**
+   * Optional env var names/prefixes (trailing `*`) this harness requires beyond
+   * the safe base environment. Forwarded onto the resolved WorkUnit so JobStore
+   * never leaks unrelated credentials to permissive harnesses.
+   */
+  envAllowlist?: readonly string[];
+
+  /**
    * Optional live model-discovery probe, paired with `parseModels` (all-or-nothing,
    * mirroring `readLimits`/`parseLimits`). Executed by `src/lib/models.ts`.
    */
@@ -235,6 +260,7 @@ export interface FlatAdapterModule extends Capability {
   supportsReadOnly?: boolean;
   readOnlyNote?: string;
   models?: readonly ModelInfo[];
+  envAllowlist?: readonly string[];
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
 }
@@ -251,6 +277,7 @@ export interface MultiAdapterModule {
   supportsReadOnly?: boolean;
   readOnlyNote?: string;
   models?: readonly ModelInfo[];
+  envAllowlist?: readonly string[];
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
 }
@@ -281,16 +308,16 @@ export function resolveWorkUnit(adapter: Adapter, kind?: string): WorkUnit | { e
     if (!chosen) {
       return { error: `adapter "${adapter.name}" has no kind "${kind}" — available: ${listing}` };
     }
-    return { name: adapter.name, ...chosen, kind };
+    return { name: adapter.name, ...chosen, kind, envAllowlist: adapter.envAllowlist };
   }
 
   if (kinds.length === 1) {
     const only = adapter.capabilities[kinds[0]!]!;
-    return { name: adapter.name, ...only, kind: kinds[0]! };
+    return { name: adapter.name, ...only, kind: kinds[0]!, envAllowlist: adapter.envAllowlist };
   }
 
   const fallback = adapter.defaultKind !== undefined ? adapter.capabilities[adapter.defaultKind] : undefined;
-  if (fallback) return { name: adapter.name, ...fallback, kind: adapter.defaultKind! };
+  if (fallback) return { name: adapter.name, ...fallback, kind: adapter.defaultKind!, envAllowlist: adapter.envAllowlist };
 
   return { error: `adapter "${adapter.name}" needs an explicit kind — available: ${listing}` };
 }

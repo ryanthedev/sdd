@@ -61,11 +61,14 @@ def one_line(value: Any) -> str:
 
 def to_wav(src: str, dest: str) -> None:
     """Normalize any input container to 16 kHz mono PCM — see module docstring."""
-    proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-ac", "1", "-ar", "16000", "-f", "wav", dest],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", src, "-ac", "1", "-ar", "16000", "-f", "wav", dest],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        die(f"failed to run ffmpeg: {exc}")
     if proc.returncode != 0:
         die(f"ffmpeg could not decode {src!r}: {proc.stderr.strip()[-400:]}")
 

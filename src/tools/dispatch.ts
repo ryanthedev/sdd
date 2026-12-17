@@ -8,6 +8,7 @@
 import { z } from "zod";
 import type { DispatchOpts } from "../types.ts";
 import { resolveWorkUnit } from "../adapters/types.ts";
+import { activeCooldown } from "../lib/cooldown.ts";
 import { findAdapter, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
 
@@ -32,7 +33,13 @@ export const inputShape = {
         "harness's kinds; asking for one it doesn't have is an error, never a silent fallback.",
     ),
   cwd: z.string().optional().describe("Working directory for the child process. Defaults to the server's cwd."),
-  timeoutMs: z.number().int().positive().optional().describe("Adapter-specific advisory timeout in ms."),
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(24 * 60 * 60 * 1000)
+    .optional()
+    .describe("Hard wall-clock timeout in ms (max 24h). JobStore terminates the process group if exceeded."),
   model: z
     .string()
     .min(1)
@@ -126,6 +133,18 @@ export const inputShape = {
       "Adapter-specific: --sleep-requests throttle (integer >= 1) for fetch adapters, to avoid platform rate-limits. " +
         "Ignored by adapters that don't read it.",
     ),
+  isolation: z
+    .enum(["worktree"])
+    .optional()
+    .describe(
+      'Optional execution isolation. "worktree" creates a disposable detached git worktree at HEAD, runs the job inside it, captures any diff as a .patch artifact, and removes the worktree on settle.',
+    ),
+  fallback: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      "Optional ordered fallback adapter names to route to if the primary adapter is currently in a recorded quota/rate-limit cooldown or its binary is missing from PATH.",
+    ),
 };
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
@@ -137,11 +156,34 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      const adapter = findAdapter(rt, args.adapter);
+      let chosenName = args.adapter;
+      let adapter = findAdapter(rt, chosenName);
       if (!adapter) {
         return err(`unknown adapter "${args.adapter}" — call list_adapters to see available adapters.`, {
           code: "unknown_adapter",
         });
+      }
+
+      let routedFrom: string | undefined;
+      let routeReason: string | undefined;
+      if (args.fallback && args.fallback.length > 0) {
+        const cd = activeCooldown(chosenName);
+        const primaryBinary = adapter.binary ?? adapter.name;
+        const primaryMissing = Bun.which(primaryBinary) === null;
+        if (cd || primaryMissing) {
+          for (const candidateName of args.fallback) {
+            const candidate = findAdapter(rt, candidateName);
+            if (!candidate) continue;
+            if (activeCooldown(candidateName)) continue;
+            if (Bun.which(candidate.binary ?? candidate.name) === null) continue;
+            if ("error" in resolveWorkUnit(candidate, args.kind)) continue;
+            routedFrom = chosenName;
+            routeReason = cd ? `cooldown (${cd.reason})` : `binary "${primaryBinary}" missing`;
+            chosenName = candidateName;
+            adapter = candidate;
+            break;
+          }
+        }
       }
 
       const opts: DispatchOpts = {
@@ -159,6 +201,7 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         ...(args.sceneThreshold !== undefined ? { sceneThreshold: args.sceneThreshold } : {}),
         ...(args.addDir !== undefined ? { addDir: args.addDir } : {}),
         ...(args.sleepRequests !== undefined ? { sleepRequests: args.sleepRequests } : {}),
+        ...(args.isolation !== undefined ? { isolation: args.isolation } : {}),
       };
 
       // Capability resolution happens HERE and nowhere else: the JobStore
@@ -170,7 +213,12 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
 
       try {
         const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
-        return ok(`dispatched "${adapter.name}" as ${jobId}`, { jobId });
+        const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";
+        return ok(`dispatched "${adapter.name}" as ${jobId}${note}`, {
+          jobId,
+          adapter: adapter.name,
+          ...(routedFrom ? { routedFrom, routeReason } : {}),
+        });
       } catch (e) {
         return err(`dispatch failed: ${friendlyMessage(e)}`, { code: "dispatch_failed" });
       }

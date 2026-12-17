@@ -142,12 +142,14 @@ function die(msg: string): never {
   process.exit(1);
 }
 
-process.on("SIGTERM", () => {
+const onSignal = (code: number) => () => {
   // Killed mid-request: the call may have been billed with no reply yet, so it
   // is charged as an unknown-cost call.
   emitUsage(currentUsage(true));
-  process.exit(143);
-});
+  process.exit(code);
+};
+process.on("SIGTERM", onSignal(143));
+process.on("SIGINT", onSignal(130));
 
 interface Frame {
   file: string;

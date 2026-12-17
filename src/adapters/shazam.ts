@@ -94,8 +94,9 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     // Silence uv's own provisioning chatter so stdout carries the script's
     // markers and nothing else.
     "--quiet",
-    // Hermetic: never adopt a pyproject.toml sitting in the job cwd — see header.
+    // Hermetic: never adopt a pyproject.toml or uv.toml sitting in the job cwd.
     "--no-project",
+    "--no-config",
     scriptPath(),
     // Flags before positionals (repo convention): everything above is a uv
     // flag, everything below is the script's own positional argv.
@@ -270,5 +271,7 @@ function stderrTail(stderr: string): string {
   return ` — stderr tail: ${tail.replaceAll("\n", " | ")}`;
 }
 
-const _check: FlatAdapterModule = { name, binary, probeable, buildArgs, injectContract, parseResult };
+export const envAllowlist: readonly string[] = ["UV_*", "PYTHON*"];
+
+const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

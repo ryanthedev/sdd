@@ -787,7 +787,7 @@ async function callOnce(key: string, req: Request, item: Item, body: string, att
   }
 }
 
-async function decide(key: string, req: Request, item: Item, caches: MediaCaches): Promise<ItemResult> {
+async function decide(key: string, req: Request, item: Item, caches: MediaCaches, deadlineAt: number): Promise<ItemResult> {
   let input: string | Block[];
   try {
     input = await materialize(key, req, item.input, caches);
@@ -797,6 +797,9 @@ async function decide(key: string, req: Request, item: Item, caches: MediaCaches
   const body = JSON.stringify({ model: req.model, input, questions: req.questions });
   let lastError = "no attempt made";
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    if (Date.now() >= deadlineAt) {
+      return { id: item.id, error: `stopped retrying: deadline reached (last: ${lastError})`, retryable: true };
+    }
     // Retries of a timed-out item spend too: stop once the cap is reached.
     if (attempt > 0 && runningCost() >= jobCap.usd) {
       return { id: item.id, error: `stopped retrying: cost cap reached (last: ${lastError})`, retryable: true };
@@ -804,7 +807,12 @@ async function decide(key: string, req: Request, item: Item, caches: MediaCaches
     const r = await callOnce(key, req, item, body, attempt);
     if ("result" in r) return r.result;
     lastError = r.retry;
-    await Bun.sleep(r.waitMs ?? backoff(attempt));
+    const waitMs = r.waitMs ?? backoff(attempt);
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      return { id: item.id, error: `stopped retrying: deadline reached (last: ${lastError})`, retryable: true };
+    }
+    await Bun.sleep(Math.min(waitMs, remaining));
   }
   return { id: item.id, error: `retries exhausted (last: ${lastError})`, retryable: true };
 }
@@ -954,7 +962,7 @@ async function main(): Promise<void> {
     }
   };
   const runOne = async (i: number): Promise<void> => {
-    finish(i, await decide(key, req, req.items[i] as Item, caches));
+    finish(i, await decide(key, req, req.items[i] as Item, caches, deadlineAt));
   };
 
   // The first item runs alone: a request that fails the same way for every

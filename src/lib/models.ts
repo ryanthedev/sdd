@@ -47,7 +47,10 @@ function cacheKey(adapter: ModelsCapableAdapter): string {
 }
 
 /** Drop all cached model lists. Exported for tests. */
+let cacheGeneration = 0;
+
 export function clearModelsCache(): void {
+  cacheGeneration++;
   cache.clear();
   inFlight.clear();
 }
@@ -90,8 +93,9 @@ export async function readAdapterModels(
   const joined = inFlight.get(key);
   if (joined) return joined;
 
-  const pending = performRead(adapter, probe, parse, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, key).finally(() => {
-    inFlight.delete(key);
+  const gen = cacheGeneration;
+  const pending: Promise<ModelsResult> = performRead(adapter, probe, parse, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, key, gen).finally(() => {
+    if (inFlight.get(key) === pending) inFlight.delete(key);
   });
   inFlight.set(key, pending);
   return pending;
@@ -108,6 +112,7 @@ async function performRead(
   parse: NonNullable<Adapter["parseModels"]>,
   timeoutMs: number,
   key: string,
+  gen: number,
 ): Promise<ModelsResult> {
   // Do not cache missing-binary checks (mirrors src/lib/limits.ts): a newly
   // installed CLI should work immediately without waiting for failureTtlMs.
@@ -120,7 +125,7 @@ async function performRead(
       ? await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, probe.params ?? {})
       : await runCliStdout(probe.binary, probe.args, timeoutMs);
 
-  if (!raw.ok) return remember(key, raw);
+  if (!raw.ok) return remember(key, raw, gen);
 
   let models: ModelInfo[];
   try {
@@ -129,7 +134,7 @@ async function performRead(
     return remember(key, {
       ok: false,
       error: `${adapter.name}: could not parse models payload — ${message(e)}`,
-    });
+    }, gen);
   }
 
   return remember(key, {
@@ -140,11 +145,13 @@ async function performRead(
       source: "live",
       fetchedAt: Date.now(),
     },
-  });
+  }, gen);
 }
 
-function remember(key: string, result: ModelsResult): ModelsResult {
-  cache.set(key, { result, at: Date.now() });
+function remember(key: string, result: ModelsResult, gen?: number): ModelsResult {
+  if (gen === undefined || gen === cacheGeneration) {
+    cache.set(key, { result, at: Date.now() });
+  }
   return result;
 }
 
@@ -153,20 +160,35 @@ function getReader(stream: ReadableStream<Uint8Array>) {
 }
 type StreamReader = ReturnType<typeof getReader>;
 
-async function drainReader(reader: StreamReader, cap?: number): Promise<string> {
+async function drainReader(
+  reader: StreamReader,
+  cap?: number,
+  failOnCap = false,
+): Promise<{ text: string; overflowed: boolean }> {
   const decoder = new TextDecoder();
   let acc = "";
+  let overflowed = false;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     if (!value) continue;
     acc += decoder.decode(value, { stream: true });
-    if (cap !== undefined && acc.length > cap * 2) {
-      acc = acc.slice(-cap);
+    if (cap !== undefined && acc.length > cap) {
+      overflowed = true;
+      if (failOnCap) {
+        await releaseReader(reader);
+        return { text: "", overflowed: true };
+      }
+      if (acc.length > cap * 2) acc = acc.slice(-cap);
     }
   }
   acc += decoder.decode();
-  return cap !== undefined ? acc.slice(-cap) : acc;
+  if (cap !== undefined && acc.length > cap) {
+    overflowed = true;
+    if (failOnCap) return { text: "", overflowed: true };
+    acc = acc.slice(-cap);
+  }
+  return { text: acc, overflowed };
 }
 
 async function releaseReader(reader: StreamReader): Promise<void> {
@@ -205,7 +227,7 @@ async function runCliStdout(
   });
 
   const collected = Promise.all([
-    drainReader(stdoutReader),
+    drainReader(stdoutReader, 1024 * 1024, true),
     drainReader(stderrReader, STDERR_CAP),
     child.exited,
   ]).then(([stdout, stderr, exitCode]) => ({ timedOut: false as const, stdout, stderr, exitCode }));
@@ -216,14 +238,17 @@ async function runCliStdout(
     if (winner.timedOut) {
       return { ok: false, error: `${binary} ${args.join(" ")} timed out after ${timeoutMs}ms` };
     }
+    if (winner.stdout.overflowed) {
+      return { ok: false, error: `${binary} ${args.join(" ")} output exceeded 1 MiB cap` };
+    }
     if (winner.exitCode !== 0) {
-      const errTail = winner.stderr.trim().slice(-STDERR_CAP);
+      const errTail = winner.stderr.text.trim().slice(-STDERR_CAP);
       return {
         ok: false,
         error: `${binary} ${args.join(" ")} exited ${winner.exitCode}${errTail ? ` — ${errTail}` : ""}`,
       };
     }
-    return { ok: true, result: winner.stdout };
+    return { ok: true, result: winner.stdout.text };
   } finally {
     clearTimeout(timer);
     await releaseReader(stdoutReader);

@@ -66,8 +66,8 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, _stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode);
+export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr);
 }
 
 /**
@@ -126,19 +126,22 @@ export const capabilities: Record<string, Capability> = {
   image: {
     buildArgs: buildImageArgs,
     injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
-    parseResult: (stdout: string, _stderr: string, exitCode: number) =>
-      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode),
+    parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>
+      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode, stderr, ctx),
   },
 };
 
 /** Review / second opinion is what `grok` means with no `kind`. */
 export const defaultKind = DEFAULT_KIND;
 
+export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
+
 const _check: MultiAdapterModule = {
   name,
   capabilities,
   defaultKind,
   supportsReadOnly,
+  envAllowlist,
   readModels,
   parseModels,
 };

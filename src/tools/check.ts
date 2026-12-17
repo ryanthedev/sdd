@@ -11,8 +11,7 @@
  * is reserved for the two cases that are genuinely not health verdicts: an
  * unknown adapter name, and a synchronous throw from the probe dispatch itself.
  */
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -110,7 +109,7 @@ export function createCheckTool(rt: Runtime): ToolModule<typeof inputShape> {
       // directory. A caller-supplied cwd is always honored (their explicit
       // choice); no temp dir is created, git-initialized, or cleaned in that case.
       const ownsTempCwd = args.cwd === undefined;
-      const probeCwd = args.cwd ?? makeProbeCwd();
+      const probeCwd = args.cwd ?? (await makeProbeCwd());
       try {
         let jobId: string;
         try {
@@ -230,10 +229,37 @@ async function readLimitsAddendum(
  * git-initialized dir probes clean. Best-effort: if `git` is missing the temp dir
  * still stands, and harnesses that don't care (agy, the API-key CLIs) run in it fine.
  */
-function makeProbeCwd(): string {
+async function makeProbeCwd(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "sdd-check-"));
-  spawnSync("git", ["init", "-q"], { cwd: dir, stdio: "ignore" });
+  try {
+    const proc = Bun.spawn(["git", "init", "-q"], { cwd: dir, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    await proc.exited;
+  } catch {
+    // Best-effort: if git is missing the temp dir still stands.
+  }
   return dir;
+}
+
+function readTailSync(path: string, maxBytes: number): string {
+  let fd: number | undefined;
+  try {
+    const size = statSync(path).size;
+    if (size === 0) return "";
+    const len = Math.min(size, maxBytes);
+    const start = Math.max(0, size - len);
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(len);
+    const n = readSync(fd, buf, 0, len, start);
+    return buf.subarray(0, n).toString("utf8");
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 /**
@@ -248,7 +274,7 @@ function probeFailureDetail(job: Job): string {
   const summary = job.result?.summary ?? "";
   let logTail = "";
   try {
-    logTail = readFileSync(job.logPath, "utf8").slice(-800).trim();
+    logTail = readTailSync(job.logPath, 800).trim();
   } catch {
     // A missing/unreadable log is an acceptable fallback — summary alone stands.
   }

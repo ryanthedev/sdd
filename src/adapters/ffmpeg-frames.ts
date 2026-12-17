@@ -352,5 +352,7 @@ function errMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-const _check: FlatAdapterModule = { name, binary, probeable, buildArgs, injectContract, parseResult };
+export const envAllowlist: readonly string[] = [];
+
+const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

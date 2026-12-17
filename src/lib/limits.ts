@@ -100,6 +100,7 @@ const cache = new Map<string, CacheEntry>();
  * already in flight is by definition a live read, which is what it asked for.
  */
 const inFlight = new Map<string, Promise<LimitsResult>>();
+let cacheGeneration = 0;
 
 /**
  * Cache identity is the adapter name PLUS the probe it declares — never the name
@@ -120,6 +121,7 @@ function cacheKey(adapter: LimitsCapableAdapter): string {
  * that was already running.
  */
 export function clearLimitsCache(): void {
+  cacheGeneration++;
   cache.clear();
   inFlight.clear();
 }
@@ -142,11 +144,23 @@ export async function readAdapterLimits(adapter: LimitsCapableAdapter, opts: Rea
     if (hit && Date.now() - hit.at < entryTtl(hit.result, opts)) return hit.result;
   }
 
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const joined = inFlight.get(key);
-  if (joined) return joined;
+  if (joined) {
+    if (opts.timeoutMs === undefined) return joined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const capped = new Promise<LimitsResult>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, error: `${adapter.name}: timed out after ${timeoutMs}ms` }), timeoutMs);
+      timer.unref?.();
+    });
+    return Promise.race([joined, capped]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
 
-  const pending = performRead(adapter, probe, parse, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, key).finally(() => {
-    inFlight.delete(key);
+  const gen = cacheGeneration;
+  const pending: Promise<LimitsResult> = performRead(adapter, probe, parse, timeoutMs, key, gen).finally(() => {
+    if (inFlight.get(key) === pending) inFlight.delete(key);
   });
   inFlight.set(key, pending);
   return pending;
@@ -170,13 +184,14 @@ async function performRead(
   parse: NonNullable<Adapter["parseLimits"]>,
   timeoutMs: number,
   key: string,
+  gen: number,
 ): Promise<LimitsResult> {
   if (Bun.which(probe.binary) === null) {
     return { ok: false, error: `${adapter.name}: "${probe.binary}" is not on PATH` };
   }
 
   const raw = await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs);
-  if (!raw.ok) return remember(key, raw);
+  if (!raw.ok) return remember(key, raw, gen);
 
   // A vendor payload that shifts shape must degrade, not explode: parseLimits is
   // contracted to tolerate junk, but it is third-party-ish code from the
@@ -185,16 +200,18 @@ async function performRead(
   try {
     parsed = parse(raw.result);
   } catch (e) {
-    return remember(key, { ok: false, error: `${adapter.name}: could not parse limits payload — ${message(e)}` });
+    return remember(key, { ok: false, error: `${adapter.name}: could not parse limits payload — ${message(e)}` }, gen);
   }
 
   const snapshot: UsageSnapshot = { ...parsed, adapter: adapter.name, fetchedAt: Date.now() };
-  return remember(key, { ok: true, snapshot });
+  return remember(key, { ok: true, snapshot }, gen);
 }
 
 /** Cache a result (success OR failure) and hand it back. */
-function remember(key: string, result: LimitsResult): LimitsResult {
-  cache.set(key, { result, at: Date.now() });
+function remember(key: string, result: LimitsResult, gen?: number): LimitsResult {
+  if (gen === undefined || gen === cacheGeneration) {
+    cache.set(key, { result, at: Date.now() });
+  }
   return result;
 }
 

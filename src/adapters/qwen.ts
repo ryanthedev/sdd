@@ -26,9 +26,19 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, _stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode);
+export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr);
 }
 
-const _check: FlatAdapterModule = { name, supportsReadOnly, buildArgs, injectContract, parseResult };
+export const envAllowlist: readonly string[] = [
+  "DASHSCOPE_*",
+  "QWEN_*",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "OPENAI_MODEL",
+  "OPENROUTER_API_KEY",
+  "BAILIAN_TOKEN_PLAN_API_KEY",
+];
+
+const _check: FlatAdapterModule = { name, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

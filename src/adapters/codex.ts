@@ -386,10 +386,14 @@ function toSpendControlReached(
   buckets: { bucket: Record<string, unknown> }[],
   primaryBucket: Record<string, unknown> | null,
 ): boolean | null {
+  let sawFalse = false;
   for (const { bucket } of buckets) {
-    if (typeof bucket.spendControlReached === "boolean") return bucket.spendControlReached;
+    if (bucket.spendControlReached === true) return true;
+    if (bucket.spendControlReached === false) sawFalse = true;
   }
-  return typeof primaryBucket?.spendControlReached === "boolean" ? primaryBucket.spendControlReached : null;
+  if (primaryBucket?.spendControlReached === true) return true;
+  if (primaryBucket?.spendControlReached === false || sawFalse) return false;
+  return null;
 }
 
 /**
@@ -519,13 +523,15 @@ export const capabilities: Record<string, Capability> = {
   image: {
     buildArgs: buildImageArgs,
     injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
-    parseResult: (stdout: string, _stderr: string, exitCode: number) =>
-      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode),
+    parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>
+      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode, stderr, ctx),
   },
 };
 
 /** Review/implement is what `codex` means with no `kind`. */
 export const defaultKind = DEFAULT_KIND;
+
+export const envAllowlist: readonly string[] = ["OPENAI_*", "CODEX_*", "AZURE_OPENAI_*", "ENGRAM_*"];
 
 const _check: MultiAdapterModule = {
   name,
@@ -533,6 +539,7 @@ const _check: MultiAdapterModule = {
   defaultKind,
   effortLevels,
   supportsReadOnly,
+  envAllowlist,
   readLimits,
   parseLimits,
   readModels,

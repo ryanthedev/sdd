@@ -230,17 +230,42 @@ async function runProbe(
   timeoutMs: number,
 ): Promise<{ stdout: string; stderr: string } | undefined> {
   try {
-    const proc = Bun.spawn([resolvedPath, ...args], { stdout: "pipe", stderr: "pipe" });
-    const timedOut = await Promise.race([
-      proc.exited.then(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), timeoutMs)),
+    const proc = Bun.spawn([resolvedPath, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const collected = Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]).then(([, stdout, stderr]) => ({ timedOut: false as const, stdout, stderr }));
+    collected.catch(() => {});
+
+    const winner = await Promise.race([
+      collected,
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        timer.unref?.();
+      }),
     ]);
-    if (timedOut) {
-      proc.kill();
+    if (timer) clearTimeout(timer);
+    if (winner.timedOut) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        /* ignore */
+      }
+      const killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }, 500);
+      killTimer.unref?.();
+      void proc.stdout.cancel().catch(() => {});
+      void proc.stderr.cancel().catch(() => {});
       return undefined;
     }
-    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return { stdout, stderr };
+    return { stdout: winner.stdout, stderr: winner.stderr };
   } catch {
     return undefined;
   }
