@@ -1,14 +1,17 @@
 /**
- * On-disk active-PID registry for orphan reaping across server crashes/SIGKILL.
+ * Per-job on-disk active-PID registry for orphan reaping across server crashes.
  *
- * When a server process is SIGKILLed or OOM-killed, its detached child process
- * groups survive. Recording `{ jobId, pid, pgid, serverPid, startedAt }` on
- * spawn and removing on settle lets the next server startup detect dead
- * `serverPid` entries and reap their surviving process groups.
+ * Uses ONE file per job inside a directory (`<registryDir>/<jobId>.json`) so
+ * concurrent servers never perform unlocked read-modify-write races against a
+ * shared file. Records OS process start time (`ps -o lstart= -p <pid>`) at
+ * spawn and verifies exact process identity before signaling `-pgid` (never
+ * falling back to bare `pid`) so PID reuse after a crash or reboot can NEVER
+ * kill an unrelated process.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { log } from "./log.ts";
 
 export interface ActivePidEntry {
@@ -17,15 +20,17 @@ export interface ActivePidEntry {
   pgid: number;
   serverPid: number;
   startedAt: number;
+  /** OS-reported process start time (`ps -o lstart= -p <pid>`) for PID-reuse protection. */
+  lstart: string | null;
 }
 
 export function defaultPidRegistryPath(): string {
   const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
-  return join(stateHome, "sdd", "active-pids.json");
+  return join(stateHome, "sdd", "active-pids");
 }
 
 function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -34,94 +39,137 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function readEntries(registryPath: string): ActivePidEntry[] {
+/** Read the OS process start-time string via `ps -o lstart= -p <pid>`. */
+export function readProcessStartTime(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
   try {
-    const raw = readFileSync(registryPath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (e): e is ActivePidEntry =>
-        typeof e === "object" &&
-        e !== null &&
-        typeof (e as ActivePidEntry).jobId === "string" &&
-        typeof (e as ActivePidEntry).pid === "number" &&
-        typeof (e as ActivePidEntry).pgid === "number" &&
-        typeof (e as ActivePidEntry).serverPid === "number",
-    );
+    const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    if (res.status !== 0) return null;
+    const trimmed = (res.stdout || "").trim();
+    return trimmed.length > 0 ? trimmed : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
-function writeEntries(registryPath: string, entries: ActivePidEntry[]): void {
+function entryFile(registryDir: string, jobId: string): string {
+  const safe = jobId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return join(registryDir, `${safe}.json`);
+}
+
+export function registerActivePid(registryDir: string, entry: Omit<ActivePidEntry, "lstart"> & { lstart?: string | null }): void {
   try {
-    mkdirSync(dirname(registryPath), { recursive: true, mode: 0o700 });
-    const tmp = `${registryPath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(entries), { mode: 0o600 });
-    renameSync(tmp, registryPath);
+    mkdirSync(registryDir, { recursive: true, mode: 0o700 });
+    const full: ActivePidEntry = {
+      ...entry,
+      lstart: entry.lstart !== undefined ? entry.lstart : readProcessStartTime(entry.pid),
+    };
+    const dest = entryFile(registryDir, full.jobId);
+    const tmp = `${dest}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(full), { mode: 0o600 });
+    renameSync(tmp, dest);
   } catch {
-    // Best-effort: never fail a dispatch or settle because of registry I/O.
+    // Best-effort: never fail a dispatch because of registry I/O.
   }
 }
 
-export function registerActivePid(registryPath: string, entry: ActivePidEntry): void {
-  const entries = readEntries(registryPath).filter((e) => e.jobId !== entry.jobId);
-  entries.push(entry);
-  writeEntries(registryPath, entries);
+export function unregisterActivePid(registryDir: string, jobId: string): void {
+  try {
+    rmSync(entryFile(registryDir, jobId), { force: true });
+  } catch {
+    /* ignore */
+  }
 }
 
-export function unregisterActivePid(registryPath: string, jobId: string): void {
-  const entries = readEntries(registryPath);
-  const next = entries.filter((e) => e.jobId !== jobId);
-  if (next.length !== entries.length) writeEntries(registryPath, next);
+function readEntry(filePath: string): ActivePidEntry | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const e = parsed as Partial<ActivePidEntry>;
+    if (
+      typeof e.jobId !== "string" ||
+      typeof e.pid !== "number" ||
+      typeof e.pgid !== "number" ||
+      typeof e.serverPid !== "number"
+    ) {
+      return null;
+    }
+    return {
+      jobId: e.jobId,
+      pid: e.pid,
+      pgid: e.pgid,
+      serverPid: e.serverPid,
+      startedAt: typeof e.startedAt === "number" ? e.startedAt : 0,
+      lstart: typeof e.lstart === "string" ? e.lstart : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Scan `registryPath` for entries whose owning `serverPid` is dead, signal
- * their process groups (SIGTERM, then SIGKILL after 1s if still alive), and
- * prune them from the registry. Returns the count of reaped orphan entries.
+ * Scan per-job files in `registryDir`. For entries whose owning `serverPid` is
+ * dead, verify the target PID's OS start time matches `entry.lstart` before
+ * signaling its process group (`-pgid` only, never bare `pid`), then remove the
+ * stale file. Returns the count of verified orphans signaled.
  */
-export function reapOrphanedPids(registryPath: string): number {
-  const entries = readEntries(registryPath);
-  if (entries.length === 0) return 0;
-
-  const live: ActivePidEntry[] = [];
-  let reaped = 0;
-
-  for (const entry of entries) {
-    if (entry.serverPid === process.pid || isPidAlive(entry.serverPid)) {
-      live.push(entry);
-      continue;
-    }
-    // Owning server is dead — reap the orphaned process group if still alive.
-    if (isPidAlive(entry.pid)) {
-      reaped++;
-      log(`reaping orphaned job ${entry.jobId} (pgid ${entry.pgid} from dead server pid ${entry.serverPid})`);
-      try {
-        process.kill(-entry.pgid, "SIGTERM");
-      } catch {
-        try {
-          process.kill(entry.pid, "SIGTERM");
-        } catch {
-          /* already gone */
-        }
-      }
-      const timer = setTimeout(() => {
-        if (!isPidAlive(entry.pid)) return;
-        try {
-          process.kill(-entry.pgid, "SIGKILL");
-        } catch {
-          try {
-            process.kill(entry.pid, "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
-      }, 1000);
-      timer.unref?.();
-    }
+export function reapOrphanedPids(registryDir: string): number {
+  let files: string[];
+  try {
+    files = readdirSync(registryDir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return 0;
   }
 
-  if (live.length !== entries.length) writeEntries(registryPath, live);
+  let reaped = 0;
+  for (const file of files) {
+    const fullPath = join(registryDir, file);
+    const entry = readEntry(fullPath);
+    if (!entry) {
+      rmSync(fullPath, { force: true });
+      continue;
+    }
+    if (entry.serverPid === process.pid || isPidAlive(entry.serverPid)) {
+      continue;
+    }
+
+    // Owning server is dead. Remove the stale file first; only signal if identity matches.
+    rmSync(fullPath, { force: true });
+    if (!Number.isInteger(entry.pgid) || entry.pgid <= 1) continue;
+    if (!entry.lstart) continue; // fail safe: refuse to kill without verified start time
+    if (!isPidAlive(entry.pid)) continue;
+
+    const currentStart = readProcessStartTime(entry.pid);
+    if (currentStart !== entry.lstart) {
+      log(`skipping stale pid entry ${entry.jobId}: pid ${entry.pid} was reused (start time mismatch)`);
+      continue;
+    }
+
+    reaped++;
+    log(`reaping orphaned job ${entry.jobId} (pgid ${entry.pgid} from dead server pid ${entry.serverPid})`);
+    try {
+      process.kill(-entry.pgid, "SIGTERM");
+    } catch {
+      /* group already gone — never fall back to bare pid */
+    }
+    const pgid = entry.pgid;
+    const pid = entry.pid;
+    const expectedStart = entry.lstart;
+    const timer = setTimeout(() => {
+      if (!isPidAlive(pid)) return;
+      if (readProcessStartTime(pid) !== expectedStart) return;
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {
+        /* group already gone */
+      }
+    }, 1000);
+    timer.unref?.();
+  }
+
   return reaped;
 }

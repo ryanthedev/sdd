@@ -176,6 +176,7 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
             if (!candidate) continue;
             if (activeCooldown(candidateName)) continue;
             if (Bun.which(candidate.binary ?? candidate.name) === null) continue;
+            if ("error" in resolveWorkUnit(candidate, args.kind)) continue;
             routedFrom = chosenName;
             routeReason = cd ? `cooldown (${cd.reason})` : `binary "${primaryBinary}" missing`;
             chosenName = candidateName;

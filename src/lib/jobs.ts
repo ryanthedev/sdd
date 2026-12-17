@@ -38,7 +38,7 @@ import type { LedgerInput } from "./ledger.ts";
 import { newJobId } from "./ids.ts";
 import { log } from "./log.ts";
 import { reapOrphanedPids, registerActivePid, unregisterActivePid } from "./pid-registry.ts";
-import { captureAndRemoveWorktree, createManagedWorktree, type ManagedWorktree } from "./worktree.ts";
+import { captureAndRemoveWorktree, createManagedWorktree, removeWorktreeBestEffort, type ManagedWorktree } from "./worktree.ts";
 
 /** Default `wait` timeout when the caller passes none — short, poll-friendly. */
 const DEFAULT_WAIT_MS = 30_000;
@@ -50,6 +50,8 @@ const KILL_GRACE_MS = 1500;
 const PIPE_DRAIN_GRACE_MS = 300;
 /** Max time to wait for quiet pipes after a normal (non-terminated) child exit. */
 const NORMAL_PIPE_DRAIN_GRACE_MS = 2000;
+/** Absolute upper bound on post-exit pipe draining regardless of ongoing output. */
+const MAX_POST_EXIT_DRAIN_MS = 10_000;
 /** Max hard job timeoutMs (24h, well below setTimeout's 2^31-1 ms overflow). */
 const MAX_JOB_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 /** Max retained characters per stream (stdout/stderr) in memory; full stream still hits disk. */
@@ -316,21 +318,18 @@ export class JobStore {
     let effectiveOpts = opts;
     if (opts.isolation === "worktree") {
       worktree = createManagedWorktree(baseCwd, id);
-      effectiveCwd = worktree.wtDir;
-      effectiveOpts = { ...opts, cwd: worktree.wtDir };
+      effectiveCwd = worktree.effectiveCwd;
+      effectiveOpts = { ...opts, cwd: worktree.effectiveCwd };
     }
 
-    let argv: string[];
-    let logPath: string;
     try {
-      argv = this.#buildArgv(adapter, prompt, effectiveOpts);
-      logPath = this.#openLogPath(id);
+      const argv = this.#buildArgv(adapter, prompt, effectiveOpts);
+      const logPath = this.#openLogPath(id);
+      this.#spawnAndTrack(id, adapter, effectiveCwd, logPath, argv, effectiveOpts, currentDepth + 1, worktree);
     } catch (e) {
-      if (worktree) captureAndRemoveWorktree(worktree, join(this.#logDir, `${id}.unused.patch`));
+      if (worktree) removeWorktreeBestEffort(worktree);
       throw e;
     }
-
-    this.#spawnAndTrack(id, adapter, effectiveCwd, logPath, argv, effectiveOpts, currentDepth + 1, worktree);
     return id;
   }
 
@@ -531,17 +530,23 @@ export class JobStore {
     const stderrDecoder = new TextDecoder("utf-8");
     let exited = false;
     let forcedDrain = false;
+    let exitAtMs = 0;
     const armDrainTimer = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (tracked.settled) return;
       if (tracked.drainTimer) clearTimeout(tracked.drainTimer);
-      const grace = tracked.terminated ? this.#pipeDrainGraceMs : Math.max(this.#pipeDrainGraceMs, NORMAL_PIPE_DRAIN_GRACE_MS);
+      const maxTotal = tracked.terminated ? this.#pipeDrainGraceMs : Math.max(this.#pipeDrainGraceMs, MAX_POST_EXIT_DRAIN_MS);
+      const remainingCap = Math.max(0, maxTotal - (Date.now() - exitAtMs));
+      const idleGrace = tracked.terminated
+        ? this.#pipeDrainGraceMs
+        : Math.max(this.#pipeDrainGraceMs, NORMAL_PIPE_DRAIN_GRACE_MS);
+      const waitMs = Math.min(idleGrace, remainingCap);
       tracked.drainTimer = setTimeout(() => {
         if (tracked.settled) return;
         forcedDrain = true;
         child.stdout?.destroy();
         child.stderr?.destroy();
         finalize(() => this.#classify(tracked, code, signal));
-      }, grace);
+      }, waitMs);
       tracked.drainTimer.unref?.();
     };
 
@@ -633,9 +638,20 @@ export class JobStore {
         finish();
         if (tracked.worktree) {
           const patchPath = join(this.#logDir, `${id}.patch`);
-          const saved = captureAndRemoveWorktree(tracked.worktree, patchPath);
-          if (saved && job.result && !job.result.artifacts.includes(saved)) {
-            job.result = { ...job.result, artifacts: [...job.result.artifacts, saved] };
+          const cap = captureAndRemoveWorktree(tracked.worktree, patchPath);
+          if (cap.ok) {
+            if (cap.patchPath && job.result && !job.result.artifacts.includes(cap.patchPath)) {
+              job.result = { ...job.result, artifacts: [...job.result.artifacts, cap.patchPath] };
+            }
+          } else {
+            job.state = "failed";
+            job.result = {
+              status: "failed",
+              summary: `worktree patch capture failed (${cap.error}); worktree preserved at ${cap.preservedDir}`,
+              artifacts: [...(job.result?.artifacts ?? []), cap.preservedDir],
+              raw: job.result?.raw ?? "",
+              errorCode: "unknown",
+            };
           }
         }
         if (job.state === "failed" && (job.result?.errorCode === "quota" || job.result?.errorCode === "rate_limit")) {
@@ -645,7 +661,7 @@ export class JobStore {
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
         tracked.stdout.clear();
         tracked.stderr.clear();
-        this.#evictOldJobs();
+        this.#evictOldJobs(id);
         tracked.resolveDone();
       };
       if (logStream.closed) {
@@ -662,6 +678,7 @@ export class JobStore {
     // misclassified as timed out during post-exit draining.
     child.on("exit", (code, signal) => {
       exited = true;
+      exitAtMs = Date.now();
       tracked.exitCode = code;
       tracked.signal = signal;
       if (tracked.jobTimer) {
@@ -759,7 +776,10 @@ export class JobStore {
     }
 
     if (result.status !== "done" && !result.errorCode) {
-      result = { ...result, errorCode: classifyFailure(result.summary, stderr) };
+      // Classify from `result.summary` (which adapters populate from exit/stderr
+      // diagnostics) rather than raw full stderr so echoed prompts can't spoof
+      // a quota/rate-limit cooldown.
+      result = { ...result, errorCode: classifyFailure(result.summary) };
     }
 
     job.result = result;
@@ -828,19 +848,21 @@ export class JobStore {
     }
   }
 
-  #evictOldJobs(): void {
-    let terminalCount = 0;
-    for (const tracked of this.#jobs.values()) {
-      if (tracked.job.state !== "running") terminalCount++;
-    }
-    if (terminalCount <= this.#maxRetainedJobs) return;
-    let toEvict = terminalCount - this.#maxRetainedJobs;
+  #evictOldJobs(protectId?: string): void {
+    const terminal: Array<[string, number]> = [];
     for (const [id, tracked] of this.#jobs) {
-      if (toEvict <= 0) break;
       if (tracked.job.state !== "running") {
-        this.#jobs.delete(id);
-        toEvict--;
+        terminal.push([id, tracked.job.finishedAt ?? tracked.job.createdAt]);
       }
+    }
+    if (terminal.length <= this.#maxRetainedJobs) return;
+    terminal.sort((a, b) => a[1] - b[1]);
+    let toEvict = terminal.length - this.#maxRetainedJobs;
+    for (const [id] of terminal) {
+      if (toEvict <= 0) break;
+      if (id === protectId) continue;
+      this.#jobs.delete(id);
+      toEvict--;
     }
   }
 

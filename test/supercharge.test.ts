@@ -8,8 +8,8 @@
  * - `sdd` CLI entrypoint
  */
 import { afterEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,7 +123,7 @@ export function parseResult(stdout, stderr, code) {
   expect(jobs[0]?.errorCode).toBe("auth");
 });
 
-test("isolation: 'worktree' isolates writes, captures a .patch artifact, and removes the worktree", async () => {
+test("isolation: 'worktree' captures committed changes, uncommitted edits, and binary files, and removes worktree", async () => {
   const repo = freshDir("sdd-repo-");
   spawnSync("git", ["init", "-q"], { cwd: repo });
   spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
@@ -137,7 +137,15 @@ test("isolation: 'worktree' isolates writes, captures a .patch artifact, and rem
     buildArgs: () => [
       BUN,
       "-e",
-      "const fs = require('node:fs'); fs.writeFileSync('hello.txt', 'modified\\n'); fs.writeFileSync('new.txt', 'added\\n'); process.stdout.write('ok');",
+      [
+        "const fs = require('node:fs');",
+        "const { spawnSync } = require('node:child_process');",
+        "fs.writeFileSync('hello.txt', 'committed\\n');",
+        "spawnSync('git', ['add', 'hello.txt']);",
+        "spawnSync('git', ['commit', '-q', '-m', 'worker commit']);",
+        "fs.writeFileSync('bin.dat', Buffer.from([0x00, 0x01, 0x02, 0xff]));",
+        "process.stdout.write('ok');",
+      ].join(" "),
     ],
   });
 
@@ -148,43 +156,53 @@ test("isolation: 'worktree' isolates writes, captures a .patch artifact, and rem
   expect(job.state).toBe("done");
   // Main repo is completely untouched!
   expect(readFileSync(join(repo, "hello.txt"), "utf8")).toBe("original\n");
-  expect(existsSync(join(repo, "new.txt"))).toBe(false);
+  expect(existsSync(join(repo, "bin.dat"))).toBe(false);
   // Disposable worktree was cleaned up!
   expect(existsSync(job.cwd)).toBe(false);
-  // Patch artifact was captured and contains both edits!
+  // Patch artifact captures BOTH the worker's commit AND the binary file!
   const patchPath = job.result!.artifacts.find((a) => a.endsWith(".patch"));
   expect(patchPath).toBeDefined();
   const patch = readFileSync(patchPath!, "utf8");
   expect(patch).toContain("-original");
-  expect(patch).toContain("+modified");
-  expect(patch).toContain("+added");
+  expect(patch).toContain("+committed");
+  expect(patch).toContain("GIT binary patch");
 });
 
-test("reapOrphanedPids terminates a process from a dead serverPid and prunes the registry", async () => {
-  const dir = freshDir("sdd-pids-");
-  const regPath = join(dir, "active-pids.json");
+test("reapOrphanedPids verifies OS start time: kills genuine orphan, ignores reused PID", async () => {
+  const regDir = freshDir("sdd-pids-");
 
-  const orphan = Bun.spawn([BUN, "-e", "setInterval(() => {}, 1000)"], {
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
+  // 1. Reused PID: record current process with a bogus start time and dead serverPid.
+  registerActivePid(regDir, {
+    jobId: "job-reused",
+    pid: process.pid,
+    pgid: process.pid,
+    serverPid: 999_999,
+    startedAt: Date.now() - 60_000,
+    lstart: "Mon Jan  1 00:00:00 1990",
   });
+  expect(reapOrphanedPids(regDir)).toBe(0);
+  expect(readdirSync(regDir)).toEqual([]);
+
+  // 2. Genuine detached orphan: real start time matches, dead serverPid.
+  const orphan = spawn(BUN, ["-e", "setInterval(() => {}, 1000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  const orphanExited = new Promise<void>((res) => orphan.once("exit", () => res()));
   try {
-    // Use an impossible/dead serverPid (999999) so reapOrphanedPids treats it as dead.
-    registerActivePid(regPath, {
+    registerActivePid(regDir, {
       jobId: "job-orphan",
-      pid: orphan.pid,
-      pgid: orphan.pid,
+      pid: orphan.pid!,
+      pgid: orphan.pid!,
       serverPid: 999_999,
       startedAt: Date.now(),
     });
-    const count = reapOrphanedPids(regPath);
-    expect(count).toBe(1);
-    await orphan.exited;
-    expect(JSON.parse(readFileSync(regPath, "utf8"))).toEqual([]);
+    expect(reapOrphanedPids(regDir)).toBe(1);
+    await orphanExited;
+    expect(readdirSync(regDir)).toEqual([]);
   } finally {
     try {
-      orphan.kill("SIGKILL");
+      process.kill(-orphan.pid!, "SIGKILL");
     } catch {
       /* already dead */
     }
