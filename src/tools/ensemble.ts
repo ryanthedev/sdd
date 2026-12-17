@@ -47,11 +47,14 @@ export const inputShape = {
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
 const DEFAULT_ENSEMBLE_WAIT_MS = 180_000;
-const VERDICT_LINE_RE = /^[ \t]*(?:[*_#>-]+[ \t]*)*VERDICT:[ \t]*(.+)$/im;
+const VERDICT_LINE_RE = /^[ \t]*(?:[*_#>]{1,4}[ \t]*)?VERDICT:[ \t]*(.+)$/gim;
 
 function extractVerdict(text: string): string | undefined {
-  const m = VERDICT_LINE_RE.exec(text);
-  return m?.[1]?.trim();
+  let last: string | undefined;
+  for (const m of text.matchAll(VERDICT_LINE_RE)) {
+    if (m[1]) last = m[1].trim();
+  }
+  return last;
 }
 
 export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
@@ -81,7 +84,6 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
           ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
           ...(args.effort !== undefined ? { effort: args.effort } : {}),
           readOnly,
-          timeoutMs: waitMs,
         };
         try {
           const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
@@ -106,15 +108,16 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
         heartbeat = setInterval(() => {
           tick++;
           const doneCount = jobIds.filter((id) => rt.jobStore.get(id)?.state !== "running").length;
-          void extra.sendNotification?.({
-            method: "notifications/progress",
-            params: {
-              progressToken: token,
-              progress: doneCount,
-              total: jobIds.length,
-              message: `ensemble: ${doneCount}/${jobIds.length} done (${tick * 15}s)`,
-            },
-          });
+          void extra
+            .sendNotification?.({
+              method: "notifications/progress",
+              params: {
+                progressToken: token,
+                progress: tick,
+                message: `ensemble: ${doneCount}/${jobIds.length} done (${tick * 15}s)`,
+              },
+            })
+            ?.catch(() => {});
         }, 15_000);
         heartbeat.unref?.();
       }

@@ -9,7 +9,7 @@ import { ok, type ToolModule } from "./shared.ts";
 export const name = "preflight";
 export const title = "Check video-pipeline external tool availability and versions";
 export const description =
-  "Checks whether the video-pipeline external CLIs (yt-dlp, mlx_whisper, ffmpeg, and optional uv/shazam) " +
+  "Checks whether the video-pipeline external CLIs (yt-dlp, mlx-whisper, ffmpeg) " +
   "are on PATH, meet minimum version requirements, and support required capabilities.";
 
 export const inputShape = {

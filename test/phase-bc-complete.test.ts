@@ -93,8 +93,11 @@ test("cross-process Gemini budget reservations track active peer spend and relea
     const release = reserveBudget("decision", 1.25);
     // Own PID is excluded from activeReservationsUsd to avoid double-counting;
     // simulate a peer alive PID file (e.g. parent PID) to verify aggregation.
-    const peerFile = join(dir, "reservations", `${process.ppid}-decision.json`);
-    writeFileSync(peerFile, JSON.stringify({ pid: process.ppid, pool: "decision", usd: 2.5, ts: Date.now() }));
+    const peerFile = join(dir, "sdd-reservations", `sdd-res-${process.ppid}-decision.json`);
+    writeFileSync(
+      peerFile,
+      JSON.stringify({ kind: "sdd-budget-reservation", pid: process.ppid, pool: "decision", usd: 2.5, ts: Date.now() }),
+    );
     expect(activeReservationsUsd("decision")).toBeCloseTo(2.5, 4);
     expect(activeReservationsUsd("vision")).toBe(0);
     release();
@@ -181,10 +184,21 @@ test("outputSchema validates JSON output and rejects missing required fields", a
     parseResult: (s) => ({ status: "done", summary: s, artifacts: [], raw: s }),
   };
 
-  const schema = { type: "object", required: ["verdict", "score"] };
+  const schema = {
+    type: "object",
+    required: ["verdict", "score"],
+    properties: { verdict: { type: "string" }, score: { type: "integer", minimum: 1, maximum: 10 } },
+  };
+  const badTypeUnit: WorkUnit = {
+    name: "json-bad-type",
+    buildArgs: () => [BUN, "-e", 'process.stdout.write("SDD_JSON_BEGIN\\n{\\"verdict\\":\\"ok\\",\\"score\\":\\"not-an-int\\"}\\nSDD_JSON_END\\n")'],
+    injectContract: (p) => p,
+    parseResult: (s) => ({ status: "done", summary: s, artifacts: [], raw: s }),
+  };
   const idOk = store.dispatch(okUnit, "check", { outputSchema: schema });
   const idBad = store.dispatch(badUnit, "check", { outputSchema: schema });
-  await store.wait([idOk, idBad], 5000);
+  const idBadType = store.dispatch(badTypeUnit, "check", { outputSchema: schema });
+  await store.wait([idOk, idBad, idBadType], 5000);
 
   expect(store.get(idOk)!.state).toBe("done");
   expect(store.get(idOk)!.result!.structuredOutput).toEqual({ verdict: "ok", score: 9 });
@@ -192,6 +206,9 @@ test("outputSchema validates JSON output and rejects missing required fields", a
   expect(store.get(idBad)!.state).toBe("failed");
   expect(store.get(idBad)!.result!.errorCode).toBe("contract_missing");
   expect(store.get(idBad)!.result!.summary).toContain("missing required field(s): score");
+
+  expect(store.get(idBadType)!.state).toBe("failed");
+  expect(store.get(idBadType)!.result!.summary).toContain("expected type integer");
 });
 
 test("ensemble tool fans out across adapters and extracts VERDICT lines", async () => {

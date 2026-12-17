@@ -45,15 +45,16 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
         heartbeat = setInterval(() => {
           tick++;
           const doneCount = args.jobIds.filter((id) => rt.jobStore.get(id)?.state !== "running").length;
-          void extra.sendNotification?.({
-            method: "notifications/progress",
-            params: {
-              progressToken: token,
-              progress: doneCount,
-              total: args.jobIds.length,
-              message: `wait: ${doneCount}/${args.jobIds.length} terminal (${tick * 15}s)`,
-            },
-          });
+          void extra
+            .sendNotification?.({
+              method: "notifications/progress",
+              params: {
+                progressToken: token,
+                progress: tick,
+                message: `wait: ${doneCount}/${args.jobIds.length} terminal (${tick * 15}s)`,
+              },
+            })
+            ?.catch(() => {});
         }, 15_000);
         heartbeat.unref?.();
       }

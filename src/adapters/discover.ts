@@ -329,6 +329,9 @@ export function discoverAdaptersFromDirs(dirs: string[]): Adapter[] {
   const byName = new Map<string, Adapter>();
   for (const dir of dirs) {
     for (const adapter of discoverAdapters(dir)) {
+      if (byName.has(adapter.name)) {
+        log(`adapter discovery: overriding "${adapter.name}" from ${dir}`);
+      }
       byName.set(adapter.name, adapter);
     }
   }

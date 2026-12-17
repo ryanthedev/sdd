@@ -963,22 +963,103 @@ function extractAndValidateJson(
     return { ok: false, error: `invalid JSON (${errMessage(e)})` };
   }
 
-  const expectedType = schema.type;
-  if (expectedType === "object") {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      return { ok: false, error: "expected JSON object" };
+  const err = validateJsonSchema(value, schema, "$");
+  if (err) return { ok: false, error: err };
+  return { ok: true, value };
+}
+
+function matchesJsonType(value: unknown, typeName: string): boolean {
+  switch (typeName) {
+    case "null":
+      return value === null;
+    case "boolean":
+      return typeof value === "boolean";
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value);
+    case "array":
+      return Array.isArray(value);
+    case "object":
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    default:
+      return true;
+  }
+}
+
+function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string | null {
+  if ("const" in schema && !Object.is(value, schema.const)) {
+    return `${path}: expected constant ${JSON.stringify(schema.const)}`;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.some((e) => Object.is(e, value) || JSON.stringify(e) === JSON.stringify(value))) {
+    return `${path}: value must be one of ${JSON.stringify(schema.enum)}`;
+  }
+  if (schema.type !== undefined) {
+    const types = Array.isArray(schema.type) ? schema.type.filter((t): t is string => typeof t === "string") : typeof schema.type === "string" ? [schema.type] : [];
+    if (types.length > 0 && !types.some((t) => matchesJsonType(value, t))) {
+      return `${path}: expected type ${types.join(" | ")}`;
     }
-    if (Array.isArray(schema.required)) {
-      const rec = value as Record<string, unknown>;
-      const missing = schema.required.filter((k): k is string => typeof k === "string" && !(k in rec));
-      if (missing.length > 0) {
-        return { ok: false, error: `missing required field(s): ${missing.join(", ")}` };
+  }
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+      return `${path}: string shorter than minLength ${schema.minLength}`;
+    }
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
+      return `${path}: string longer than maxLength ${schema.maxLength}`;
+    }
+  }
+  if (typeof value === "number") {
+    if (typeof schema.minimum === "number" && value < schema.minimum) {
+      return `${path}: number ${value} < minimum ${schema.minimum}`;
+    }
+    if (typeof schema.maximum === "number" && value > schema.maximum) {
+      return `${path}: number ${value} > maximum ${schema.maximum}`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      return `${path}: array shorter than minItems ${schema.minItems}`;
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      return `${path}: array longer than maxItems ${schema.maxItems}`;
+    }
+    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
+      const itemSchema = schema.items as Record<string, unknown>;
+      for (let i = 0; i < value.length; i++) {
+        const err = validateJsonSchema(value[i], itemSchema, `${path}[${i}]`);
+        if (err) return err;
       }
     }
-  } else if (expectedType === "array" && !Array.isArray(value)) {
-    return { ok: false, error: "expected JSON array" };
   }
-  return { ok: true, value };
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (Array.isArray(schema.required)) {
+      const missing = schema.required.filter((k): k is string => typeof k === "string" && !Object.hasOwn(rec, k));
+      if (missing.length > 0) {
+        return `${path}: missing required field(s): ${missing.join(", ")}`;
+      }
+    }
+    const props =
+      schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, unknown>)
+        : undefined;
+    if (props) {
+      for (const [k, propSchema] of Object.entries(props)) {
+        if (!Object.hasOwn(rec, k)) continue;
+        if (propSchema && typeof propSchema === "object" && !Array.isArray(propSchema)) {
+          const err = validateJsonSchema(rec[k], propSchema as Record<string, unknown>, `${path}.${k}`);
+          if (err) return err;
+        }
+      }
+    }
+    if (schema.additionalProperties === false && props) {
+      const extras = Object.keys(rec).filter((k) => !Object.hasOwn(props, k));
+      if (extras.length > 0) return `${path}: unexpected property(ies): ${extras.join(", ")}`;
+    }
+  }
+  return null;
 }
 
 function errMessage(e: unknown): string {

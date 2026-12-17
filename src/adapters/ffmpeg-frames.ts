@@ -99,11 +99,11 @@
  * `-vsync is deprecated. Use -fps_mode` notice. The parsing facts are now
  * measured, not inferred.
  */
-import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
-import { resolveContainedPath } from "../lib/path-barricade.ts";
+import { assertNotSensitivePath, resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "ffmpeg-frames";
 export const binary = "ffmpeg";
@@ -233,6 +233,19 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
 
   const manifestPath = join(outDir, "manifest.json");
   try {
+    assertNotSensitivePath("ffmpeg-frames", manifestPath, "manifest.json");
+    try {
+      if (lstatSync(manifestPath).isSymbolicLink()) {
+        return {
+          status: "failed",
+          summary: `ffmpeg-frames: refusing to write manifest through symlink: ${manifestPath}`,
+          artifacts: [],
+          raw: stdout,
+        };
+      }
+    } catch {
+      // Does not exist yet — safe to create.
+    }
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   } catch (e) {
     return {
