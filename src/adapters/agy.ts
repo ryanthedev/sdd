@@ -308,7 +308,8 @@ export const defaultKind = DEFAULT_KIND;
 
 // Compile-time-only proof that this module's exports satisfy the multi-
 // capability port shape — discoverAdapters duck-types at runtime, so this is
-// the only place a signature drift would be caught by tsc.
+export const envAllowlist: readonly string[] = ["AGY_*", "ANTIGRAVITY_*", "GEMINI_*", "GOOGLE_*"];
+
 const _check: MultiAdapterModule = {
   name,
   capabilities,
@@ -316,6 +317,7 @@ const _check: MultiAdapterModule = {
   effortLevels,
   supportsReadOnly,
   readOnlyNote,
+  envAllowlist,
   readModels,
   parseModels,
 };

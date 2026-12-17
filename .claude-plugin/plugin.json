@@ -22,6 +22,8 @@
     "sdd": {
       "command": "bun",
       "args": [
+        "--config=${CLAUDE_PLUGIN_ROOT}/assets/gemini-bunfig.toml",
+        "--no-env-file",
         "run",
         "${CLAUDE_PLUGIN_ROOT}/src/server.ts"
       ]

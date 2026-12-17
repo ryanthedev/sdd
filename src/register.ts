@@ -125,34 +125,58 @@ export async function startServer(): Promise<void> {
     );
   }
 
-  installShutdownHandlers(server, runtime);
-
   const transport = new StdioServerTransport();
+  installShutdownHandlers(server, runtime, transport);
   await server.connect(transport);
   log(`sdd ${version} connected (${tools.length} tools)`);
 }
 
+/** Hard ceiling for shutdown reaping before forcing process exit. */
+const SHUTDOWN_DEADLINE_MS = 5_000;
+
 /**
- * Exit cleanly on SIGINT/SIGTERM: reap every tracked child (JobStore.shutdown),
- * THEN close the transport and exit 0 — rather than letting the default signal
- * disposition terminate with 130. Reaping is composed explicitly here instead
- * of via JobStore's own opt-in signal handlers, so the shutdown sequence is
- * deterministic (reap, then close, then exit) instead of two independent
- * SIGINT handlers racing each other.
+ * Exit cleanly on SIGINT/SIGTERM/SIGHUP, transport/stdin EOF, or fatal error:
+ * reap every tracked child (JobStore.shutdown), THEN close the transport and
+ * exit — guarded by a hard deadline so a wedged child can never leave the
+ * server alive as a zombie.
  */
-function installShutdownHandlers(server: McpServer, runtime: Runtime): void {
+function installShutdownHandlers(
+  server: McpServer,
+  runtime: Runtime,
+  transport: StdioServerTransport,
+): void {
   let shuttingDown = false;
-  const shutdown = (signal: NodeJS.Signals): void => {
+  const shutdown = (reason: string, exitCode = 0): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log(`received ${signal}, shutting down`);
+    log(`${reason}, shutting down`);
+    const forceExit = setTimeout(() => {
+      log(`shutdown exceeded ${SHUTDOWN_DEADLINE_MS}ms deadline, forcing exit`);
+      process.exit(exitCode);
+    }, SHUTDOWN_DEADLINE_MS);
+    forceExit.unref?.();
+
     void runtime.jobStore
       .shutdown()
       .catch((e: unknown) => log("error reaping jobs:", e instanceof Error ? e.message : String(e)))
       .then(() => server.close())
       .catch((e: unknown) => log("error during shutdown:", e instanceof Error ? e.message : String(e)))
-      .finally(() => process.exit(0));
+      .finally(() => {
+        clearTimeout(forceExit);
+        process.exit(exitCode);
+      });
   };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("received SIGINT", 0));
+  process.on("SIGTERM", () => shutdown("received SIGTERM", 0));
+  process.on("SIGHUP", () => shutdown("received SIGHUP", 0));
+  transport.onclose = () => shutdown("stdio transport closed", 0);
+  process.stdin.once("end", () => shutdown("stdin EOF", 0));
+  process.on("uncaughtException", (err) => {
+    log("uncaughtException:", err instanceof Error ? err.stack ?? err.message : String(err));
+    shutdown("uncaughtException", 1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    log("unhandledRejection:", reason instanceof Error ? reason.stack ?? reason.message : String(reason));
+    shutdown("unhandledRejection", 1);
+  });
 }

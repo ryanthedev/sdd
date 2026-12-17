@@ -85,15 +85,28 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, _stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode);
+export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr);
 }
+
+export const envAllowlist: readonly string[] = [
+  "ANTHROPIC_*",
+  "CLAUDE_*",
+  "AWS_*",
+  "CLOUD_ML_REGION",
+  "VERTEX_REGION_*",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "API_TIMEOUT_MS",
+  "MAX_THINKING_TOKENS",
+  "DISABLE_TELEMETRY",
+];
 
 const _check: FlatAdapterModule = {
   name,
   effortLevels,
   supportsReadOnly,
   models,
+  envAllowlist,
   buildArgs,
   injectContract,
   parseResult,

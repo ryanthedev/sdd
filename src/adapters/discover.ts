@@ -128,6 +128,14 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     missing.push("models");
   }
 
+  const envAllowlist = mod.envAllowlist;
+  if (
+    envAllowlist !== undefined &&
+    (!Array.isArray(envAllowlist) || !envAllowlist.every((k) => typeof k === "string" && k.length > 0))
+  ) {
+    missing.push("envAllowlist");
+  }
+
   // Live model discovery is all-or-nothing, mirroring readLimits/parseLimits.
   const readModels = mod.readModels;
   const parseModels = mod.parseModels;
@@ -159,6 +167,7 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     supportsReadOnly: typeof supportsReadOnly === "boolean" ? supportsReadOnly : undefined,
     readOnlyNote: typeof readOnlyNote === "string" ? readOnlyNote : undefined,
     models: isModelInfoList(models) ? models : undefined,
+    envAllowlist: Array.isArray(envAllowlist) ? (envAllowlist as readonly string[]) : undefined,
     readModels: isModelsProbe(readModels) ? readModels : undefined,
     parseModels: typeof parseModels === "function" ? (parseModels as Adapter["parseModels"]) : undefined,
   };

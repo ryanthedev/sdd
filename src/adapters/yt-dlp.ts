@@ -327,5 +327,7 @@ function stderrTail(stderr: string): string {
   return ` — stderr tail: ${tail.replaceAll("\n", " | ")}`;
 }
 
-const _check: FlatAdapterModule = { name, probeable, buildArgs, injectContract, parseResult };
+export const envAllowlist: readonly string[] = ["YTDLP_*"];
+
+const _check: FlatAdapterModule = { name, probeable, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

@@ -70,3 +70,24 @@ test(
   },
   30_000,
 );
+
+test(
+  "server exits cleanly when stdin closes (MCP client disconnect)",
+  async () => {
+    const proc = Bun.spawn(["bun", "run", SERVER_PATH], {
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+
+    try {
+      await waitForStderr(proc.stderr, "9 tools", 20_000);
+      proc.stdin.end();
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }
+  },
+  30_000,
+);

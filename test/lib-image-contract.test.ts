@@ -52,7 +52,7 @@ test("the save path is appended as the final line, matching what the contract pr
 test("the LAST marker wins, so an echoed contract cannot masquerade as the result", () => {
   const dir = freshDir();
   const real = join(dir, "real.png");
-  writeFileSync(real, "x");
+  writeFileSync(real, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   // The harness echoes the injected instruction (which contains a marker-shaped
   // line) before printing its true result. First-match parsing would take the
   // echo — and the echoed path does not exist, so this would read as a failure.

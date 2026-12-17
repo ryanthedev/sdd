@@ -32,7 +32,13 @@ export const inputShape = {
         "harness's kinds; asking for one it doesn't have is an error, never a silent fallback.",
     ),
   cwd: z.string().optional().describe("Working directory for the child process. Defaults to the server's cwd."),
-  timeoutMs: z.number().int().positive().optional().describe("Adapter-specific advisory timeout in ms."),
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(24 * 60 * 60 * 1000)
+    .optional()
+    .describe("Hard wall-clock timeout in ms (max 24h). JobStore terminates the process group if exceeded."),
   model: z
     .string()
     .min(1)

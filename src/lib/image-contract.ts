@@ -21,17 +21,23 @@
  * nobody tested. agy keeps its historical `AGY_IMAGE_SAVED:` spelling via
  * `markerFor` so its existing transcripts and tests stay valid.
  */
-import { existsSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import type { RunContext } from "../adapters/types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
+import { realpathOrNearest, resolveContainedPath } from "./path-barricade.ts";
+
+/** PNG 4-byte signature prefix (`\x89PNG`). */
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47] as const;
 
 /**
  * Build the marker regex for a harness. `g` so every occurrence can be
  * enumerated and the LAST taken — a harness that echoes the injected contract
  * back would otherwise have its own instruction text parsed as the result.
+ * Uses a single non-backtracking prefix class (no nested quantifiers) to avoid
+ * ReDoS on lines of repeated punctuation.
  */
 export function markerFor(marker: string): RegExp {
-  return new RegExp(`^${marker}:\\s*(.+)$`, "gm");
+  return new RegExp(`^[ \\t]*(?:[*_\`>]{1,4}[ \\t]*)?${marker}:[*_\`]*[ \\t]*(.+)$`, "gm");
 }
 
 /**
@@ -68,19 +74,29 @@ export function appendSavePath(prompt: string, outPath: string): string {
 /**
  * Classify a finished image job.
  *
- * Order matters. The marker is checked BEFORE the exit code so a harness that
- * exits non-zero after successfully writing the file is still reported as a
- * failure (we do not trust a job we know errored) while a harness that exits 0
- * with no marker is also a failure — the silent-misparse backstop. The final
- * `existsSync` is what separates "claimed" from "did": a harness can print
- * anything, but the file is either there or it isn't.
+ * Non-zero exit is checked first so auth/crash errors surface their stderr tail
+ * instead of masquerading as a missing marker. On exit 0, the LAST marker must
+ * appear, match any requested `ctx.opts.outputPath`, point to a valid PNG file,
+ * and (when `ctx.startedAtMs` is present) not predate the job.
  */
 export function parseImageResult(
   harness: string,
   markerRe: RegExp,
   stdout: string,
   exitCode: number,
+  stderr = "",
+  ctx?: RunContext,
 ): AdapterResult {
+  if (exitCode !== 0) {
+    const tail = stderrTail(stderr);
+    const detail = tail ? `: ${tail}` : "";
+    return {
+      status: "failed",
+      summary: `${harness}: exited with code ${exitCode}${detail}`,
+      artifacts: [],
+      raw: stdout,
+    };
+  }
   const match = lastMatch(markerRe, stdout);
   if (!match) {
     return {
@@ -90,9 +106,18 @@ export function parseImageResult(
       raw: stdout,
     };
   }
-  const savedPath = match.trim();
-  if (exitCode !== 0) {
-    return { status: "failed", summary: `${harness}: exited with code ${exitCode}`, artifacts: [], raw: stdout };
+  const savedPath = match.trim().replace(/^[`*_]+|[`*_]+$/g, "");
+  if (ctx?.opts.outputPath) {
+    const expected = realpathOrNearest(resolveImageOutputPath(harness, ctx.opts));
+    const actual = realpathOrNearest(savedPath);
+    if (actual !== expected) {
+      return {
+        status: "failed",
+        summary: `${harness}: reported path (${savedPath}) does not match requested outputPath (${ctx.opts.outputPath})`,
+        artifacts: [],
+        raw: stdout,
+      };
+    }
   }
   if (!existsSync(savedPath)) {
     return {
@@ -102,12 +127,75 @@ export function parseImageResult(
       raw: stdout,
     };
   }
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(savedPath);
+  } catch {
+    return {
+      status: "failed",
+      summary: `${harness}: reported output file does not exist: ${savedPath}`,
+      artifacts: [],
+      raw: stdout,
+    };
+  }
+  if (!st.isFile() || st.size < PNG_MAGIC.length || !hasPngMagic(savedPath)) {
+    return {
+      status: "failed",
+      summary: `${harness}: reported output file is not a valid PNG: ${savedPath}`,
+      artifacts: [],
+      raw: stdout,
+    };
+  }
+  if (ctx?.startedAtMs !== undefined && st.mtimeMs < ctx.startedAtMs - 1000) {
+    return {
+      status: "failed",
+      summary: `${harness}: reported output file predates this job (stale file): ${savedPath}`,
+      artifacts: [],
+      raw: stdout,
+    };
+  }
   return { status: "done", summary: `${harness}: saved PNG to ${savedPath}`, artifacts: [savedPath], raw: stdout };
+}
+
+function hasPngMagic(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(PNG_MAGIC.length);
+    const n = readSync(fd, buf, 0, PNG_MAGIC.length, 0);
+    if (n < PNG_MAGIC.length) return false;
+    return PNG_MAGIC.every((byte, i) => buf[i] === byte);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function stderrTail(stderr: string): string {
+  const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const raw = lines.slice(-3).join(" | ");
+  const sanitized = redactSecrets(raw);
+  return sanitized.length > 300 ? `…${sanitized.slice(-300)}` : sanitized;
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]")
+    .replace(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, "$1[REDACTED]");
 }
 
 /** Best-effort marker label for an error message; cosmetic only. */
 function markerName(re: RegExp): string {
-  return re.source.replace(/^\^/, "").replace(/:.*$/, "");
+  const m = /([A-Z0-9_]+):/.exec(re.source);
+  return m?.[1] ?? re.source.replace(/^\^/, "").replace(/:.*$/, "");
 }
 
 /** Last match's capture group, or undefined. Resets `lastIndex` for reuse. */
@@ -137,19 +225,5 @@ export function resolveImageOutputPath(harness: string, opts: DispatchOpts): str
   if (!raw.toLowerCase().endsWith(".png")) {
     throw new TypeError(`${harness}: opts.outputPath must end with .png, got: ${raw}`);
   }
-  if (isAbsolute(raw)) return raw;
-
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolveBase(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `${harness}: opts.outputPath escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
-}
-
-function resolveBase(cwd: string): string {
-  return isAbsolute(cwd) ? cwd : resolve(cwd);
+  return resolveContainedPath(harness, raw, opts.cwd, "opts.outputPath");
 }

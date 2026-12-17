@@ -37,9 +37,16 @@ export function injectReviewContract(prompt: string): string {
  * actually producing a structured review is caught rather than trusted. `name`
  * is the adapter name, only used to phrase the failure summary.
  */
-export function parseReviewResult(name: string, stdout: string, exitCode: number): AdapterResult {
+export function parseReviewResult(
+  name: string,
+  stdout: string,
+  exitCode: number,
+  stderr = "",
+): AdapterResult {
   if (exitCode !== 0) {
-    return { status: "failed", summary: `${name} exited ${exitCode}`, artifacts: [], raw: stdout };
+    const tail = stderrTail(stderr);
+    const detail = tail ? `: ${tail}` : "";
+    return { status: "failed", summary: `${name} exited ${exitCode}${detail}`, artifacts: [], raw: stdout };
   }
   if (!VERDICT_RE.test(stdout) || !FINDINGS_RE.test(stdout)) {
     return {
@@ -50,4 +57,14 @@ export function parseReviewResult(name: string, stdout: string, exitCode: number
     };
   }
   return { status: "done", summary: stdout.trim(), artifacts: [], raw: stdout };
+}
+
+function stderrTail(stderr: string): string {
+  const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const raw = lines.slice(-3).join(" | ");
+  const sanitized = raw
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]")
+    .replace(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, "$1[REDACTED]");
+  return sanitized.length > 300 ? `…${sanitized.slice(-300)}` : sanitized;
 }

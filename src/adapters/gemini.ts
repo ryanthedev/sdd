@@ -43,5 +43,7 @@ export const capabilities: Record<string, UsageCapability> = {
 /** Decisions are what `gemini` means with no `kind`. */
 export const defaultKind = DEFAULT_KIND;
 
-const _check: MultiAdapterModule = { name, capabilities, defaultKind };
+export const envAllowlist: readonly string[] = ["GEMINI_API_KEY", "SDD_*", "CLAUDE_PLUGIN_ROOT", "BUN_OPTIONS"];
+
+const _check: MultiAdapterModule = { name, capabilities, defaultKind, envAllowlist };
 void _check;
