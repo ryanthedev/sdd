@@ -31,7 +31,9 @@ Everything here was mined from the user's own past operations (a multi-commander
 
 - **Recall.** Search engram for the project and for "commander". Look for an existing operation folder (section 2) with a resume point. If one exists, you are a successor: read it and continue, don't restart.
 - **Size check.** If the task has fewer than three parts that can proceed independently, this skill is overkill. Do it yourself or hand it to one subagent, and say so in one line.
-- **You are in herdr-core.** `$HC_TERMINAL_ID` is set when this session runs in the Herdr app. Use `hc` for every terminal you start. The `herdr_*` MCP tools (derp-dev) drive the older herdr server, whose terminals the user cannot see; a whole upublish operation was launched there by mistake and had to be moved.
+- **Pick the interactive-pane runtime by host.**
+  - **Herdr (`$HC_TERMINAL_ID` set):** use `hc` for every terminal you start. The `herdr_*` MCP tools (derp-dev) drive the older herdr server, whose terminals the user cannot see; a whole upublish operation was launched there by mistake and had to be moved.
+  - **Omni Loop (`CONTEXT.md` / `omni` CLI present):** use `omni spawn --label loops_thread=<thread_id> --label loops_kind=helper -- <command>` for interactive workers, `omni msg send --to-loop <thread_id> --delivery nudge "<text>"` for structured coordination, and `omni capture`/`omni read` to inspect panes. Keep using `sdd` (`dispatch`) for bounded headless reviews, ensembles, quota probes, Gemini Decisions, image gen, and video ingest — Omni and SDD complement each other.
 
 ## 1. Standing rules (the user's, non-negotiable)
 
@@ -70,7 +72,7 @@ grep -qx '.commander/' .git/info/exclude || echo '.commander/' >> .git/info/excl
 
 | Lane | Use it for | How |
 |---|---|---|
-| **Interactive commander (hc)** | A long, multi-step track that will hit approval prompts, need steering, or outlive a single turn | `hc run --bg` a Claude Code, codex or agy session (section 5) |
+| **Interactive commander (`hc` or `omni`)** | A long, multi-step track that will hit approval prompts, need steering, or outlive a single turn | `hc run --bg` in Herdr (section 5), or `omni spawn --label loops_thread=<id> --label loops_kind=helper` + `omni msg` inside an Omni Loop |
 | **Agent-tool subagent** | A bounded research, review or build step with a clear return | The Agent tool. Brief it with the `oberskills:agent` contract |
 | **sdd job** | A second opinion, an ensemble review, an image, decision-model ranking | `dispatch` per `subagent-driven-development`, including its recipes (quota-first, worktree writers, ranked ensemble) |
 | **Workflow tool** | A scripted fan-out of many agents | Only when the user explicitly asked for a workflow. The tool requires that opt-in |

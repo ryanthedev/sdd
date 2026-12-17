@@ -31,10 +31,14 @@ import { type WriteStream, closeSync, createWriteStream, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
-import type { AdapterResult, DispatchOpts, Job, UsageRecord } from "../types.ts";
+import type { AdapterResult, DispatchOpts, Job, JobState, UsageRecord } from "../types.ts";
+import { recordCooldown } from "./cooldown.ts";
+import { classifyFailure } from "./error-classify.ts";
 import type { LedgerInput } from "./ledger.ts";
 import { newJobId } from "./ids.ts";
 import { log } from "./log.ts";
+import { reapOrphanedPids, registerActivePid, unregisterActivePid } from "./pid-registry.ts";
+import { captureAndRemoveWorktree, createManagedWorktree, type ManagedWorktree } from "./worktree.ts";
 
 /** Default `wait` timeout when the caller passes none — short, poll-friendly. */
 const DEFAULT_WAIT_MS = 30_000;
@@ -204,6 +208,8 @@ export interface JobStoreOptions {
   maxRetainedJobs?: number;
   /** Max recursive SDD nesting depth (SDD_DEPTH). Default 3. */
   maxDepth?: number;
+  /** Optional path to the on-disk active-PID registry for orphan reaping across crashes. */
+  pidRegistryPath?: string;
 }
 
 /** Partial view returned by `wait`. `unknown` reports ids that name no tracked job. */
@@ -222,6 +228,7 @@ interface TrackedJob {
   job: Job;
   adapter: WorkUnit;
   opts: DispatchOpts;
+  worktree?: ManagedWorktree;
   child: ChildProcess;
   logStream: WriteStream;
   stdout: BoundedTailBuffer;
@@ -257,6 +264,7 @@ export class JobStore {
   readonly #maxOutputChars: number;
   readonly #maxRetainedJobs: number;
   readonly #maxDepth: number;
+  readonly #pidRegistryPath?: string;
   #signalHandlers?: { sigint: () => void; sigterm: () => void };
   #shuttingDown = false;
   #shutdownPromise?: Promise<void>;
@@ -271,6 +279,8 @@ export class JobStore {
     this.#maxOutputChars = opts.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
     this.#maxRetainedJobs = opts.maxRetainedJobs ?? DEFAULT_MAX_RETAINED_JOBS;
     this.#maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
+    this.#pidRegistryPath = opts.pidRegistryPath;
+    if (this.#pidRegistryPath) reapOrphanedPids(this.#pidRegistryPath);
     if (opts.installSignalHandlers) this.#installSignalHandlers();
   }
 
@@ -298,13 +308,29 @@ export class JobStore {
     this.#assertValidAdapter(adapter);
     if (typeof prompt !== "string") throw new TypeError("dispatch: prompt must be a string");
 
-    const cwd = this.#resolveCwd(opts.cwd);
-    const argv = this.#buildArgv(adapter, prompt, opts);
-
+    const baseCwd = this.#resolveCwd(opts.cwd);
     const id = newJobId();
-    const logPath = this.#openLogPath(id);
 
-    this.#spawnAndTrack(id, adapter, cwd, logPath, argv, opts, currentDepth + 1);
+    let worktree: ManagedWorktree | undefined;
+    let effectiveCwd = baseCwd;
+    let effectiveOpts = opts;
+    if (opts.isolation === "worktree") {
+      worktree = createManagedWorktree(baseCwd, id);
+      effectiveCwd = worktree.wtDir;
+      effectiveOpts = { ...opts, cwd: worktree.wtDir };
+    }
+
+    let argv: string[];
+    let logPath: string;
+    try {
+      argv = this.#buildArgv(adapter, prompt, effectiveOpts);
+      logPath = this.#openLogPath(id);
+    } catch (e) {
+      if (worktree) captureAndRemoveWorktree(worktree, join(this.#logDir, `${id}.unused.patch`));
+      throw e;
+    }
+
+    this.#spawnAndTrack(id, adapter, effectiveCwd, logPath, argv, effectiveOpts, currentDepth + 1, worktree);
     return id;
   }
 
@@ -315,12 +341,23 @@ export class JobStore {
     return { ...tracked.job }; // copy — callers never mutate internal state
   }
 
+  /** List tracked jobs (newest first), optionally filtered by lifecycle state. */
+  list(state?: JobState): Job[] {
+    const out: Job[] = [];
+    for (const tracked of this.#jobs.values()) {
+      if (state && tracked.job.state !== state) continue;
+      out.push({ ...tracked.job });
+    }
+    return out.reverse();
+  }
+
   /**
-   * Block until every known job in `jobIds` is terminal, or until `timeoutMs`
+   * Block until every known job in `jobIds` is terminal (mode: "all", default)
+   * or until any one known job is terminal (mode: "any"), or until `timeoutMs`
    * elapses — whichever comes first. Never blocks past the (clamped) timeout.
    * Returns a partial classification; unknown ids are reported, not thrown.
    */
-  async wait(jobIds: string[], timeoutMs?: number): Promise<WaitResult> {
+  async wait(jobIds: string[], timeoutMs?: number, mode: "all" | "any" = "all"): Promise<WaitResult> {
     const timeout = this.#clampTimeout(timeoutMs);
 
     const known: TrackedJob[] = [];
@@ -338,7 +375,8 @@ export class JobStore {
         timer = setTimeout(res, timeout);
         timer.unref?.(); // a pending wait-timer must not keep the process alive
       });
-      await Promise.race([Promise.all(known.map((t) => t.done)), timed]);
+      const waitTarget = mode === "any" ? Promise.race(known.map((t) => t.done)) : Promise.all(known.map((t) => t.done));
+      await Promise.race([waitTarget, timed]);
       if (timer) clearTimeout(timer);
     }
 
@@ -456,6 +494,7 @@ export class JobStore {
     argv: string[],
     opts: DispatchOpts,
     nextDepth: number,
+    worktree?: ManagedWorktree,
   ): void {
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd,
@@ -464,6 +503,16 @@ export class JobStore {
       env: buildChildEnv(adapter.envAllowlist, nextDepth), // filtered when allowlist declared; never written to log
       shell: false, // explicit: the prompt is data, never interpreted by a shell
     });
+
+    if (this.#pidRegistryPath && child.pid !== undefined) {
+      registerActivePid(this.#pidRegistryPath, {
+        jobId: id,
+        pid: child.pid,
+        pgid: child.pid,
+        serverPid: process.pid,
+        startedAt: Date.now(),
+      });
+    }
 
     const logStream = createWriteStream(logPath, { flags: "a", mode: 0o600 });
     // The log is a debugging aid, never the result (that comes from the captured
@@ -529,6 +578,7 @@ export class JobStore {
       job,
       adapter,
       opts,
+      worktree,
       child,
       logStream,
       stdout,
@@ -579,7 +629,18 @@ export class JobStore {
         if ((tracked.terminated || forcedDrain) && child.pid !== undefined) {
           this.#signalGroup(child.pid, "SIGKILL", false);
         }
+        if (this.#pidRegistryPath) unregisterActivePid(this.#pidRegistryPath, id);
         finish();
+        if (tracked.worktree) {
+          const patchPath = join(this.#logDir, `${id}.patch`);
+          const saved = captureAndRemoveWorktree(tracked.worktree, patchPath);
+          if (saved && job.result && !job.result.artifacts.includes(saved)) {
+            job.result = { ...job.result, artifacts: [...job.result.artifacts, saved] };
+          }
+        }
+        if (job.state === "failed" && (job.result?.errorCode === "quota" || job.result?.errorCode === "rate_limit")) {
+          recordCooldown(job.adapter, job.result.summary);
+        }
         job.finishedAt = Date.now();
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
         tracked.stdout.clear();
@@ -623,6 +684,7 @@ export class JobStore {
           summary: `spawn error: ${err.message}`,
           artifacts: [],
           raw: stdout.toString(),
+          errorCode: "spawn_error",
         };
       }),
     );
@@ -646,13 +708,20 @@ export class JobStore {
         summary: `timed out after ${tracked.timeoutMs}ms`,
         artifacts: [],
         raw: stdout,
+        errorCode: "timeout",
       };
       return;
     }
 
     if (signal) {
       job.state = "failed";
-      job.result = { status: "failed", summary: `terminated by signal ${signal}`, artifacts: [], raw: stdout };
+      job.result = {
+        status: "failed",
+        summary: `terminated by signal ${signal}`,
+        artifacts: [],
+        raw: stdout,
+        errorCode: "cancelled",
+      };
       return;
     }
 
@@ -663,7 +732,13 @@ export class JobStore {
     // exit by itself is still a terminated job: never trust a parser on it.
     if (tracked.terminated) {
       job.state = "failed";
-      job.result = { status: "failed", summary: `cancelled (exit code ${exitCode})`, artifacts: [], raw: stdout };
+      job.result = {
+        status: "failed",
+        summary: `cancelled (exit code ${exitCode})`,
+        artifacts: [],
+        raw: stdout,
+        errorCode: "cancelled",
+      };
       return;
     }
 
@@ -673,8 +748,18 @@ export class JobStore {
       result = adapter.parseResult(stdout, stderr, exitCode, ctx);
     } catch (e) {
       job.state = "failed";
-      job.result = { status: "failed", summary: `parseResult threw: ${errMessage(e)}`, artifacts: [], raw: stdout };
+      job.result = {
+        status: "failed",
+        summary: `parseResult threw: ${errMessage(e)}`,
+        artifacts: [],
+        raw: stdout,
+        errorCode: "unknown",
+      };
       return;
+    }
+
+    if (result.status !== "done" && !result.errorCode) {
+      result = { ...result, errorCode: classifyFailure(result.summary, stderr) };
     }
 
     job.result = result;

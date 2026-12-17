@@ -34,10 +34,22 @@ export function createResultTool(rt: Runtime): ToolModule<typeof inputShape> {
         return err(`unknown job id "${args.jobId}"`, { code: "unknown_job" });
       }
       if (job.state === "running" || !job.result) {
-        return ok(`job ${job.id} is still running`, { jobId: job.id, status: "running" as const });
+        return ok(`job ${job.id} is still running`, {
+          jobId: job.id,
+          status: "running" as const,
+          logPath: job.logPath,
+        });
       }
-      const { status, summary, artifacts, raw } = job.result;
-      return ok(`job ${job.id} ${status}: ${summary}`, { jobId: job.id, status, summary, artifacts, raw });
+      const { status, summary, artifacts, raw, errorCode } = job.result;
+      return ok(`job ${job.id} ${status}: ${summary}`, {
+        jobId: job.id,
+        status,
+        summary,
+        artifacts,
+        raw,
+        logPath: job.logPath,
+        ...(errorCode ? { errorCode } : {}),
+      });
     },
   };
 }

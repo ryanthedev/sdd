@@ -21,6 +21,10 @@ export const description =
 export const inputShape = {
   jobIds: z.array(z.string().min(1)).min(1).describe("Job ids to wait on."),
   timeoutMs: z.number().int().positive().optional().describe("Max time to block, in ms. Defaults to a short poll-friendly timeout."),
+  mode: z
+    .enum(["all", "any"])
+    .optional()
+    .describe('Wait mode: "all" (default) waits for every job; "any" returns as soon as any one job finishes.'),
 };
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
@@ -34,7 +38,7 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      const result = await rt.jobStore.wait(args.jobIds, args.timeoutMs);
+      const result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all");
       const results = result.done.flatMap((jobId) => {
         const job = rt.jobStore.get(jobId);
         if (!job) return [];
@@ -46,6 +50,8 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
             status: job.result?.status ?? job.state,
             summary: job.result?.summary ?? "",
             artifacts: job.result?.artifacts ?? [],
+            logPath: job.logPath,
+            ...(job.result?.errorCode ? { errorCode: job.result.errorCode } : {}),
           },
         ];
       });

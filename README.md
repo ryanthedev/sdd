@@ -31,7 +31,7 @@ Three moves, and the first one never blocks:
 2. Check in with `status`, or block on `wait` until it's done.
 3. Collect the structured result with `result`.
 
-Nine MCP tools drive the whole thing: `dispatch`, `status`, `result`, `wait`, `cancel`, `list_adapters`, `list_models`, `check_adapter`, and `usage`. Job state lives in memory for the session, so a server restart clears it; what persists is one line per finished job in the spend ledger (`~/.local/state/sdd/ledger.jsonl`), which `usage` reads.
+Ten MCP tools drive the whole thing: `dispatch`, `status`, `result`, `wait`, `cancel`, `list_adapters`, `list_jobs`, `list_models`, `check_adapter`, and `usage` (plus the `sdd` CLI binary for non-MCP scripts and CI). Pass `isolation: "worktree"` on `dispatch` to run a writable job in a disposable git worktree and collect a `.patch` artifact automatically, `fallback: [...]` to route around cooled-down/missing adapters, and `mode: "any"` on `wait` to avoid straggler stalls. Job state lives in memory for the session (with an on-disk active-PID registry to reap orphans after crashes); what persists across restarts is one line per finished job in the spend ledger (`~/.local/state/sdd/ledger.jsonl`), which `usage` reads.
 
 You could background a process from Bash and grep its stdout. What you'd be missing is the backstop: every adapter validates an output-contract marker before it calls a job `done`, so a harness that exits 0 without doing the work gets reported as `failed` instead of quietly passing. A misparsed flag, a swallowed prompt, a model that answered the wrong question. Those show up as failures here. In a shell one-liner they show up as a green checkmark.
 
@@ -46,7 +46,7 @@ It ships in the [rtd marketplace](https://github.com/ryanthedev/rtd-claude-inn).
 /plugin install sdd@rtd
 ```
 
-That wires up the MCP server and auto-discovers the `subagent-driven-development`, `commander` and `video-ingest` skills. `commander` runs a whole task as a multi-agent operation: Claude acts as your proxy, charters 3-5 tracks, staffs them with interactive agents in herdr-core (`hc`), subagents and sdd jobs, then verifies and merges. You'll need `bun >= 1.3.0`. Run `bun install` for the two deps (`@modelcontextprotocol/sdk`, `zod`).
+That wires up the MCP server and auto-discovers the `subagent-driven-development`, `commander` and `video-ingest` skills. `commander` runs a whole task as a multi-agent operation: Claude acts as your proxy, charters 3-5 tracks, staffs them with interactive agents in herdr-core (`hc`) or Omni Loops (`omni`), subagents and sdd jobs, then verifies and merges. You'll need `bun >= 1.3.3`. Run `bun install` for the two deps (`@modelcontextprotocol/sdk`, `zod`).
 
 The video pipeline also shells out to three tools that `bun install` doesn't manage. Grab them and run the preflight:
 

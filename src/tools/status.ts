@@ -36,6 +36,7 @@ export function createStatusTool(rt: Runtime): ToolModule<typeof inputShape> {
         jobId: job.id,
         adapter: job.adapter,
         state: job.state,
+        logPath: job.logPath,
         ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
       });
     },

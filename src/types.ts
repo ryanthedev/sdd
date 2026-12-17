@@ -22,11 +22,25 @@ export type JobState = "running" | "done" | "failed";
  * status, a human summary, any produced artifact paths, and the raw text kept
  * for debugging.
  */
+/** Stable machine-readable failure category attached to failed AdapterResults. */
+export type ErrorCode =
+  | "auth"
+  | "quota"
+  | "rate_limit"
+  | "timeout"
+  | "cancelled"
+  | "invalid_model"
+  | "contract_missing"
+  | "spawn_error"
+  | "transient"
+  | "unknown";
+
 export interface AdapterResult {
   status: "done" | "failed";
   summary: string;
   artifacts: string[];
   raw: string;
+  errorCode?: ErrorCode;
 }
 
 /**
@@ -40,6 +54,7 @@ export interface DispatchOpts {
   timeoutMs?: number;
   readOnly?: boolean;
   serviceTier?: string;
+  isolation?: "worktree";
   [k: string]: unknown;
 }
 

@@ -15,10 +15,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { z } from "zod";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
+import { defaultPidRegistryPath } from "./lib/pid-registry.ts";
 import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
 import { createDispatchTool } from "./tools/dispatch.ts";
 import { createListAdaptersTool } from "./tools/list-adapters.ts";
+import { createListJobsTool } from "./tools/list-jobs.ts";
 import { createListModelsTool } from "./tools/list-models.ts";
 import { createResultTool } from "./tools/result.ts";
 import { governorDir } from "./lib/governor.ts";
@@ -92,6 +94,7 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createWaitTool(rt)),
     defineTool(createCancelTool(rt)),
     defineTool(createListAdaptersTool(rt)),
+    defineTool(createListJobsTool(rt)),
     defineTool(createListModelsTool(rt)),
     defineTool(createCheckTool(rt)),
     defineTool(createUsageTool(rt)),
@@ -107,7 +110,13 @@ export async function startServer(): Promise<void> {
   const version = readVersion();
   const server = new McpServer({ name: "sdd", version }, { instructions: INSTRUCTIONS });
 
-  const runtime = createRuntime({ governorDir: governorDir(), jobStoreOptions: { ledger: (entry) => appendLedger(entry) } });
+  const runtime = createRuntime({
+    governorDir: governorDir(),
+    jobStoreOptions: {
+      ledger: (entry) => appendLedger(entry),
+      pidRegistryPath: defaultPidRegistryPath(),
+    },
+  });
   const tools = buildTools(runtime);
 
   for (const tool of tools) {
