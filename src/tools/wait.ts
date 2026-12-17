@@ -7,7 +7,7 @@
  */
 import { z } from "zod";
 import type { Runtime } from "./runtime.ts";
-import { ok, type ToolModule } from "./shared.ts";
+import { ok, type ToolExtra, type ToolModule } from "./shared.ts";
 
 export const name = "wait";
 export const title = "Block until a set of jobs is terminal, or a timeout elapses";
@@ -37,8 +37,33 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
     title,
     description,
     inputShape,
-    handler: async (args: Input) => {
-      const result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all");
+    handler: async (args: Input, extra?: ToolExtra) => {
+      const token = extra?._meta?.progressToken;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      if (token !== undefined && extra?.sendNotification) {
+        let tick = 0;
+        heartbeat = setInterval(() => {
+          tick++;
+          const doneCount = args.jobIds.filter((id) => rt.jobStore.get(id)?.state !== "running").length;
+          void extra
+            .sendNotification?.({
+              method: "notifications/progress",
+              params: {
+                progressToken: token,
+                progress: tick,
+                message: `wait: ${doneCount}/${args.jobIds.length} terminal (${tick * 15}s)`,
+              },
+            })
+            ?.catch(() => {});
+        }, 15_000);
+        heartbeat.unref?.();
+      }
+      let result: Awaited<ReturnType<typeof rt.jobStore.wait>>;
+      try {
+        result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all");
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
+      }
       const results = result.done.flatMap((jobId) => {
         const job = rt.jobStore.get(jobId);
         if (!job) return [];

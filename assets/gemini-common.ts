@@ -8,9 +8,9 @@
  * `src/`. It is READ-ONLY with respect to the ledger and the budget file: the
  * sdd server is the ledger's only writer.
  */
-import { readFileSync, writeSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export const MARKER = "SDD_GEMINI_USAGE";
 
@@ -137,13 +137,15 @@ export interface Spend {
  *  a null cost counts as `unknownCostJobs`, never as 0. */
 export function readSpend(pool: Pool, now: number = Date.now()): Spend {
   const spend: Spend = { usd24h: 0, usdMonth: 0, unknownCostJobs: 0, unreadable: null };
-  let text: string;
+  let text = "";
   try {
     text = readFileSync(ledgerPath(), "utf8");
   } catch (e) {
     // Only a missing ledger is a known $0; EACCES/EIO/EISDIR leave the balance unknown.
-    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") spend.unreadable = e instanceof Error ? e.message : String(e);
-    return spend;
+    if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      spend.unreadable = e instanceof Error ? e.message : String(e);
+      return spend;
+    }
   }
   const d = new Date(now);
   const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
@@ -180,7 +182,169 @@ export function readSpend(pool: Pool, now: number = Date.now()): Spend {
     if (inDay) spend.usd24h += cost;
     if (inMonth) spend.usdMonth += cost;
   }
+  // Also include active cross-process budget reservations from alive peer
+  // scripts so N concurrent Gemini jobs cannot each spend the full remaining budget.
+  const reserved = activeReservationsUsd(pool);
+  spend.usd24h += reserved;
+  spend.usdMonth += reserved;
   return spend;
+}
+
+const RESERVATION_PREFIX = "sdd-res-";
+const RESERVATION_KIND = "sdd-budget-reservation";
+const LOCK_STALE_MS = 10_000;
+const RESERVATION_TTL_MS = 60 * 60 * 1000; // 1h TTL prevents reused PIDs holding phantom reservations
+const DEFAULT_RESERVE_SLICE: Record<Pool, number> = { decision: 0.25, vision: 0.5 };
+
+function reservationsDir(): string {
+  return join(dirname(ledgerPath()), "sdd-reservations");
+}
+
+function isAlivePid(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function withReservationLock<T>(dir: string, fn: () => T): T {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockDir = join(dir, ".sdd-lock");
+  const deadline = Date.now() + 3000;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+      acquired = true;
+      break;
+    } catch {
+      try {
+        const st = Bun.file(lockDir);
+        if (Date.now() - st.lastModified > LOCK_STALE_MS) rmSync(lockDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        rmSync(lockDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/** Sum active reservations for `pool` held by other alive processes; prune dead SDD reservation files only. */
+export function activeReservationsUsd(pool: Pool): number {
+  const dir = reservationsDir();
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((f) => f.startsWith(RESERVATION_PREFIX) && f.endsWith(".json"));
+  } catch {
+    return 0;
+  }
+  let sum = 0;
+  for (const f of files) {
+    const full = join(dir, f);
+    try {
+      const rec = JSON.parse(readFileSync(full, "utf8")) as {
+        kind?: unknown;
+        pid?: unknown;
+        pool?: unknown;
+        usd?: unknown;
+        ts?: unknown;
+      };
+      if (rec.kind !== RESERVATION_KIND) continue; // never touch non-SDD files
+      const expired = typeof rec.ts === "number" && Date.now() - rec.ts > RESERVATION_TTL_MS;
+      if (expired || typeof rec.pid !== "number" || !isAlivePid(rec.pid)) {
+        rmSync(full, { force: true });
+        continue;
+      }
+      if (rec.pid === process.pid) continue;
+      if (rec.pool === pool && typeof rec.usd === "number" && Number.isFinite(rec.usd) && rec.usd > 0) {
+        sum += rec.usd;
+      }
+    } catch {
+      // Never delete unparseable files we cannot positively identify as ours.
+    }
+  }
+  return sum;
+}
+
+/** Write a per-PID budget reservation file so concurrent jobs see our planned spend. */
+export function reserveBudget(pool: Pool, usd: number): () => void {
+  const dir = reservationsDir();
+  const dest = join(dir, `${RESERVATION_PREFIX}${process.pid}-${pool}.json`);
+  withReservationLock(dir, () => {
+    const tmp = `${dest}.tmp`;
+    writeFileSync(
+      tmp,
+      JSON.stringify({ kind: RESERVATION_KIND, pid: process.pid, pool, usd, ts: Date.now() }),
+      { mode: 0o600 },
+    );
+    renameSync(tmp, dest);
+  });
+  return () => {
+    try {
+      rmSync(dest, { force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+}
+
+/**
+ * Atomically check budget, compute effectiveCap, and publish a per-PID
+ * reservation under the cross-process lock so concurrent jobs cannot both see
+ * the same remaining budget. Fails closed if the reservation cannot be written.
+ */
+export function acquireBudgetCap(
+  who: string,
+  pool: Pool,
+  requested: number,
+): { ok: true; cap: JobCap; release: () => void } | { ok: false; reason: string } {
+  const dir = reservationsDir();
+  try {
+    return withReservationLock(dir, () => {
+      const refusal = budgetRefusal(who, pool);
+      if (refusal) return { ok: false as const, reason: refusal };
+      const cap = effectiveCap(who, pool, requested);
+      const reservedUsd = Math.min(cap.usd, DEFAULT_RESERVE_SLICE[pool]);
+      const dest = join(dir, `${RESERVATION_PREFIX}${process.pid}-${pool}.json`);
+      const tmp = `${dest}.tmp`;
+      writeFileSync(
+        tmp,
+        JSON.stringify({ kind: RESERVATION_KIND, pid: process.pid, pool, usd: reservedUsd, ts: Date.now() }),
+        { mode: 0o600 },
+      );
+      renameSync(tmp, dest);
+      return {
+        ok: true as const,
+        cap,
+        release: () => {
+          try {
+            rmSync(dest, { force: true });
+          } catch {
+            /* ignore */
+          }
+        },
+      };
+    });
+  } catch (e) {
+    return {
+      ok: false,
+      reason: `${pool} budget reservation failed (${e instanceof Error ? e.message : String(e)}); refusing paid calls`,
+    };
+  }
 }
 
 /** The refusal message (naming the pool) when either limit is already reached, else null. */

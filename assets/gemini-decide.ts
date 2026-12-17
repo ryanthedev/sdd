@@ -120,6 +120,7 @@ import {
   budgetRefusal,
   effectiveCap,
   emitUsage,
+  acquireBudgetCap,
   resolveKey,
   retryAfterMs,
   type JobCap,
@@ -926,9 +927,10 @@ async function main(): Promise<void> {
 
   const { key } = resolveKey();
   if (!key) die(`GEMINI_API_KEY is not set in the sdd server's environment or in ${resolveKey().file}`);
-  const refusal = budgetRefusal("gemini-decide", "decision");
-  if (refusal) die(refusal);
-  jobCap = effectiveCap("gemini-decide", "decision", req.maxCostUsd);
+  const acquired = acquireBudgetCap("gemini-decide", "decision", req.maxCostUsd);
+  if (!acquired.ok) die(acquired.reason);
+  jobCap = acquired.cap;
+  process.on("exit", acquired.release);
 
   const deadlineAt = cli.deadlineMs !== null ? startedAt + cli.deadlineMs : Infinity;
   const caches: MediaCaches = { uploads: new Map(), b64: new Map() };

@@ -78,10 +78,11 @@
  * real transcription is slow — but "not installed" is no longer the reason,
  * and a live end-to-end check is now possible if one is ever wanted.
  */
-import { existsSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { FlatAdapterModule } from "./types.ts";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
+import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "whisper";
 /** CLI binary is `mlx_whisper` (underscore) — differs from the dispatch key. */
@@ -131,7 +132,7 @@ export function injectContract(prompt: string): string {
   return prompt;
 }
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   if (exitCode !== 0) {
     return {
       status: "failed",
@@ -161,6 +162,24 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
       artifacts: [],
       raw: stdout,
     };
+  }
+
+  if (ctx?.startedAtMs !== undefined) {
+    const stale = [srtPath, txtPath].filter((p) => {
+      try {
+        return statSync(p).mtimeMs < ctx.startedAtMs - 1000;
+      } catch {
+        return true;
+      }
+    });
+    if (stale.length > 0) {
+      return {
+        status: "failed",
+        summary: `whisper: transcript file(s) predate this job (stale): ${stale.join(", ")}`,
+        artifacts: [],
+        raw: stdout,
+      };
+    }
   }
 
   return {
@@ -224,16 +243,7 @@ function resolveOutputDir(opts: DispatchOpts): string {
  * traversal, and passes through unchanged.
  */
 function resolveContained(raw: string, opts: DispatchOpts, key: string): string {
-  if (isAbsolute(raw)) return raw;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `whisper: opts.${key} escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
+  return resolveContainedPath("whisper", raw, opts.cwd, `opts.${key}`);
 }
 
 /** Scan every match of `re` in `text` and return the last one — never the

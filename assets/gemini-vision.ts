@@ -45,6 +45,7 @@ import {
   budgetRefusal,
   effectiveCap,
   emitUsage,
+  acquireBudgetCap,
   resolveKey,
   retryAfterMs,
   unpricedModelRefusal,
@@ -214,9 +215,10 @@ async function main(): Promise<void> {
   const outPath = resolve(outArg);
   const { key, file: envFile } = resolveKey();
   if (!key) die(`GEMINI_API_KEY is not set in the sdd server's environment or in ${envFile}`);
-  const refusal = budgetRefusal("gemini-vision", "vision");
-  if (refusal) die(refusal);
-  const cap: JobCap = effectiveCap("gemini-vision", "vision", DEFAULT_MAX_COST_USD);
+  const acquired = acquireBudgetCap("gemini-vision", "vision", DEFAULT_MAX_COST_USD);
+  if (!acquired.ok) die(acquired.reason);
+  const cap: JobCap = acquired.cap;
+  process.on("exit", acquired.release);
 
   const frames = readFrames(dir);
   const encodedBytes = frames.reduce((n, f) => n + Math.ceil(statSync(f.file).size / 3) * 4, 0);

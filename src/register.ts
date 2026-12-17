@@ -13,19 +13,22 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { z } from "zod";
+import { defaultJobHistoryPath } from "./lib/job-history.ts";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
 import { defaultPidRegistryPath } from "./lib/pid-registry.ts";
 import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
 import { createDispatchTool } from "./tools/dispatch.ts";
+import { createEnsembleTool } from "./tools/ensemble.ts";
 import { createListAdaptersTool } from "./tools/list-adapters.ts";
 import { createListJobsTool } from "./tools/list-jobs.ts";
 import { createListModelsTool } from "./tools/list-models.ts";
+import { createPreflightTool } from "./tools/preflight.ts";
 import { createResultTool } from "./tools/result.ts";
 import { governorDir } from "./lib/governor.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
-import { friendlyMessage, type ToolModule, type ToolResult } from "./tools/shared.ts";
+import { friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
 import { createStatusTool } from "./tools/status.ts";
 import { createUsageTool } from "./tools/usage.ts";
 import { createWaitTool } from "./tools/wait.ts";
@@ -67,7 +70,7 @@ type RegisteredTool = {
   title: string;
   description: string;
   inputShape: z.ZodRawShape;
-  invoke: (args: unknown) => Promise<ToolResult>;
+  invoke: (args: unknown, extra?: ToolExtra) => Promise<ToolResult>;
 };
 
 /**
@@ -81,14 +84,15 @@ function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): Regist
     title: mod.title,
     description: mod.description,
     inputShape: mod.inputShape,
-    invoke: (args: unknown) => mod.handler(args as z.output<z.ZodObject<Shape>>),
+    invoke: (args: unknown, extra?: ToolExtra) => mod.handler(args as z.output<z.ZodObject<Shape>>, extra),
   };
 }
 
-/** Build the nine registration records over one shared Runtime. */
+/** Build the twelve registration records over one shared Runtime. */
 function buildTools(rt: Runtime): RegisteredTool[] {
   return [
     defineTool(createDispatchTool(rt)),
+    defineTool(createEnsembleTool(rt)),
     defineTool(createStatusTool(rt)),
     defineTool(createResultTool(rt)),
     defineTool(createWaitTool(rt)),
@@ -98,6 +102,7 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createListModelsTool(rt)),
     defineTool(createCheckTool(rt)),
     defineTool(createUsageTool(rt)),
+    defineTool(createPreflightTool()),
   ];
 }
 
@@ -115,6 +120,7 @@ export async function startServer(): Promise<void> {
     jobStoreOptions: {
       ledger: (entry) => appendLedger(entry),
       pidRegistryPath: defaultPidRegistryPath(),
+      historyPath: defaultJobHistoryPath(),
     },
   });
   const tools = buildTools(runtime);
@@ -123,9 +129,9 @@ export async function startServer(): Promise<void> {
     server.registerTool(
       tool.name,
       { title: tool.title, description: tool.description, inputSchema: tool.inputShape },
-      async (args: unknown) => {
+      async (args: unknown, extra?: unknown) => {
         try {
-          return await tool.invoke(args);
+          return await tool.invoke(args, extra as ToolExtra | undefined);
         } catch (e) {
           log(`${tool.name} failed:`, friendlyMessage(e));
           return { isError: true, content: [{ type: "text" as const, text: `${tool.name} failed: ${friendlyMessage(e)}` }] };

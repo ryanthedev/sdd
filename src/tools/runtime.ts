@@ -13,7 +13,7 @@
  */
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discoverAdapters } from "../adapters/discover.ts";
+import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "../adapters/discover.ts";
 import type { Adapter } from "../adapters/types.ts";
 import { JobStore, type JobStoreOptions } from "../lib/jobs.ts";
 
@@ -50,6 +50,10 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
 }
 
 export function listAdapters(rt: Runtime): Adapter[] {
+  if (rt.adaptersDir === DEFAULT_ADAPTERS_DIR) {
+    const extras = extraAdapterDirs();
+    if (extras.length > 0) return discoverAdaptersFromDirs([rt.adaptersDir, ...extras]);
+  }
   return discoverAdapters(rt.adaptersDir);
 }
 
