@@ -45,6 +45,7 @@ import {
   budgetRefusal,
   effectiveCap,
   emitUsage,
+  reserveBudget,
   resolveKey,
   retryAfterMs,
   unpricedModelRefusal,
@@ -217,6 +218,8 @@ async function main(): Promise<void> {
   const refusal = budgetRefusal("gemini-vision", "vision");
   if (refusal) die(refusal);
   const cap: JobCap = effectiveCap("gemini-vision", "vision", DEFAULT_MAX_COST_USD);
+  const releaseReservation = reserveBudget("vision", cap.usd);
+  process.on("exit", releaseReservation);
 
   const frames = readFrames(dir);
   const encodedBytes = frames.reduce((n, f) => n + Math.ceil(statSync(f.file).size / 3) * 4, 0);

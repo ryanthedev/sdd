@@ -40,7 +40,7 @@ export function createResultTool(rt: Runtime): ToolModule<typeof inputShape> {
           logPath: job.logPath,
         });
       }
-      const { status, summary, artifacts, raw, errorCode } = job.result;
+      const { status, summary, artifacts, raw, errorCode, structuredOutput } = job.result;
       return ok(`job ${job.id} ${status}: ${summary}`, {
         jobId: job.id,
         status,
@@ -49,6 +49,7 @@ export function createResultTool(rt: Runtime): ToolModule<typeof inputShape> {
         raw,
         logPath: job.logPath,
         ...(errorCode ? { errorCode } : {}),
+        ...(structuredOutput !== undefined ? { structuredOutput } : {}),
       });
     },
   };

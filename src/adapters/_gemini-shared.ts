@@ -10,6 +10,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DispatchOpts } from "../types.ts";
+import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 /** A Gemini model id as an argv element: lowercase alphanumerics, dots, dashes. */
 export const MODEL_RE = /^[a-z0-9][a-z0-9.-]{0,79}$/;
@@ -48,21 +49,7 @@ export function validatePath(raw: unknown, opts: DispatchOpts, label: string, wh
   if (typeof raw !== "string" || raw.trim().length === 0) {
     throw new TypeError(`${who}: ${label} must be a non-empty path`);
   }
-  const path = raw.trim();
-  if (path.startsWith("-")) {
-    throw new TypeError(`${who}: ${label} must not start with '-' (option-injection risk), got: ${truncate(path)}`);
-  }
-  if (hasControlChar(path)) {
-    throw new TypeError(`${who}: ${label} must not contain control characters, got: ${truncate(path)}`);
-  }
-  if (isAbsolute(path)) return path;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, path);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(`${who}: ${label} escapes the job cwd via '..': ${path} (resolved: ${resolved}, cwd: ${base})`);
-  }
-  return resolved;
+  return resolveContainedPath(who, raw.trim(), opts.cwd, label);
 }
 
 export function hasControlChar(s: string): boolean {

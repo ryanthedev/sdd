@@ -15,9 +15,10 @@
  * Loading is synchronous (createRequire) so the pinned `Adapter[]` return type
  * holds — Bun's require() resolves ESM/TS modules synchronously.
  */
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { log } from "../lib/log.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Adapter, Capability, LimitsProbe, ModelsProbe } from "./types.ts";
@@ -298,6 +299,40 @@ export function discoverAdapters(dir: string): Adapter[] {
   }
 
   return adapters;
+}
+
+/**
+ * Resolve optional user-defined adapter directories from `SDD_ADAPTER_DIRS`
+ * (PATH-style delimiter) plus `${XDG_CONFIG_HOME:-~/.config}/sdd/adapters`
+ * when present on disk.
+ */
+export function extraAdapterDirs(): string[] {
+  const dirs: string[] = [];
+  const raw = process.env.SDD_ADAPTER_DIRS;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    for (const part of raw.split(delimiter)) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0 && existsSync(trimmed)) dirs.push(trimmed);
+    }
+  }
+  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const userDir = join(configHome, "sdd", "adapters");
+  if (existsSync(userDir) && !dirs.includes(userDir)) dirs.push(userDir);
+  return dirs;
+}
+
+/**
+ * Discover adapters across an ordered list of directories. Later directories
+ * extend or override earlier ones by `adapter.name` (deterministic precedence).
+ */
+export function discoverAdaptersFromDirs(dirs: string[]): Adapter[] {
+  const byName = new Map<string, Adapter>();
+  for (const dir of dirs) {
+    for (const adapter of discoverAdapters(dir)) {
+      byName.set(adapter.name, adapter);
+    }
+  }
+  return [...byName.values()];
 }
 
 function errMessage(e: unknown): string {

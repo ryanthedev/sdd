@@ -99,10 +99,11 @@
  * `-vsync is deprecated. Use -fps_mode` notice. The parsing facts are now
  * measured, not inferred.
  */
-import { readdirSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { FlatAdapterModule } from "./types.ts";
+import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
+import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "ffmpeg-frames";
 export const binary = "ffmpeg";
@@ -156,7 +157,7 @@ export function injectContract(prompt: string): string {
   return prompt;
 }
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   if (exitCode !== 0) {
     return {
       status: "failed",
@@ -195,6 +196,14 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   const files = entries
     .map((f) => ({ f, m: FRAME_FILE_RE.exec(f) }))
     .filter((x): x is { f: string; m: RegExpExecArray } => x.m !== null)
+    .filter((x) => {
+      if (ctx?.startedAtMs === undefined) return true;
+      try {
+        return statSync(join(outDir, x.f)).mtimeMs >= ctx.startedAtMs - 1000;
+      } catch {
+        return false;
+      }
+    })
     .sort((a, b) => Number(a.m[1]) - Number(b.m[1]))
     .map((x) => x.f);
 
@@ -329,16 +338,7 @@ function validateOptionalSceneThreshold(opts: DispatchOpts): number | undefined 
  * traversal, and passes through unchanged.
  */
 function resolveContained(raw: string, opts: DispatchOpts, key: string): string {
-  if (isAbsolute(raw)) return raw;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `ffmpeg-frames: opts.${key} escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
+  return resolveContainedPath("ffmpeg-frames", raw, opts.cwd, `opts.${key}`);
 }
 
 function stderrTail(stderr: string): string {

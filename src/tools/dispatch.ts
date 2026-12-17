@@ -145,6 +145,12 @@ export const inputShape = {
     .describe(
       "Optional ordered fallback adapter names to route to if the primary adapter is currently in a recorded quota/rate-limit cooldown or its binary is missing from PATH.",
     ),
+  outputSchema: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe(
+      "Optional JSON Schema object. When provided, SDD instructs the harness to emit JSON inside SDD_JSON_BEGIN...SDD_JSON_END fences, validates the parsed JSON, and attaches `structuredOutput` to the result.",
+    ),
 };
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
@@ -202,6 +208,7 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         ...(args.addDir !== undefined ? { addDir: args.addDir } : {}),
         ...(args.sleepRequests !== undefined ? { sleepRequests: args.sleepRequests } : {}),
         ...(args.isolation !== undefined ? { isolation: args.isolation } : {}),
+        ...(args.outputSchema !== undefined ? { outputSchema: args.outputSchema } : {}),
       };
 
       // Capability resolution happens HERE and nowhere else: the JobStore

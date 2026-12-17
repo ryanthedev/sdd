@@ -34,8 +34,9 @@ import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import type { AdapterResult, DispatchOpts, Job, JobState, UsageRecord } from "../types.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
-import type { LedgerInput } from "./ledger.ts";
 import { newJobId } from "./ids.ts";
+import { appendJobHistory, loadJobHistory } from "./job-history.ts";
+import type { LedgerInput } from "./ledger.ts";
 import { log } from "./log.ts";
 import { reapOrphanedPids, registerActivePid, unregisterActivePid } from "./pid-registry.ts";
 import { captureAndRemoveWorktree, createManagedWorktree, removeWorktreeBestEffort, type ManagedWorktree } from "./worktree.ts";
@@ -212,6 +213,8 @@ export interface JobStoreOptions {
   maxDepth?: number;
   /** Optional path to the on-disk active-PID registry for orphan reaping across crashes. */
   pidRegistryPath?: string;
+  /** Optional path to persistent job history JSONL loaded on startup & appended on settle. */
+  historyPath?: string;
 }
 
 /** Partial view returned by `wait`. `unknown` reports ids that name no tracked job. */
@@ -267,6 +270,8 @@ export class JobStore {
   readonly #maxRetainedJobs: number;
   readonly #maxDepth: number;
   readonly #pidRegistryPath?: string;
+  readonly #historyPath?: string;
+  readonly #historical = new Map<string, Job>();
   #signalHandlers?: { sigint: () => void; sigterm: () => void };
   #shuttingDown = false;
   #shutdownPromise?: Promise<void>;
@@ -282,7 +287,13 @@ export class JobStore {
     this.#maxRetainedJobs = opts.maxRetainedJobs ?? DEFAULT_MAX_RETAINED_JOBS;
     this.#maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
     this.#pidRegistryPath = opts.pidRegistryPath;
+    this.#historyPath = opts.historyPath;
     if (this.#pidRegistryPath) reapOrphanedPids(this.#pidRegistryPath);
+    if (this.#historyPath) {
+      for (const job of loadJobHistory(this.#historyPath, this.#maxRetainedJobs)) {
+        this.#historical.set(job.id, job);
+      }
+    }
     if (opts.installSignalHandlers) this.#installSignalHandlers();
   }
 
@@ -336,13 +347,19 @@ export class JobStore {
   /** Snapshot of a job's public state, or undefined for an unknown id. */
   get(jobId: string): Job | undefined {
     const tracked = this.#jobs.get(jobId);
-    if (!tracked) return undefined;
-    return { ...tracked.job }; // copy — callers never mutate internal state
+    if (tracked) return { ...tracked.job };
+    const hist = this.#historical.get(jobId);
+    return hist ? { ...hist } : undefined;
   }
 
-  /** List tracked jobs (newest first), optionally filtered by lifecycle state. */
+  /** List tracked (and historical) jobs newest first, optionally filtered by lifecycle state. */
   list(state?: JobState): Job[] {
     const out: Job[] = [];
+    for (const hist of this.#historical.values()) {
+      if (this.#jobs.has(hist.id)) continue;
+      if (state && hist.state !== state) continue;
+      out.push({ ...hist });
+    }
     for (const tracked of this.#jobs.values()) {
       if (state && tracked.job.state !== state) continue;
       out.push({ ...tracked.job });
@@ -453,7 +470,15 @@ export class JobStore {
    * non-string element can reach `spawn`.
    */
   #buildArgv(adapter: WorkUnit, prompt: string, opts: DispatchOpts): string[] {
-    const contracted = adapter.injectContract(prompt);
+    let promptWithSchema = prompt;
+    if (opts.outputSchema && typeof opts.outputSchema === "object") {
+      promptWithSchema =
+        `${prompt}\n\nYou MUST include a valid JSON value matching this JSON Schema between exact fence lines ` +
+        `SDD_JSON_BEGIN and SDD_JSON_END:\n` +
+        `${JSON.stringify(opts.outputSchema)}\n` +
+        `Format:\nSDD_JSON_BEGIN\n<valid JSON>\nSDD_JSON_END`;
+    }
+    const contracted = adapter.injectContract(promptWithSchema);
     const argv = adapter.buildArgs(contracted, opts);
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new TypeError(`dispatch: adapter "${adapter.name}" buildArgs must return a non-empty argv array`);
@@ -659,6 +684,7 @@ export class JobStore {
         }
         job.finishedAt = Date.now();
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
+        if (this.#historyPath) appendJobHistory(this.#historyPath, job);
         tracked.stdout.clear();
         tracked.stderr.clear();
         this.#evictOldJobs(id);
@@ -773,6 +799,21 @@ export class JobStore {
         errorCode: "unknown",
       };
       return;
+    }
+
+    if (result.status === "done" && tracked.opts.outputSchema) {
+      const checked = extractAndValidateJson(stdout, tracked.opts.outputSchema);
+      if (!checked.ok) {
+        result = {
+          status: "failed",
+          summary: `${adapter.name}: outputSchema validation failed: ${checked.error}`,
+          artifacts: result.artifacts,
+          raw: stdout,
+          errorCode: "contract_missing",
+        };
+      } else {
+        result = { ...result, structuredOutput: checked.value };
+      }
     }
 
     if (result.status !== "done" && !result.errorCode) {
@@ -902,6 +943,42 @@ function parseDepth(raw: string | undefined): number {
   if (!raw) return 0;
   const n = Number.parseInt(raw, 10);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const JSON_FENCE_RE = /SDD_JSON_BEGIN\s*([\s\S]*?)\s*SDD_JSON_END/g;
+
+function extractAndValidateJson(
+  stdout: string,
+  schema: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  let candidate: string | undefined;
+  for (const m of stdout.matchAll(JSON_FENCE_RE)) candidate = m[1];
+  const rawJson = (candidate ?? stdout).trim();
+  if (!rawJson) return { ok: false, error: "missing SDD_JSON_BEGIN...SDD_JSON_END block" };
+
+  let value: unknown;
+  try {
+    value = JSON.parse(rawJson);
+  } catch (e) {
+    return { ok: false, error: `invalid JSON (${errMessage(e)})` };
+  }
+
+  const expectedType = schema.type;
+  if (expectedType === "object") {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      return { ok: false, error: "expected JSON object" };
+    }
+    if (Array.isArray(schema.required)) {
+      const rec = value as Record<string, unknown>;
+      const missing = schema.required.filter((k): k is string => typeof k === "string" && !(k in rec));
+      if (missing.length > 0) {
+        return { ok: false, error: `missing required field(s): ${missing.join(", ")}` };
+      }
+    }
+  } else if (expectedType === "array" && !Array.isArray(value)) {
+    return { ok: false, error: "expected JSON array" };
+  }
+  return { ok: true, value };
 }
 
 function errMessage(e: unknown): string {

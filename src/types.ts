@@ -41,6 +41,8 @@ export interface AdapterResult {
   artifacts: string[];
   raw: string;
   errorCode?: ErrorCode;
+  /** Parsed & validated JSON payload when `opts.outputSchema` was requested. */
+  structuredOutput?: unknown;
 }
 
 /**
@@ -55,6 +57,7 @@ export interface DispatchOpts {
   readOnly?: boolean;
   serviceTier?: string;
   isolation?: "worktree";
+  outputSchema?: Record<string, unknown>;
   [k: string]: unknown;
 }
 

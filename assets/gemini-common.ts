@@ -8,9 +8,9 @@
  * `src/`. It is READ-ONLY with respect to the ledger and the budget file: the
  * sdd server is the ledger's only writer.
  */
-import { readFileSync, writeSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export const MARKER = "SDD_GEMINI_USAGE";
 
@@ -180,7 +180,76 @@ export function readSpend(pool: Pool, now: number = Date.now()): Spend {
     if (inDay) spend.usd24h += cost;
     if (inMonth) spend.usdMonth += cost;
   }
+  // Also include active cross-process budget reservations from alive peer
+  // scripts so N concurrent Gemini jobs cannot each spend the full remaining budget.
+  const reserved = activeReservationsUsd(pool);
+  spend.usd24h += reserved;
+  spend.usdMonth += reserved;
   return spend;
+}
+
+function reservationsDir(): string {
+  return join(dirname(ledgerPath()), "reservations");
+}
+
+function isAlivePid(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Sum active reservations for `pool` held by other alive processes; prune dead ones. */
+export function activeReservationsUsd(pool: Pool): number {
+  const dir = reservationsDir();
+  let files: string[];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+    return 0;
+  }
+  let sum = 0;
+  for (const f of files) {
+    const full = join(dir, f);
+    try {
+      const rec = JSON.parse(readFileSync(full, "utf8")) as { pid?: unknown; pool?: unknown; usd?: unknown };
+      if (typeof rec.pid !== "number" || !isAlivePid(rec.pid)) {
+        rmSync(full, { force: true });
+        continue;
+      }
+      if (rec.pid === process.pid) continue;
+      if (rec.pool === pool && typeof rec.usd === "number" && Number.isFinite(rec.usd) && rec.usd > 0) {
+        sum += rec.usd;
+      }
+    } catch {
+      rmSync(full, { force: true });
+    }
+  }
+  return sum;
+}
+
+/** Write a per-PID budget reservation file so concurrent jobs see our planned spend. */
+export function reserveBudget(pool: Pool, usd: number): () => void {
+  const dir = reservationsDir();
+  const dest = join(dir, `${process.pid}-${pool}.json`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${dest}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ pid: process.pid, pool, usd, ts: Date.now() }), { mode: 0o600 });
+    renameSync(tmp, dest);
+  } catch {
+    // Best-effort: never block a job if reservation dir is unwritable.
+  }
+  return () => {
+    try {
+      rmSync(dest, { force: true });
+    } catch {
+      /* ignore */
+    }
+  };
 }
 
 /** The refusal message (naming the pool) when either limit is already reached, else null. */

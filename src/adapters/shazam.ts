@@ -69,6 +69,7 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FlatAdapterModule } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
+import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "shazam";
 /** CLI binary is `uv` — it provisions and runs the bundled script. */
@@ -229,16 +230,7 @@ function resolveOutputPath(opts: DispatchOpts): string {
  * caller-specified target, not a traversal, and passes through unchanged.
  */
 function resolveContained(raw: string, opts: DispatchOpts, key: string): string {
-  if (isAbsolute(raw)) return raw;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `shazam: opts.${key} escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
+  return resolveContainedPath("shazam", raw, opts.cwd, `opts.${key}`);
 }
 
 /** True if `s` contains a C0 control character or DEL. Written as a charCode

@@ -120,6 +120,7 @@ import {
   budgetRefusal,
   effectiveCap,
   emitUsage,
+  reserveBudget,
   resolveKey,
   retryAfterMs,
   type JobCap,
@@ -929,6 +930,8 @@ async function main(): Promise<void> {
   const refusal = budgetRefusal("gemini-decide", "decision");
   if (refusal) die(refusal);
   jobCap = effectiveCap("gemini-decide", "decision", req.maxCostUsd);
+  const releaseReservation = reserveBudget("decision", jobCap.usd);
+  process.on("exit", releaseReservation);
 
   const deadlineAt = cli.deadlineMs !== null ? startedAt + cli.deadlineMs : Infinity;
   const caches: MediaCaches = { uploads: new Map(), b64: new Map() };

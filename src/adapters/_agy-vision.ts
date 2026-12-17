@@ -55,6 +55,7 @@ import { agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyE
 import { resolveReadOnly } from "../lib/path-barricade.ts";
 import type { Capability } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
+import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "agy-vision";
 /** CLI binary is `agy` (same as agy/agy-image); "-vision" is this adapter's
@@ -216,16 +217,7 @@ function validateOptionalModel(opts: DispatchOpts): string | undefined {
  * traversal, and passes through unchanged.
  */
 function resolveContained(raw: string, opts: DispatchOpts, key: string): string {
-  if (isAbsolute(raw)) return raw;
-  const base = typeof opts.cwd === "string" && opts.cwd.length > 0 ? resolve(opts.cwd) : process.cwd();
-  const resolved = resolve(base, raw);
-  const rel = relative(base, resolved);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new TypeError(
-      `agy-vision: opts.${key} escapes the job cwd via '..': ${raw} (resolved: ${resolved}, cwd: ${base})`,
-    );
-  }
-  return resolved;
+  return resolveContainedPath("agy-vision", raw, opts.cwd, `opts.${key}`);
 }
 
 const _check: Capability = { buildArgs, injectContract, parseResult };

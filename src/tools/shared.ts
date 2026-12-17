@@ -23,12 +23,17 @@ export type ToolResult = {
  * handler; only how `handler` is assembled differs (documented in the phase
  * discovery notes as a deliberate DI seam for testability).
  */
+export interface ToolExtra {
+  _meta?: { progressToken?: string | number };
+  sendNotification?: (notification: { method: string; params?: Record<string, unknown> }) => Promise<unknown>;
+}
+
 export type ToolModule<Shape extends z.ZodRawShape> = {
   name: string;
   title: string;
   description: string;
   inputShape: Shape;
-  handler: (args: z.output<z.ZodObject<Shape>>) => Promise<ToolResult>;
+  handler: (args: z.output<z.ZodObject<Shape>>, extra?: ToolExtra) => Promise<ToolResult>;
 };
 
 export function ok(text: string, structured?: Record<string, unknown>): ToolResult {
