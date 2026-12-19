@@ -1,0 +1,17 @@
+# Floor repository policy for sdd
+auto_push = true
+agent_timeout_ms = 300000
+
+[oracle]
+verify = "bun run typecheck && bun test"
+tier = "T0"
+
+[worktree]
+copy = []
+shared_caches = []
+siblings = []
+
+[standards]
+architecture = "existing"
+strict_types = true
+require_tests = true
