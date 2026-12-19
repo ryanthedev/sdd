@@ -1,0 +1,992 @@
+/**
+ * Centralized credit-pool policy, pacing math, and routing engine.
+ *
+ * Pure domain decisions live here with zero process spawning: callers pass
+ * observed snapshots, cooldowns, spend summaries, and binary presence, and
+ * receive a deterministic `GateDecision` (JSON-compatible with Omni Floor's
+ * `QuotaPort`: `{ allow, decision, recommendedAdapter?, reason }` — note we
+ * never emit a non-string `shift` key because Floor's parser reads
+ * `parsed.recommendedAdapter ?? parsed.shift`).
+ *
+ * Config lives in `${XDG_CONFIG_HOME:-~/.config}/sdd/router.json` (optional;
+ * sensible defaults when absent). Rolling quota samples persist in
+ * `${XDG_STATE_HOME:-~/.local/state}/sdd/quota-samples.jsonl` (0600, O(1)
+ * append with lock-serialized compaction past 128 KiB).
+ */
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { UsageSnapshot, UsageWindow } from "../types.ts";
+import type { CooldownEntry } from "./cooldown.ts";
+import type { SpendSummary } from "./ledger.ts";
+import { log } from "./log.ts";
+
+export type BillingTier = "prepaid" | "metered" | "local";
+export type TaskKind = "default" | "review" | "code" | "spec";
+
+export interface ClaudePacingConfig {
+  weeklyHardStop: number;
+  dailyBurst: number;
+  fableHardStop: number;
+  fableDailyBurst: number;
+}
+
+export interface CodexPacingConfig {
+  window5hHardStop: number;
+  weeklyHardStop: number;
+}
+
+export interface ShiftPolicyConfig {
+  burstFrac: number;
+  weeklyFrac: number;
+  targetMaxPct: number;
+}
+
+export interface RouterConfig {
+  /** If non-empty, restricts automatic routing to these adapters (explicit dispatches still work unless disabled). */
+  enabled: string[] | null;
+  /** Adapters excluded from automatic routing and blocked by `gate`. */
+  disabled: string[];
+  billingTier: Record<string, BillingTier>;
+  /** Adapter names whose billingTier was explicitly set in user router.json. */
+  explicitBillingTiers: ReadonlySet<string>;
+  pacing: {
+    windowSeconds: number;
+    claude: ClaudePacingConfig;
+    codex: CodexPacingConfig;
+    shift: ShiftPolicyConfig;
+  };
+  routeOrder: Record<TaskKind, string[]>;
+}
+
+export interface QuotaSample {
+  /** Epoch seconds. */
+  t: number;
+  adapter: string;
+  windows: Record<string, { pct: number; resetsAt: number | null }>;
+}
+
+export interface AdapterObservation {
+  adapter: string;
+  binaryPresent: boolean;
+  snapshot?: UsageSnapshot | null;
+  limitsError?: string;
+  cooldown?: CooldownEntry;
+  /** Decision (or single-pool) spend summary for metered adapters like gemini. */
+  spend?: SpendSummary | null;
+  /** Vision-pool spend summary, when applicable. */
+  visionSpend?: SpendSummary | null;
+  /** Set when a budgeted adapter's spend ledger could not be read (fail closed). */
+  spendUnavailable?: string;
+  /** True when the adapter is currently running on a metered API key rather than subscription quota. */
+  apiKeyBilling?: boolean;
+}
+
+export type CandidateStatus = "RUN" | "TIGHT" | "STOP" | "COOLDOWN" | "MISSING" | "DISABLED";
+
+export interface CandidateEvaluation {
+  adapter: string;
+  tier: BillingTier;
+  healthy: boolean;
+  tight: boolean;
+  /** True when a declared limits probe failed transiently; ranked below verified healthy adapters. */
+  limitsUnavailable?: boolean;
+  status: CandidateStatus;
+  /** Remaining % headroom (0..100), or null when the adapter has no numeric meter (e.g. agy). */
+  headroomPct: number | null;
+  /** Rolling 24h percentage-point rise (when tracked, e.g. claude weekly). */
+  used24hPct?: number | null;
+  reason: string;
+}
+
+export interface GateDecision {
+  allow: boolean;
+  decision: "RUN" | "STOP";
+  adapter: string;
+  recommendedAdapter?: string;
+  reason: string;
+  task: TaskKind;
+  tier: BillingTier;
+  headroomPct: number | null;
+  /** Structured shift advisory (named `shiftAdvisory`, never `shift`, so Floor's `recommendedAdapter ?? shift` stays string-only). */
+  shiftAdvisory?: { on: boolean; reason: string };
+  candidates: CandidateEvaluation[];
+}
+
+export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
+  enabled: null,
+  disabled: [],
+  billingTier: {
+    claude: "prepaid",
+    codex: "prepaid",
+    agy: "prepaid",
+    gemini: "metered",
+    grok: "metered",
+    kimi: "metered",
+    qwen: "metered",
+    mistral: "metered",
+    "yt-dlp": "local",
+    whisper: "local",
+    "ffmpeg-frames": "local",
+    shazam: "local",
+  },
+  explicitBillingTiers: new Set(),
+  pacing: {
+    windowSeconds: 24 * 3600,
+    claude: {
+      weeklyHardStop: 90,
+      dailyBurst: 20,
+      fableHardStop: 75,
+      fableDailyBurst: 10,
+    },
+    codex: {
+      window5hHardStop: 95,
+      weeklyHardStop: 90,
+    },
+    shift: {
+      burstFrac: 0.7,
+      weeklyFrac: 0.7,
+      targetMaxPct: 80,
+    },
+  },
+  routeOrder: {
+    default: ["claude", "codex", "agy"],
+    review: ["codex", "claude", "agy"],
+    code: ["claude", "codex", "agy"],
+    spec: ["claude", "codex", "agy"],
+  },
+};
+
+export function defaultRouterConfigPath(): string {
+  const configHome = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  return join(configHome, "sdd", "router.json");
+}
+
+export function defaultQuotaSamplesPath(): string {
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  return join(stateHome, "sdd", "quota-samples.jsonl");
+}
+
+function finitePos(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
+function finiteFrac(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1 ? v : fallback;
+}
+
+function stringList(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
+}
+
+/** Merge a partial user config object onto DEFAULT_ROUTER_CONFIG without throwing. */
+export function mergeRouterConfig(raw: unknown): RouterConfig {
+  const explicitBillingTiers = new Set<string>();
+  const base: RouterConfig = {
+    enabled: DEFAULT_ROUTER_CONFIG.enabled,
+    disabled: [...DEFAULT_ROUTER_CONFIG.disabled],
+    billingTier: { ...DEFAULT_ROUTER_CONFIG.billingTier },
+    explicitBillingTiers,
+    pacing: {
+      windowSeconds: DEFAULT_ROUTER_CONFIG.pacing.windowSeconds,
+      claude: { ...DEFAULT_ROUTER_CONFIG.pacing.claude },
+      codex: { ...DEFAULT_ROUTER_CONFIG.pacing.codex },
+      shift: { ...DEFAULT_ROUTER_CONFIG.pacing.shift },
+    },
+    routeOrder: {
+      default: [...DEFAULT_ROUTER_CONFIG.routeOrder.default],
+      review: [...DEFAULT_ROUTER_CONFIG.routeOrder.review],
+      code: [...DEFAULT_ROUTER_CONFIG.routeOrder.code],
+      spec: [...DEFAULT_ROUTER_CONFIG.routeOrder.spec],
+    },
+  };
+
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
+  const obj = raw as Record<string, unknown>;
+
+  const en = stringList(obj.enabled);
+  if (en && en.length > 0) base.enabled = en;
+
+  const dis = stringList(obj.disabled);
+  if (dis) base.disabled = dis;
+
+  if (typeof obj.billingTier === "object" && obj.billingTier !== null && !Array.isArray(obj.billingTier)) {
+    for (const [k, v] of Object.entries(obj.billingTier as Record<string, unknown>)) {
+      if (v === "prepaid" || v === "metered" || v === "local") {
+        base.billingTier[k] = v;
+        explicitBillingTiers.add(k);
+      }
+    }
+  }
+
+  if (typeof obj.pacing === "object" && obj.pacing !== null && !Array.isArray(obj.pacing)) {
+    const p = obj.pacing as Record<string, unknown>;
+    base.pacing.windowSeconds = finitePos(p.windowSeconds, base.pacing.windowSeconds);
+    if (typeof p.claude === "object" && p.claude !== null) {
+      const c = p.claude as Record<string, unknown>;
+      base.pacing.claude = {
+        weeklyHardStop: finitePos(c.weeklyHardStop, base.pacing.claude.weeklyHardStop),
+        dailyBurst: finitePos(c.dailyBurst, base.pacing.claude.dailyBurst),
+        fableHardStop: finitePos(c.fableHardStop, base.pacing.claude.fableHardStop),
+        fableDailyBurst: finitePos(c.fableDailyBurst, base.pacing.claude.fableDailyBurst),
+      };
+    }
+    if (typeof p.codex === "object" && p.codex !== null) {
+      const cx = p.codex as Record<string, unknown>;
+      base.pacing.codex = {
+        window5hHardStop: finitePos(cx.window5hHardStop, base.pacing.codex.window5hHardStop),
+        weeklyHardStop: finitePos(cx.weeklyHardStop, base.pacing.codex.weeklyHardStop),
+      };
+    }
+    if (typeof p.shift === "object" && p.shift !== null) {
+      const sh = p.shift as Record<string, unknown>;
+      base.pacing.shift = {
+        burstFrac: finiteFrac(sh.burstFrac, base.pacing.shift.burstFrac),
+        weeklyFrac: finiteFrac(sh.weeklyFrac, base.pacing.shift.weeklyFrac),
+        targetMaxPct: finitePos(sh.targetMaxPct, base.pacing.shift.targetMaxPct),
+      };
+    }
+  }
+
+  if (typeof obj.routeOrder === "object" && obj.routeOrder !== null && !Array.isArray(obj.routeOrder)) {
+    const ro = obj.routeOrder as Record<string, unknown>;
+    for (const k of ["default", "review", "code", "spec"] as const) {
+      const list = stringList(ro[k]);
+      if (list && list.length > 0) base.routeOrder[k] = list;
+    }
+  }
+
+  return base;
+}
+
+export function loadRouterConfig(configPath?: string): RouterConfig {
+  if (!configPath) return mergeRouterConfig(null);
+  let text: string;
+  try {
+    text = readFileSync(configPath, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") log(`router: could not read ${configPath}, using defaults`);
+    return mergeRouterConfig(null);
+  }
+  try {
+    return mergeRouterConfig(JSON.parse(text));
+  } catch {
+    log(`router: malformed JSON in ${configPath}, using defaults`);
+    return mergeRouterConfig(null);
+  }
+}
+
+const SAMPLE_RETENTION_SEC = 14 * 86_400;
+const SAMPLE_DEDUPE_SEC = 60;
+const SAMPLE_COMPACT_BYTES = 128 * 1024;
+const SAMPLE_LOCK_STALE_MS = 5_000;
+const SAMPLE_LOCK_WAIT_MS = 1_000;
+
+/** In-memory per-path/adapter dedupe cache so appendQuotaSample is O(1) without reading the file. */
+const lastSampleCache = new Map<string, { t: number; sig: string }>();
+
+export function readQuotaSamples(samplesPath?: string): QuotaSample[] {
+  if (!samplesPath) return [];
+  let text: string;
+  try {
+    text = readFileSync(samplesPath, "utf8");
+  } catch {
+    return [];
+  }
+  const out: QuotaSample[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "object" || parsed === null) continue;
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.t !== "number" || !Number.isFinite(rec.t)) continue;
+      if (typeof rec.adapter !== "string" || rec.adapter.length === 0) continue;
+      if (typeof rec.windows !== "object" || rec.windows === null || Array.isArray(rec.windows)) continue;
+      const windows: Record<string, { pct: number; resetsAt: number | null }> = {};
+      for (const [wName, wVal] of Object.entries(rec.windows as Record<string, unknown>)) {
+        if (typeof wVal !== "object" || wVal === null) continue;
+        const w = wVal as Record<string, unknown>;
+        if (typeof w.pct === "number" && Number.isFinite(w.pct)) {
+          const resetsAt = typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt) ? w.resetsAt : null;
+          windows[wName] = { pct: w.pct, resetsAt };
+        }
+      }
+      if (Object.keys(windows).length > 0) {
+        out.push({ t: rec.t, adapter: rec.adapter, windows });
+      }
+    } catch {
+      // Skip torn line.
+    }
+  }
+  return out;
+}
+
+export function snapshotToSample(snapshot: UsageSnapshot): QuotaSample | null {
+  if (snapshot.windows.length === 0) return null;
+  const windows: Record<string, { pct: number; resetsAt: number | null }> = {};
+  for (const w of snapshot.windows) {
+    if (Number.isFinite(w.usedPercent)) {
+      windows[w.name] = { pct: w.usedPercent, resetsAt: w.resetsAt };
+    }
+  }
+  if (Object.keys(windows).length === 0) return null;
+  return { t: Math.floor(snapshot.fetchedAt / 1000), adapter: snapshot.adapter, windows };
+}
+
+function withSamplesLock(samplesPath: string, fn: () => void): void {
+  const lockPath = `${samplesPath}.lock`;
+  const deadline = Date.now() + SAMPLE_LOCK_WAIT_MS;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      closeSync(fd);
+      acquired = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") return;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > SAMPLE_LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) return;
+      Bun.sleepSync(10);
+    }
+  }
+  try {
+    fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      /* already removed */
+    }
+  }
+}
+
+/**
+ * Append a quota snapshot sample to disk (best-effort, 0600, O(1) dedupe in RAM,
+ * and lock-serialized compaction only when the file exceeds 128 KiB).
+ */
+export function appendQuotaSample(snapshot: UsageSnapshot, samplesPath?: string): void {
+  if (!samplesPath) return;
+  const sample = snapshotToSample(snapshot);
+  if (!sample) return;
+
+  const sig = JSON.stringify(sample.windows);
+  const cacheKey = `${samplesPath}\u0000${sample.adapter}`;
+  const prev = lastSampleCache.get(cacheKey);
+  if (prev && sample.t - prev.t < SAMPLE_DEDUPE_SEC && prev.sig === sig) {
+    return;
+  }
+  lastSampleCache.set(cacheKey, { t: sample.t, sig });
+
+  try {
+    mkdirSync(dirname(samplesPath), { recursive: true, mode: 0o700 });
+    withSamplesLock(samplesPath, () => {
+      appendFileSync(samplesPath, `${JSON.stringify(sample)}\n`, { mode: 0o600 });
+      try {
+        const st = statSync(samplesPath);
+        if (st.size >= SAMPLE_COMPACT_BYTES) {
+          const cutoff = sample.t - SAMPLE_RETENTION_SEC;
+          const kept = readQuotaSamples(samplesPath).filter((s) => s.t >= cutoff);
+          const tmp = `${samplesPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+          writeFileSync(tmp, `${kept.map((s) => JSON.stringify(s)).join("\n")}\n`, { mode: 0o600 });
+          renameSync(tmp, samplesPath);
+        }
+      } catch {
+        /* ignore compaction error */
+      }
+    });
+  } catch {
+    // Best-effort sample persistence: never breaks usage or gate.
+  }
+}
+
+const RESET_DROP_PTS = 10;
+
+interface SeriesPoint {
+  t: number;
+  pct: number;
+  resetsAt: number | null;
+}
+
+function isWeeklyReset(prev: SeriesPoint, cur: SeriesPoint): boolean {
+  if (prev.pct - cur.pct >= RESET_DROP_PTS) return true;
+  if (prev.resetsAt !== null && cur.resetsAt !== null && cur.resetsAt - prev.resetsAt > 86_400) return true;
+  return false;
+}
+
+/**
+ * Pure rolling-window net percentage-point rise since the last weekly reset.
+ * Mirrors usage-governor/decide.py `used_in_window`: pre-reset usage never
+ * counts, small jitter adds nothing, and a rise straddling the window edge
+ * counts via the last sample at or before `nowSec - windowSeconds`.
+ */
+export function usedInWindow(
+  samples: readonly QuotaSample[],
+  adapter: string,
+  windowName: string,
+  nowSec: number,
+  windowSeconds: number,
+): number {
+  const series: SeriesPoint[] = [];
+  for (const s of samples) {
+    if (s.adapter !== adapter || s.t > nowSec) continue;
+    const w = s.windows[windowName];
+    if (!w || !Number.isFinite(w.pct)) continue;
+    series.push({ t: s.t, pct: w.pct, resetsAt: w.resetsAt });
+  }
+  if (series.length === 0) return 0;
+  series.sort((a, b) => a.t - b.t);
+
+  let first = 0;
+  for (let i = 1; i < series.length; i++) {
+    if (isWeeklyReset(series[i - 1]!, series[i]!)) first = i;
+  }
+  const seg = series.slice(first);
+  const start = nowSec - windowSeconds;
+  const before = seg.filter((p) => p.t <= start);
+  const inside = seg.filter((p) => p.t > start);
+  const pts = [...before.slice(-1), ...inside];
+  if (pts.length === 0) return 0;
+  const minPct = Math.min(...pts.map((p) => p.pct));
+  const lastPct = seg[seg.length - 1]!.pct;
+  return Math.max(0, Number((lastPct - minPct).toFixed(2)));
+}
+
+export function billingTierOf(adapter: string, config: RouterConfig, obs?: AdapterObservation): BillingTier {
+  if (config.explicitBillingTiers.has(adapter)) {
+    return config.billingTier[adapter] ?? "metered";
+  }
+  if (obs?.apiKeyBilling === true) return "metered";
+  return config.billingTier[adapter] ?? "metered";
+}
+
+function formatCooldownEta(untilMs: number, nowMs: number): string {
+  const remSec = Math.max(1, Math.round((untilMs - nowMs) / 1000));
+  if (remSec < 60) return `${remSec}s`;
+  const mins = Math.round(remSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
+
+const AUTH_ERROR_RE = /not logged in|unauthorized|authentication|invalid api key|login required|\b401\b|\b403\b/i;
+
+/** Select Codex windows relevant to the requested model (avoid letting an unrelated model bucket block standard Codex). */
+function selectCodexWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
+  const valid = windows.filter((w) => Number.isFinite(w.usedPercent));
+  if (valid.length <= 1) return valid;
+  const baseNames = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
+  if (model) {
+    const norm = model.toLowerCase();
+    const matched = valid.filter((w) => {
+      const wn = w.name.toLowerCase();
+      return norm.includes(wn) || wn.includes(norm);
+    });
+    if (matched.length > 0) return matched;
+  }
+  const primary = valid.filter((w) => baseNames.has(w.name.toLowerCase()));
+  return primary.length > 0 ? primary : valid;
+}
+
+/**
+ * Pure single-adapter health & headroom evaluation.
+ */
+export function evaluateCandidate(
+  obs: AdapterObservation,
+  samples: readonly QuotaSample[],
+  config: RouterConfig,
+  nowMs: number,
+  opts: { model?: string; kind?: string } = {},
+): CandidateEvaluation {
+  const tier = billingTierOf(obs.adapter, config, obs);
+  const disabledSet = new Set(config.disabled);
+
+  if (disabledSet.has(obs.adapter)) {
+    return { adapter: obs.adapter, tier, healthy: false, tight: false, status: "DISABLED", headroomPct: null, reason: "disabled in router config" };
+  }
+  if (!obs.binaryPresent) {
+    return { adapter: obs.adapter, tier, healthy: false, tight: false, status: "MISSING", headroomPct: null, reason: "binary not found on PATH" };
+  }
+  if (obs.cooldown && obs.cooldown.untilMs > nowMs) {
+    const eta = formatCooldownEta(obs.cooldown.untilMs, nowMs);
+    return {
+      adapter: obs.adapter,
+      tier,
+      healthy: false,
+      tight: false,
+      status: "COOLDOWN",
+      headroomPct: 0,
+      reason: `cooldown (${eta} left: ${obs.cooldown.reason})`,
+    };
+  }
+
+  // Claude weekly + Fable + rolling 24h pacing
+  if (obs.adapter === "claude") {
+    if (obs.limitsError) {
+      if (AUTH_ERROR_RE.test(obs.limitsError)) {
+        return {
+          adapter: "claude",
+          tier,
+          healthy: false,
+          tight: false,
+          limitsUnavailable: true,
+          status: "STOP",
+          headroomPct: 0,
+          used24hPct: null,
+          reason: `claude auth error: ${obs.limitsError}`,
+        };
+      }
+      return {
+        adapter: "claude",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        used24hPct: null,
+        reason: `limits unavailable (${obs.limitsError})`,
+      };
+    }
+    const snap = obs.snapshot;
+    if (!snap) {
+      return {
+        adapter: "claude",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        used24hPct: null,
+        reason: "ok (limits not cached)",
+      };
+    }
+    const weekly = snap.windows.find((w) => w.name === "weekly");
+    if (!weekly) {
+      return {
+        adapter: "claude",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        used24hPct: null,
+        reason: "limits unavailable (no weekly window parsed)",
+      };
+    }
+    const nowSec = Math.max(Math.floor(nowMs / 1000), Math.floor(snap.fetchedAt / 1000));
+    const liveSample = snapshotToSample(snap);
+    const combinedSamples = liveSample ? [...samples, liveSample] : samples;
+    const used24h = usedInWindow(combinedSamples, "claude", "weekly", nowSec, config.pacing.windowSeconds);
+    const c = config.pacing.claude;
+    const sh = config.pacing.shift;
+    let headroomPct = Math.max(0, Math.round(100 - weekly.usedPercent));
+
+    const stopReasons: string[] = [];
+    if (snap.limitReached || weekly.usedPercent >= c.weeklyHardStop) {
+      stopReasons.push(`weekly ${weekly.usedPercent}% >= hard stop ${c.weeklyHardStop}%`);
+    }
+    if (used24h > c.dailyBurst) {
+      stopReasons.push(`24h rise ${used24h}% > daily burst ${c.dailyBurst}%`);
+    }
+
+    const wantsFable = typeof opts.model === "string" && opts.model.toLowerCase().includes("fable");
+    const fableWin = snap.windows.find((w) => w.name === "weekly-fable");
+    const fableUsed24h = fableWin
+      ? usedInWindow(combinedSamples, "claude", "weekly-fable", nowSec, config.pacing.windowSeconds)
+      : null;
+
+    if (wantsFable && fableWin) {
+      headroomPct = Math.min(headroomPct, Math.max(0, Math.round(100 - fableWin.usedPercent)));
+      if (fableWin.usedPercent >= c.fableHardStop) {
+        stopReasons.push(`fable weekly ${fableWin.usedPercent}% >= hard stop ${c.fableHardStop}%`);
+      }
+      if (fableUsed24h !== null && fableUsed24h > c.fableDailyBurst) {
+        stopReasons.push(`fable 24h rise ${fableUsed24h}% > daily burst ${c.fableDailyBurst}%`);
+      }
+    }
+
+    if (stopReasons.length > 0) {
+      return {
+        adapter: "claude",
+        tier,
+        healthy: false,
+        tight: true,
+        status: "STOP",
+        headroomPct,
+        used24hPct: used24h,
+        reason: `claude halted: ${stopReasons.join("; ")}`,
+      };
+    }
+
+    const tightReasons: string[] = [];
+    if (weekly.usedPercent >= sh.weeklyFrac * c.weeklyHardStop) {
+      tightReasons.push(`weekly ${weekly.usedPercent}% >= ${Math.round(sh.weeklyFrac * 100)}% of ${c.weeklyHardStop}%`);
+    }
+    if (used24h >= sh.burstFrac * c.dailyBurst) {
+      tightReasons.push(`24h rise ${used24h}% >= ${Math.round(sh.burstFrac * 100)}% of ${c.dailyBurst}%`);
+    }
+    if (wantsFable && fableWin) {
+      if (fableWin.usedPercent >= sh.weeklyFrac * c.fableHardStop) {
+        tightReasons.push(`fable weekly ${fableWin.usedPercent}% >= ${Math.round(sh.weeklyFrac * 100)}% of ${c.fableHardStop}%`);
+      }
+      if (fableUsed24h !== null && fableUsed24h >= sh.burstFrac * c.fableDailyBurst) {
+        tightReasons.push(`fable 24h rise ${fableUsed24h}% >= ${Math.round(sh.burstFrac * 100)}% of ${c.fableDailyBurst}%`);
+      }
+    }
+    if (tightReasons.length > 0) {
+      return {
+        adapter: "claude",
+        tier,
+        healthy: true,
+        tight: true,
+        status: "TIGHT",
+        headroomPct,
+        used24hPct: used24h,
+        reason: `claude tight (${tightReasons.join("; ")})`,
+      };
+    }
+
+    const fableNote = fableWin && fableWin.usedPercent > 0 ? `, fable ${fableWin.usedPercent}%` : "";
+    return {
+      adapter: "claude",
+      tier,
+      healthy: true,
+      tight: false,
+      status: "RUN",
+      headroomPct,
+      used24hPct: used24h,
+      reason: `ok (weekly ${weekly.usedPercent}%, 24h +${used24h}%${fableNote})`,
+    };
+  }
+
+  // Codex windows (bucket-named e.g. "codex" 7d, or "5h"/"weekly") + spend control
+  if (obs.adapter === "codex") {
+    if (obs.limitsError) {
+      if (AUTH_ERROR_RE.test(obs.limitsError)) {
+        return {
+          adapter: "codex",
+          tier,
+          healthy: false,
+          tight: false,
+          limitsUnavailable: true,
+          status: "STOP",
+          headroomPct: 0,
+          reason: `codex auth error: ${obs.limitsError}`,
+        };
+      }
+      return {
+        adapter: "codex",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        reason: `limits unavailable (${obs.limitsError})`,
+      };
+    }
+    const snap = obs.snapshot;
+    if (!snap) {
+      return {
+        adapter: "codex",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        reason: "ok (limits not cached)",
+      };
+    }
+    const relevantWindows = selectCodexWindows(snap.windows, opts.model);
+    if (relevantWindows.length === 0 && !snap.limitReached && snap.spendControlReached !== true) {
+      return {
+        adapter: "codex",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        reason: "limits unavailable (no windows reported)",
+      };
+    }
+    const maxUsed = relevantWindows.length > 0 ? Math.max(...relevantWindows.map((w) => w.usedPercent)) : null;
+    const headroomPct = maxUsed !== null ? Math.max(0, Math.round(100 - maxUsed)) : null;
+
+    const stopReasons: string[] = [];
+    if (snap.limitReached) stopReasons.push(`limit reached (${snap.limitReached})`);
+    if (snap.spendControlReached === true) stopReasons.push("spend control reached");
+    for (const w of relevantWindows) {
+      const isShort = w.name === "5h" || (w.windowMinutes !== null && w.windowMinutes <= 720);
+      const limit = isShort ? config.pacing.codex.window5hHardStop : config.pacing.codex.weeklyHardStop;
+      if (w.usedPercent >= limit) {
+        stopReasons.push(`${w.name} ${w.usedPercent}% >= ${limit}%`);
+      }
+    }
+    if (stopReasons.length > 0) {
+      return {
+        adapter: "codex",
+        tier,
+        healthy: false,
+        tight: true,
+        status: "STOP",
+        headroomPct,
+        reason: `codex halted: ${stopReasons.join("; ")}`,
+      };
+    }
+
+    const tight = maxUsed !== null && maxUsed >= config.pacing.shift.targetMaxPct;
+    const summary = relevantWindows.map((w) => `${w.name} ${w.usedPercent}%`).join(", ");
+    return {
+      adapter: "codex",
+      tier,
+      healthy: true,
+      tight,
+      status: tight ? "TIGHT" : "RUN",
+      headroomPct,
+      reason: summary ? `${tight ? "tight" : "ok"} (${summary})` : "ok",
+    };
+  }
+
+  // Metered budget-tracked adapters (e.g. gemini decision & vision pools): fail closed on unreadable ledger or $0 cap
+  if (obs.spendUnavailable) {
+    return {
+      adapter: obs.adapter,
+      tier,
+      healthy: false,
+      tight: true,
+      status: "STOP",
+      headroomPct: 0,
+      reason: `spend ledger unreadable (${obs.spendUnavailable})`,
+    };
+  }
+  const activeSpend = opts.kind === "vision" && obs.visionSpend ? obs.visionSpend : obs.spend;
+  if (activeSpend?.budget) {
+    const b = activeSpend.budget;
+    const dayReached = b.dailyUsd !== undefined && (b.dailyUsd <= 0 || activeSpend.last24h.costUsd >= b.dailyUsd);
+    const monthReached = b.monthlyUsd !== undefined && (b.monthlyUsd <= 0 || activeSpend.month.costUsd >= b.monthlyUsd);
+    const dayPct = b.dailyUsd !== undefined ? (b.dailyUsd <= 0 ? 100 : (activeSpend.last24h.costUsd / b.dailyUsd) * 100) : 0;
+    const monthPct = b.monthlyUsd !== undefined ? (b.monthlyUsd <= 0 ? 100 : (activeSpend.month.costUsd / b.monthlyUsd) * 100) : 0;
+    const maxPct = Math.max(dayPct, monthPct);
+    const headroomPct = Math.max(0, Math.round(100 - maxPct));
+    const poolLabel = opts.kind === "vision" ? "vision " : "";
+    if (dayReached || monthReached) {
+      return {
+        adapter: obs.adapter,
+        tier,
+        healthy: false,
+        tight: true,
+        status: "STOP",
+        headroomPct: 0,
+        reason: `${poolLabel}budget cap reached ($${activeSpend.last24h.costUsd.toFixed(2)}/24h, $${activeSpend.month.costUsd.toFixed(2)}/mo)`,
+      };
+    }
+    const tight = maxPct >= 80;
+    return {
+      adapter: obs.adapter,
+      tier,
+      healthy: true,
+      tight,
+      status: tight ? "TIGHT" : "RUN",
+      headroomPct,
+      reason: `ok (${poolLabel}$${activeSpend.last24h.costUsd.toFixed(2)}/24h, $${activeSpend.month.costUsd.toFixed(2)}/mo)`,
+    };
+  }
+
+  // Account-backed unmeasured (agy) or local/other healthy adapter
+  return {
+    adapter: obs.adapter,
+    tier,
+    healthy: true,
+    tight: false,
+    status: "RUN",
+    headroomPct: null,
+    reason: tier === "prepaid" ? "ok (prepaid, no active cooldown)" : `ok (${tier})`,
+  };
+}
+
+/**
+ * Strictly transitive ranking over healthy eligible candidates:
+ *   1. Billing tier: prepaid < local < metered (prepaid ALWAYS beats metered)
+ *   2. Non-tight before tight (within the same billing tier)
+ *   3. Verified/unmetered healthy before transient limits-probe failures
+ *   4. Configured routeOrder (deterministic tiebreaker, zero cycles)
+ */
+function rankHealthyCandidates(
+  evals: readonly CandidateEvaluation[],
+  order: readonly string[],
+  allowMetered: boolean,
+): CandidateEvaluation[] {
+  const orderIdx = new Map(order.map((name, i) => [name, i]));
+  const eligible = evals.filter((e) => e.healthy && (allowMetered || e.tier !== "metered"));
+  const tierRank = (t: BillingTier) => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
+  const scoreKey = (e: CandidateEvaluation): [number, number, number, number, string] => [
+    tierRank(e.tier),
+    e.tight ? 1 : 0,
+    e.limitsUnavailable ? 1 : 0,
+    orderIdx.get(e.adapter) ?? 999,
+    e.adapter,
+  ];
+  return [...eligible].sort((a, b) => {
+    const ka = scoreKey(a);
+    const kb = scoreKey(b);
+    for (let i = 0; i < 4; i++) {
+      if (ka[i] !== kb[i]) return (ka[i] as number) - (kb[i] as number);
+    }
+    return ka[4].localeCompare(kb[4]);
+  });
+}
+
+export interface EvaluateGateInput {
+  preferredAdapter?: string;
+  task?: TaskKind;
+  model?: string;
+  kind?: string;
+  observations: readonly AdapterObservation[];
+  samples: readonly QuotaSample[];
+  config: RouterConfig;
+  allowMetered?: boolean;
+  nowMs?: number;
+}
+
+/**
+ * Pure gate + route decision.
+ *
+ * - With `preferredAdapter` (not `"auto"`): evaluates that adapter and returns
+ *   `allow: true` when healthy (plus `recommendedAdapter` + `shiftAdvisory.on: true`
+ *   if tight and a healthier prepaid alternative exists), or `allow: false` when
+ *   stopped/cooldown/missing/disabled (plus `recommendedAdapter` for fallback).
+ * - Without `preferredAdapter` (or `"auto"`): picks the highest-ranked healthy
+ *   adapter for `task`, honoring prepaid-first and `routeOrder`.
+ */
+export function evaluateGate(input: EvaluateGateInput): GateDecision {
+  const task: TaskKind = input.task ?? "default";
+  const nowMs = input.nowMs ?? Date.now();
+  const allowMetered = input.allowMetered === true;
+  const order = input.config.routeOrder[task] ?? input.config.routeOrder.default;
+  const enabledSet = input.config.enabled ? new Set(input.config.enabled) : null;
+
+  const evals = input.observations.map((obs) =>
+    evaluateCandidate(obs, input.samples, input.config, nowMs, { model: input.model, kind: input.kind }),
+  );
+  const poolForAuto = enabledSet ? evals.filter((e) => enabledSet.has(e.adapter)) : evals;
+  const ranked = rankHealthyCandidates(poolForAuto, order, allowMetered);
+
+  const pref = input.preferredAdapter && input.preferredAdapter !== "auto" ? input.preferredAdapter : undefined;
+  if (!pref) {
+    const best = ranked[0];
+    if (!best) {
+      return {
+        allow: false,
+        decision: "STOP",
+        adapter: "auto",
+        reason: "no healthy eligible adapter available",
+        task,
+        tier: "prepaid",
+        headroomPct: 0,
+        candidates: evals,
+      };
+    }
+    return {
+      allow: true,
+      decision: "RUN",
+      adapter: best.adapter,
+      recommendedAdapter: best.adapter,
+      reason: `selected ${best.adapter} (${best.reason})`,
+      task,
+      tier: best.tier,
+      headroomPct: best.headroomPct,
+      candidates: evals,
+    };
+  }
+
+  const target = evals.find((e) => e.adapter === pref);
+  if (!target) {
+    const fallback = ranked[0];
+    return {
+      allow: false,
+      decision: "STOP",
+      adapter: pref,
+      ...(fallback ? { recommendedAdapter: fallback.adapter } : {}),
+      reason: `adapter "${pref}" not discovered`,
+      task,
+      tier: billingTierOf(pref, input.config),
+      headroomPct: null,
+      candidates: evals,
+    };
+  }
+
+  const alt = ranked.find((e) => e.adapter !== pref && !e.tight && !e.limitsUnavailable);
+
+  if (!target.healthy) {
+    const anyAlt = alt ?? ranked.find((e) => e.adapter !== pref);
+    return {
+      allow: false,
+      decision: "STOP",
+      adapter: pref,
+      ...(anyAlt ? { recommendedAdapter: anyAlt.adapter } : {}),
+      reason: anyAlt ? `${target.reason}; shift to ${anyAlt.adapter} (${anyAlt.reason})` : target.reason,
+      task,
+      tier: target.tier,
+      headroomPct: target.headroomPct,
+      ...(anyAlt ? { shiftAdvisory: { on: true, reason: `${pref} stopped; ${anyAlt.adapter} available` } } : {}),
+      candidates: evals,
+    };
+  }
+
+  // Only recommend shifting away from a tight adapter to a non-tight alternative in the same or cheaper tier.
+  const tierRank = (t: BillingTier) => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
+  if (target.tight && alt && tierRank(alt.tier) <= tierRank(target.tier)) {
+    const shiftReason = `${target.reason}; ${alt.adapter} has headroom (${alt.reason})`;
+    return {
+      allow: true,
+      decision: "RUN",
+      adapter: pref,
+      recommendedAdapter: alt.adapter,
+      reason: `${pref} RUN (recommends shift to ${alt.adapter}: ${target.reason})`,
+      task,
+      tier: target.tier,
+      headroomPct: target.headroomPct,
+      shiftAdvisory: { on: true, reason: shiftReason },
+      candidates: evals,
+    };
+  }
+
+  return {
+    allow: true,
+    decision: "RUN",
+    adapter: pref,
+    reason: `${pref} RUN: ${target.reason}`,
+    task,
+    tier: target.tier,
+    headroomPct: target.headroomPct,
+    shiftAdvisory: { on: false, reason: target.tight ? "no healthier shift target available" : `${pref} has headroom` },
+    candidates: evals,
+  };
+}

@@ -26,6 +26,8 @@
  */
 import type { Adapter } from "../adapters/types.ts";
 import type { UsageSnapshot } from "../types.ts";
+import { buildChildEnv } from "./jobs.ts";
+import { redactSecrets } from "./review-contract.ts";
 
 /**
  * The only part of an adapter the limits path needs. Deliberately narrower than
@@ -33,7 +35,7 @@ import type { UsageSnapshot } from "../types.ts";
  * seeing `capabilities`. Keeping the parameter narrow is what lets a limits
  * test build a fixture without inventing a capability it will never run.
  */
-export type LimitsCapableAdapter = Pick<Adapter, "name" | "readLimits" | "parseLimits">;
+export type LimitsCapableAdapter = Pick<Adapter, "name" | "readLimits" | "parseLimits" | "envAllowlist">;
 
 /** Outcome of a limits read: never throws to the caller, always classified. */
 export type LimitsResult = { ok: true; snapshot: UsageSnapshot } | { ok: false; error: string };
@@ -111,7 +113,8 @@ let cacheGeneration = 0;
  */
 function cacheKey(adapter: LimitsCapableAdapter): string {
   const p = adapter.readLimits;
-  return [adapter.name, p?.binary ?? "", (p?.args ?? []).join(ARG_SEP), p?.method ?? ""].join(FIELD_SEP);
+  const method = p && p.transport === "app-server-jsonrpc" ? p.method : "";
+  return [adapter.name, p?.transport ?? "", p?.binary ?? "", (p?.args ?? []).join(ARG_SEP), method].join(FIELD_SEP);
 }
 
 /**
@@ -124,6 +127,21 @@ export function clearLimitsCache(): void {
   cacheGeneration++;
   cache.clear();
   inFlight.clear();
+}
+
+/**
+ * Non-blocking cache-only limits lookup (0ms, zero child spawns). Used by
+ * `dispatch` so auto/fallback routing never violates the synchronous dispatch
+ * invariant while still honoring freshly cached quota snapshots.
+ */
+export function readCachedAdapterLimits(
+  adapter: LimitsCapableAdapter,
+  opts: ReadLimitsOptions = {},
+): LimitsResult | undefined {
+  if (!adapter.readLimits || !adapter.parseLimits) return undefined;
+  const hit = cache.get(cacheKey(adapter));
+  if (hit && Date.now() - hit.at < entryTtl(hit.result, opts)) return hit.result;
+  return undefined;
 }
 
 /**
@@ -190,8 +208,11 @@ async function performRead(
     return { ok: false, error: `${adapter.name}: "${probe.binary}" is not on PATH` };
   }
 
-  const raw = await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs);
-  if (!raw.ok) return remember(key, raw, gen);
+  const raw =
+    probe.transport === "cli-stdout"
+      ? await runCliStdout(probe.binary, probe.args, timeoutMs, adapter.envAllowlist)
+      : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs);
+  if (!raw.ok) return remember(key, { ok: false, error: redactSecrets(raw.error) }, gen);
 
   // A vendor payload that shifts shape must degrade, not explode: parseLimits is
   // contracted to tolerate junk, but it is third-party-ish code from the
@@ -367,13 +388,139 @@ function cancelQuietly(stream: ReadableStream<Uint8Array>): void {
   }
 }
 
+const CLI_STDOUT_CAP = 128 * 1024;
+
+/**
+ * Run a one-shot CLI limits probe (`transport: "cli-stdout"`), e.g.
+ * `claude -p "/usage" --no-session-persistence --output-format text`.
+ * Enforces the same deadline, bounded buffer, and SIGTERM->SIGKILL process-group
+ * reaping guarantees as `requestJsonRpc`.
+ */
+export async function runCliStdout(
+  binary: string,
+  args: string[],
+  timeoutMs: number,
+  envAllowlist?: readonly string[],
+): Promise<RpcResult> {
+  let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    const nextDepth = Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1;
+    const env = envAllowlist ? buildChildEnv(envAllowlist, nextDepth) : undefined;
+    child = Bun.spawn([binary, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+      ...(env ? { env } : {}),
+    });
+  } catch (e) {
+    return { ok: false, error: `failed to start "${binary} ${args.join(" ")}": ${message(e)}` };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<RpcResult>((resolve) => {
+    timer = setTimeout(
+      () => resolve({ ok: false, error: `${binary} did not finish within ${timeoutMs}ms` }),
+      timeoutMs,
+    );
+    timer.unref?.();
+  });
+
+  const stdoutReader = child.stdout.getReader();
+  const stderrReader = child.stderr.getReader();
+
+  const run = (async (): Promise<RpcResult> => {
+    const [stdoutRes, stderrRes, code] = await Promise.all([
+      readBoundedReader(stdoutReader, CLI_STDOUT_CAP, false),
+      readBoundedReader(stderrReader, STDERR_CAP, true),
+      child.exited,
+    ]);
+    if (stdoutRes.error) {
+      return { ok: false, error: `${binary} stdout read error: ${stdoutRes.error}` };
+    }
+    if (stdoutRes.overflowed) {
+      return { ok: false, error: `${binary} stdout exceeded ${CLI_STDOUT_CAP} byte limit` };
+    }
+    if (code !== 0) {
+      const detail = redactSecrets(stderrRes.text.trim() || stdoutRes.text.trim().slice(0, 300));
+      return { ok: false, error: `${binary} exited ${code}${detail ? ` — ${detail}` : ""}` };
+    }
+    return { ok: true, result: stdoutRes.text };
+  })();
+  run.catch(() => {});
+
+  try {
+    return await Promise.race([run, deadline]);
+  } finally {
+    clearTimeout(timer);
+    await releaseReader(stdoutReader);
+    await releaseReader(stderrReader);
+    try {
+      killGroup(child, "SIGTERM");
+      const exited = await Promise.race([child.exited.then(() => true), delay(KILL_GRACE_MS).then(() => false)]);
+      if (!exited) {
+        killGroup(child, "SIGKILL");
+        await Promise.race([child.exited, delay(KILL_GRACE_MS)]);
+      } else if (typeof child.pid === "number") {
+        // Reap any surviving same-group descendants even if the leader exited quickly.
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          /* group already gone */
+        }
+      }
+    } catch {
+      /* already reaped */
+    }
+  }
+}
+
+async function readBoundedReader(
+  reader: StdoutReader,
+  maxBytes: number,
+  drainTail: boolean,
+): Promise<{ text: string; overflowed: boolean; error?: string }> {
+  const decoder = new TextDecoder();
+  let total = 0;
+  let out = "";
+  let overflowed = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (drainTail) {
+        // Keep draining the pipe so the child never gets SIGPIPE on verbose stderr,
+        // while keeping only a bounded tail in memory.
+        out += decoder.decode(value, { stream: true });
+        if (out.length > maxBytes) out = out.slice(-maxBytes);
+        continue;
+      }
+      const take = Math.min(value.byteLength, maxBytes - total);
+      if (take > 0) {
+        out += decoder.decode(value.subarray(0, take), { stream: true });
+        total += take;
+      }
+      if (total >= maxBytes && value.byteLength > take) {
+        overflowed = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    out += decoder.decode();
+    return { text: out, overflowed };
+  } catch (e) {
+    return { text: out, overflowed, error: message(e) };
+  }
+}
+
 /**
  * Signal the child's whole process GROUP, falling back to the bare pid if the
  * group is already gone. A negative pid addresses the group led by the detached
  * child, so a harness that forked a helper does not leave it behind holding our
  * pipes. Mirrors `JobStore#killGroup`.
  */
-function killGroup(child: Bun.Subprocess<"pipe", "pipe", "pipe">, signal: "SIGTERM" | "SIGKILL"): void {
+function killGroup(child: { pid?: number; kill(signal?: number | NodeJS.Signals): void }, signal: "SIGTERM" | "SIGKILL"): void {
   const pid = child.pid;
   try {
     if (typeof pid === "number") process.kill(-pid, signal);

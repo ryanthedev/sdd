@@ -192,7 +192,10 @@ test("the account-limits capability loads when both halves are well-formed", () 
 
   const adapters = discoverAdapters(dir);
   expect(adapters.length).toBe(1);
-  expect(adapters[0]!.readLimits?.method).toBe("m");
+  expect(adapters[0]!.readLimits?.transport).toBe("app-server-jsonrpc");
+  if (adapters[0]!.readLimits?.transport === "app-server-jsonrpc") {
+    expect(adapters[0]!.readLimits.method).toBe("m");
+  }
   expect(typeof adapters[0]!.parseLimits).toBe("function");
 });
 

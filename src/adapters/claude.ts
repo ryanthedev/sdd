@@ -20,11 +20,13 @@
  * `src/lib/review-contract.ts`) so `claude` drops directly into ensemble reviews
  * alongside `codex`, `grok`, `kimi`, `qwen`, and `mistral`.
  *
- * No `readLimits` / governor coupling here by design — Claude's usage governor
- * is kept separate.
+ * Account limits (`readLimits` / `parseLimits`):
+ *   Runs `claude -p "/usage" --no-session-persistence --output-format text`
+ *   (zero tokens, no model call) via `limits.ts`'s `"cli-stdout"` transport and
+ *   parses weekly usage meters (`all models`, `Fable`, etc.) into UsageSnapshot.
  */
-import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
-import type { FlatAdapterModule } from "./types.ts";
+import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { FlatAdapterModule, LimitsProbe } from "./types.ts";
 import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
@@ -89,6 +91,155 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   return parseReviewResult(name, stdout, exitCode, stderr);
 }
 
+export const readLimits: LimitsProbe = {
+  transport: "cli-stdout",
+  binary: "claude",
+  args: ["-p", "/usage", "--no-session-persistence", "--output-format", "text"],
+};
+
+const USAGE_LINE_RE =
+  /Current\s+week\s*\(([^)]+)\):\s*(\d+(?:\.\d+)?)%\s*used(?:[^\r\n]*?·\s*resets\s+([^\r\n]+))?/gi;
+const RESET_DATE_RE =
+  /([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:\s+at\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m))?(?:\s*\(([^)]+)\))?/i;
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/** Compute UTC offset in ms for an IANA timezone at a given UTC instant (or 0 if invalid). */
+function tzOffsetMs(utcMs: number, timeZone: string): number | null {
+  try {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const parts = Object.fromEntries(dtf.formatToParts(new Date(utcMs)).map((p) => [p.type, p.value]));
+    const asUtc = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+      Number(parts.second),
+    );
+    return asUtc - utcMs;
+  } catch {
+    return null;
+  }
+}
+
+/** Convert a wall-clock date in an optional IANA timezone into UTC epoch ms. */
+function zonedToUtcMs(
+  year: number,
+  monthIdx: number,
+  day: number,
+  hour: number,
+  min: number,
+  timeZone?: string,
+): number {
+  const guess = Date.UTC(year, monthIdx, day, hour, min, 0);
+  if (!timeZone) return guess;
+  const off1 = tzOffsetMs(guess, timeZone);
+  if (off1 === null) return guess;
+  // Refine once around DST boundaries.
+  const refined = guess - off1;
+  const off2 = tzOffsetMs(refined, timeZone);
+  return off2 === null ? refined : guess - off2;
+}
+
+export function parseClaudeResetEpoch(text: string | undefined, nowMs: number = Date.now()): number | null {
+  if (!text) return null;
+  const m = RESET_DATE_RE.exec(text);
+  if (!m) return null;
+  const monthIdx = MONTHS.indexOf(m[1]!.toLowerCase());
+  if (monthIdx < 0) return null;
+  const day = Number.parseInt(m[2]!, 10);
+  const rawHour = m[3] ? Number.parseInt(m[3], 10) : 0;
+  const min = m[4] ? Number.parseInt(m[4], 10) : 0;
+  const ampm = m[5]?.toLowerCase();
+  const timeZone = m[6]?.trim();
+  const hour = ampm ? (rawHour % 12) + (ampm === "pm" ? 12 : 0) : rawHour;
+  if (!Number.isFinite(day) || day < 1 || day > 31 || hour > 23 || min > 59) return null;
+
+  // Evaluate candidate in year-1, year, year+1 and pick the closest one not >30d in the past,
+  // avoiding Dec 31 / Jan 1 UTC vs local timezone year-boundary drift.
+  const baseYear = new Date(nowMs).getUTCFullYear();
+  let best: number | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const y of [baseYear - 1, baseYear, baseYear + 1]) {
+    const candidate = zonedToUtcMs(y, monthIdx, day, hour, min, timeZone);
+    if (!Number.isFinite(candidate)) continue;
+    if (nowMs - candidate > 30 * 86_400_000) continue;
+    const dist = Math.abs(candidate - nowMs);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best !== null ? Math.floor(best / 1000) : null;
+}
+
+function windowNameForLabel(label: string): string {
+  const norm = label.trim().toLowerCase();
+  if (norm === "all models" || norm === "all") return "weekly";
+  const slug = norm.replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return slug ? `weekly-${slug}` : "weekly";
+}
+
+/**
+ * Pure parser for `claude -p "/usage"` stdout. Tolerates extra chips like
+ * `· day 4 of 7 ·` between `% used` and `resets ...`, and degrades cleanly on
+ * unrecognized or empty output without throwing.
+ */
+export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetchedAt"> {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return {
+      plan: null,
+      windows: [],
+      credits: null,
+      limitReached: null,
+      individualLimit: null,
+      spendControlReached: null,
+      resetCredits: null,
+    };
+  }
+
+  const windows: UsageWindow[] = [];
+  const seen = new Set<string>();
+  const re = new RegExp(USAGE_LINE_RE.source, USAGE_LINE_RE.flags);
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    const label = match[1] ?? "";
+    const pct = Number.parseFloat(match[2] ?? "");
+    if (!Number.isFinite(pct) || pct < 0) continue;
+    const wName = windowNameForLabel(label);
+    if (seen.has(wName)) continue;
+    seen.add(wName);
+    windows.push({
+      name: wName,
+      usedPercent: pct,
+      windowMinutes: 10080,
+      resetsAt: parseClaudeResetEpoch(match[3]?.trim()),
+    });
+  }
+
+  const plan = /using your subscription/i.test(raw) ? "subscription" : null;
+  const primary = windows.find((w) => w.name === "weekly");
+  const limitReached = primary && primary.usedPercent >= 100 ? "weekly" : null;
+  return {
+    plan,
+    windows,
+    credits: null,
+    limitReached,
+    individualLimit: null,
+    spendControlReached: null,
+    resetCredits: null,
+  };
+}
+
 export const envAllowlist: readonly string[] = [
   "ANTHROPIC_*",
   "CLAUDE_*",
@@ -106,6 +257,8 @@ const _check: FlatAdapterModule = {
   effortLevels,
   supportsReadOnly,
   models,
+  readLimits,
+  parseLimits,
   envAllowlist,
   buildArgs,
   injectContract,

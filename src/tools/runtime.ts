@@ -28,12 +28,21 @@ export interface Runtime {
   budgetPath?: string;
   /** Claude usage-governor state dir. Undefined = governor not reported (tests); the server passes the real dir. */
   governorDir?: string;
+  /** Cross-process quota cooldown store path. Undefined = in-memory only (tests). */
+  cooldownPath?: string;
+  /** Rolling quota sample log path for 24h pacing. Undefined = in-memory only (tests). */
+  quotaSamplesPath?: string;
+  /** Router / credit-policy config path (`~/.config/sdd/router.json`). Undefined = defaults (tests). */
+  routerConfigPath?: string;
 }
 
 export interface RuntimeOptions {
   ledgerPath?: string;
   budgetPath?: string;
   governorDir?: string;
+  cooldownPath?: string;
+  quotaSamplesPath?: string;
+  routerConfigPath?: string;
   /** Override for tests — a temp dir with fixture adapter files. */
   adaptersDir?: string;
   jobStoreOptions?: JobStoreOptions;
@@ -46,6 +55,9 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
     ledgerPath: opts.ledgerPath,
     budgetPath: opts.budgetPath,
     governorDir: opts.governorDir,
+    cooldownPath: opts.cooldownPath,
+    quotaSamplesPath: opts.quotaSamplesPath,
+    routerConfigPath: opts.routerConfigPath,
   };
 }
 

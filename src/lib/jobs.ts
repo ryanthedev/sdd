@@ -215,6 +215,8 @@ export interface JobStoreOptions {
   pidRegistryPath?: string;
   /** Optional path to persistent job history JSONL loaded on startup & appended on settle. */
   historyPath?: string;
+  /** Optional path to cross-process quota cooldown persistence file. */
+  cooldownPath?: string;
 }
 
 /** Partial view returned by `wait`. `unknown` reports ids that name no tracked job. */
@@ -271,6 +273,7 @@ export class JobStore {
   readonly #maxDepth: number;
   readonly #pidRegistryPath?: string;
   readonly #historyPath?: string;
+  readonly #cooldownPath?: string;
   readonly #historical = new Map<string, Job>();
   #signalHandlers?: { sigint: () => void; sigterm: () => void };
   #shuttingDown = false;
@@ -288,6 +291,7 @@ export class JobStore {
     this.#maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
     this.#pidRegistryPath = opts.pidRegistryPath;
     this.#historyPath = opts.historyPath;
+    this.#cooldownPath = opts.cooldownPath;
     if (this.#pidRegistryPath) reapOrphanedPids(this.#pidRegistryPath);
     if (this.#historyPath) {
       for (const job of loadJobHistory(this.#historyPath, this.#maxRetainedJobs)) {
@@ -680,7 +684,7 @@ export class JobStore {
           }
         }
         if (job.state === "failed" && (job.result?.errorCode === "quota" || job.result?.errorCode === "rate_limit")) {
-          recordCooldown(job.adapter, job.result.summary);
+          recordCooldown(job.adapter, job.result.summary, undefined, this.#cooldownPath);
         }
         job.finishedAt = Date.now();
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws

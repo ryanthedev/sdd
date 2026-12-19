@@ -34,9 +34,9 @@ for (const [file, name] of [
   });
 }
 
-test("plugin.json version is 0.13.0", () => {
+test("plugin.json version is 0.14.0", () => {
   const v = JSON.parse(readFileSync(join(root, ".claude-plugin/plugin.json"), "utf8")).version;
-  expect(v).toBe("0.13.0");
+  expect(v).toBe("0.14.0");
 });
 
 for (const file of ["codex-builder.md", "codex-reviewer.md"]) {

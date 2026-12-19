@@ -71,11 +71,16 @@ test("claude uses the shared VERDICT:/## Findings review contract", () => {
   expect(claude.parseResult("VERDICT: ok\n## Findings\nNone.", "", 0).status).toBe("done");
 });
 
-test("claude is discovered via directory scan with effortLevels, supportsReadOnly, and static models", () => {
+test("claude is discovered via directory scan with effortLevels, supportsReadOnly, static models, and cli-stdout readLimits", () => {
   const found = discoverAdapters(join(import.meta.dir, "..", "src", "adapters")).find((a) => a.name === "claude");
   expect(found).toBeDefined();
   expect(found!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max"]);
   expect(found!.supportsReadOnly).toBe(true);
   expect(found!.models?.map((m) => m.id)).toEqual(["opus", "sonnet", "fable", "haiku"]);
-  expect(found!.readLimits).toBeUndefined();
+  expect(found!.readLimits).toEqual({
+    transport: "cli-stdout",
+    binary: "claude",
+    args: ["-p", "/usage", "--no-session-persistence", "--output-format", "text"],
+  });
+  expect(typeof found!.parseLimits).toBe("function");
 });

@@ -13,6 +13,8 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { z } from "zod";
+import { defaultCooldownPath } from "./lib/cooldown.ts";
+import { defaultQuotaSamplesPath, defaultRouterConfigPath } from "./lib/credit-policy.ts";
 import { defaultJobHistoryPath } from "./lib/job-history.ts";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
@@ -21,6 +23,7 @@ import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
 import { createDispatchTool } from "./tools/dispatch.ts";
 import { createEnsembleTool } from "./tools/ensemble.ts";
+import { createGateTool } from "./tools/gate.ts";
 import { createListAdaptersTool } from "./tools/list-adapters.ts";
 import { createListJobsTool } from "./tools/list-jobs.ts";
 import { createListModelsTool } from "./tools/list-models.ts";
@@ -88,7 +91,7 @@ function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): Regist
   };
 }
 
-/** Build the twelve registration records over one shared Runtime. */
+/** Build the thirteen registration records over one shared Runtime. */
 function buildTools(rt: Runtime): RegisteredTool[] {
   return [
     defineTool(createDispatchTool(rt)),
@@ -102,12 +105,13 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createListModelsTool(rt)),
     defineTool(createCheckTool(rt)),
     defineTool(createUsageTool(rt)),
+    defineTool(createGateTool(rt)),
     defineTool(createPreflightTool()),
   ];
 }
 
 /**
- * Build the server, register the nine tools over a fresh Runtime, connect
+ * Build the server, register the thirteen tools over a fresh Runtime, connect
  * stdio, and install clean-shutdown handlers. Resolves once the transport is
  * connected.
  */
@@ -115,12 +119,17 @@ export async function startServer(): Promise<void> {
   const version = readVersion();
   const server = new McpServer({ name: "sdd", version }, { instructions: INSTRUCTIONS });
 
+  const cooldownPath = defaultCooldownPath();
   const runtime = createRuntime({
     governorDir: governorDir(),
+    cooldownPath,
+    quotaSamplesPath: defaultQuotaSamplesPath(),
+    routerConfigPath: defaultRouterConfigPath(),
     jobStoreOptions: {
       ledger: (entry) => appendLedger(entry),
       pidRegistryPath: defaultPidRegistryPath(),
       historyPath: defaultJobHistoryPath(),
+      cooldownPath,
     },
   });
   const tools = buildTools(runtime);

@@ -213,10 +213,12 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
 function isLimitsProbe(value: unknown): value is LimitsProbe {
   if (typeof value !== "object" || value === null) return false;
   const probe = value as Record<string, unknown>;
-  if (probe.transport !== "app-server-jsonrpc") return false;
   if (typeof probe.binary !== "string" || probe.binary.length === 0) return false;
-  if (typeof probe.method !== "string" || probe.method.length === 0) return false;
-  return Array.isArray(probe.args) && probe.args.every((a) => typeof a === "string");
+  if (!Array.isArray(probe.args) || !probe.args.every((a) => typeof a === "string")) return false;
+  if (probe.transport === "app-server-jsonrpc") {
+    return typeof probe.method === "string" && probe.method.length > 0;
+  }
+  return probe.transport === "cli-stdout";
 }
 
 function isModelsProbe(value: unknown): value is ModelsProbe {

@@ -37,6 +37,8 @@ import {
   summarizeSpend,
 } from "../lib/ledger.ts";
 import { formatSnapshot, readAdapterLimits } from "../lib/limits.ts";
+import { allActiveCooldowns } from "../lib/cooldown.ts";
+import { appendQuotaSample } from "../lib/credit-policy.ts";
 import { readGovernor, renderGovernor } from "../lib/governor.ts";
 import type { UsageSnapshot } from "../types.ts";
 import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
@@ -142,7 +144,7 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
         const reports: unknown[] = [];
         const lines: string[] = [];
         if (hasLimits(adapter)) {
-          const r = await reportFor(adapter, refresh);
+          const r = await reportFor(adapter, refresh, rt.quotaSamplesPath);
           reports.push(r);
           lines.push(renderReport(r));
         }
@@ -173,17 +175,31 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
         return ok("no discovered adapter reports account limits.", { reports: [] });
       }
 
-      const limitReports = await Promise.all(limitCapable.map((a) => reportFor(a, refresh)));
+      const limitReports = await Promise.all(limitCapable.map((a) => reportFor(a, refresh, rt.quotaSamplesPath)));
       const spendReports = spendCapable.map((a) => spendFor(a.name, ledger(), budget, now));
       const unsupported: Report[] = all
         .filter((a) => !limitCapable.includes(a) && !spendCapable.includes(a))
         .map((a) => ({ adapter: a.name, supported: false as const }));
+      const cooldownMap = allActiveCooldowns(rt.cooldownPath, now);
+      const cooldownLines = Object.entries(cooldownMap).map(([name, cd]) => {
+        const remMin = Math.max(1, Math.round((cd.untilMs - now) / 60_000));
+        return `cooldown (${name}): ${remMin}m left — ${cd.reason}`;
+      });
 
-      const lines = [...govLines, ...limitReports.map(renderReport), ...spendReports.flatMap(renderSpendEntry)];
+      const lines = [
+        ...govLines,
+        ...limitReports.map(renderReport),
+        ...spendReports.flatMap(renderSpendEntry),
+        ...cooldownLines,
+      ];
       if (unsupported.length > 0) {
         lines.push(`no limits reporting: ${unsupported.map((u) => u.adapter).join(", ")}`);
       }
-      return ok(lines.join("\n"), { reports: [...limitReports, ...spendReports, ...unsupported], ...(governor ? { governor } : {}) });
+      return ok(lines.join("\n"), {
+        reports: [...limitReports, ...spendReports, ...unsupported],
+        ...(governor ? { governor } : {}),
+        ...(Object.keys(cooldownMap).length > 0 ? { cooldowns: cooldownMap } : {}),
+      });
     },
   };
 }
@@ -223,12 +239,13 @@ function spendFor(adapter: string, entries: LedgerEntry[] & { error?: string }, 
   return pooled ? { adapter, spend: report("decision"), vision: report("vision") } : { adapter, spend: report() };
 }
 
-async function reportFor(adapter: { name: string }, refresh: boolean): Promise<Report> {
+async function reportFor(adapter: { name: string }, refresh: boolean, quotaSamplesPath?: string): Promise<Report> {
   const full = adapter as Parameters<typeof readAdapterLimits>[0];
   if (full.readLimits === undefined || full.parseLimits === undefined) {
     return { adapter: adapter.name, supported: false };
   }
   const result = await readAdapterLimits(full, { refresh });
+  if (result.ok) appendQuotaSample(result.snapshot, quotaSamplesPath);
   return result.ok
     ? { adapter: adapter.name, supported: true, ok: true, snapshot: result.snapshot }
     : { adapter: adapter.name, supported: true, ok: false, error: result.error };

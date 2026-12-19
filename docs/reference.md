@@ -58,12 +58,13 @@ Three moves drive the async loop, and the first one never blocks:
 
 Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposable git worktree, runs the adapter there, captures committed, uncommitted, untracked, and binary changes (`git diff --binary`) into a `.patch` artifact, and cleans up. If patch capture fails, the worktree stays on disk so work isn't lost. Without `isolation: "worktree"`, writable dispatches in the same `cwd` run in parallel with no server-side lock. Pass `readOnly: true` for reviews (enforced natively on `claude`, `codex`, `agy`, `grok`, and `mistral`; agy readOnly reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff), and serialize overlapping writers yourself.
 
-### The 12 MCP tools
+### The 13 MCP tools
 
 | Tool | What it does |
 |---|---|
-| `dispatch` | Start a background job (`adapter`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `outputSchema`, `timeoutMs`) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`) |
 | `ensemble` | Fan one review prompt across multiple adapters in parallel, wait with progress heartbeats, and return side-by-side verdicts |
+| `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP and shift recommendations (Floor-compatible JSON) |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |
 | `result` | Read `{status, summary, artifacts, raw, errorCode, logPath}` once a job settles |
 | `wait` | Block until `all` (default) or `any` job in `jobIds` finishes, with progress notifications |
@@ -139,9 +140,13 @@ Scripts, CI pipelines, and tools that aren't MCP clients (like [alsp](https://gi
 bun run sdd list-adapters
 bun run sdd list-models codex
 bun run sdd usage --refresh
+bun run sdd gate claude --json
+bun run sdd route --task spec --json
 bun run sdd preflight
 bun run sdd decide request.json results.json
 ```
+
+Optional pacing, enabled/disabled roster, and task route order live in `~/.config/sdd/router.json`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`.
 
 `sdd decide` delegates to `src/cli/decide.ts`, which shares the exact budget check and spend ledger path as the MCP `gemini` adapter:
 

@@ -1,6 +1,6 @@
 {
   "name": "sdd",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "Subagent-Driven Development — delegate scoped work units to CLI agent harnesses (claude, codex, agy, grok, kimi, qwen, mistral) as fresh-context subagents with optional git worktree isolation, parallel ensemble reviews, live model catalogs (list_models), native read-only mode, quota/cooldown fallback routing, and an sdd CLI; plus a video pipeline (yt-dlp, whisper, ffmpeg-frames, shazam) with preflight checks; plus the Gemini Decisions API (multimodal) and vision fallback; a spend ledger, job history, and budget caps; five helper agents (gemini-judge, video-digest, spend-watch, codex-builder, codex-reviewer); plus a commander skill supporting herdr-core and Omni Loops",
   "author": {
     "name": "r"

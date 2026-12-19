@@ -7,8 +7,9 @@
  */
 import { z } from "zod";
 import type { DispatchOpts } from "../types.ts";
-import { resolveWorkUnit } from "../adapters/types.ts";
+import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
+import { runGate } from "./gate.ts";
 import { findAdapter, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
 
@@ -21,7 +22,10 @@ export const description =
   "is given, so deciding which jobs can safely share a cwd — and serializing the ones that can't — is YOUR job.";
 
 export const inputShape = {
-  adapter: z.string().min(1).describe('Adapter name as reported by list_adapters, e.g. "codex".'),
+  adapter: z
+    .string()
+    .min(1)
+    .describe('Adapter name as reported by list_adapters (e.g. "codex"), or "auto" to pick the healthiest prepaid adapter via the credit router.'),
   prompt: z.string().min(1).describe("The work-unit prompt sent to the harness."),
   kind: z
     .string()
@@ -143,8 +147,16 @@ export const inputShape = {
     .array(z.string().min(1))
     .optional()
     .describe(
-      "Optional ordered fallback adapter names to route to if the primary adapter is currently in a recorded quota/rate-limit cooldown or its binary is missing from PATH.",
+      "Optional ordered fallback adapter names to route to if the primary adapter is stopped by pacing/quota limits, in cooldown, disabled, or missing from PATH.",
     ),
+  task: z
+    .enum(["default", "review", "code", "spec"])
+    .optional()
+    .describe('Optional task profile ("default"|"review"|"code"|"spec") used when adapter is "auto" to select route ordering.'),
+  allowMetered: z
+    .boolean()
+    .optional()
+    .describe('When adapter is "auto", allow routing to metered API-key adapters if no prepaid adapter is healthy. Default false.'),
   outputSchema: z
     .record(z.string(), z.unknown())
     .optional()
@@ -162,33 +174,84 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      let chosenName = args.adapter;
-      let adapter = findAdapter(rt, chosenName);
-      if (!adapter) {
-        return err(`unknown adapter "${args.adapter}" — call list_adapters to see available adapters.`, {
-          code: "unknown_adapter",
-        });
-      }
+      const compatible = (candidate: Adapter): boolean => {
+        if ("error" in resolveWorkUnit(candidate, args.kind)) return false;
+        if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
+        if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
+          return false;
+        }
+        return true;
+      };
 
+      let chosenName = args.adapter;
+      let adapter: Adapter | undefined;
       let routedFrom: string | undefined;
       let routeReason: string | undefined;
-      if (args.fallback && args.fallback.length > 0) {
-        const cd = activeCooldown(chosenName);
-        const primaryBinary = adapter.binary ?? adapter.name;
-        const primaryMissing = Bun.which(primaryBinary) === null;
-        if (cd || primaryMissing) {
+
+      if (chosenName === "auto") {
+        // Non-blocking: uses cached limits + on-disk cooldowns/ledger/config (0ms, zero probe spawns).
+        const decision = await runGate(rt, {
+          adapter: "auto",
+          task: args.task,
+          model: args.model,
+          kind: args.kind,
+          candidates: args.fallback && args.fallback.length > 0 ? args.fallback : undefined,
+          allowMetered: args.allowMetered,
+          cachedOnly: true,
+          filterAdapter: compatible,
+        });
+        if (!decision.allow || !decision.recommendedAdapter) {
+          return err(`auto-route failed: ${decision.reason}`, { code: "no_healthy_adapter", decision });
+        }
+        routedFrom = "auto";
+        routeReason = decision.reason;
+        chosenName = decision.recommendedAdapter;
+        adapter = findAdapter(rt, chosenName);
+        if (!adapter) {
+          return err(`auto-route selected unknown adapter "${chosenName}".`, { code: "unknown_adapter" });
+        }
+      } else {
+        adapter = findAdapter(rt, chosenName);
+        if (!adapter) {
+          return err(`unknown adapter "${args.adapter}" — call list_adapters to see available adapters.`, {
+            code: "unknown_adapter",
+          });
+        }
+      }
+
+      if (routedFrom === undefined && args.fallback && args.fallback.length > 0) {
+        const check = await runGate(rt, {
+          adapter: chosenName,
+          model: args.model,
+          kind: args.kind,
+          candidates: [chosenName, ...args.fallback],
+          allowMetered: true,
+          cachedOnly: true,
+          filterAdapter: compatible,
+        });
+        if (!check.allow) {
+          const evalByName = new Map(check.candidates.map((c) => [c.adapter, c]));
+          let picked: Adapter | undefined;
           for (const candidateName of args.fallback) {
             const candidate = findAdapter(rt, candidateName);
-            if (!candidate) continue;
-            if (activeCooldown(candidateName)) continue;
+            if (!candidate || !compatible(candidate)) continue;
+            const ev = evalByName.get(candidateName);
+            if (ev && !ev.healthy) continue;
+            if (activeCooldown(candidateName, rt.cooldownPath)) continue;
             if (Bun.which(candidate.binary ?? candidate.name) === null) continue;
-            if ("error" in resolveWorkUnit(candidate, args.kind)) continue;
             routedFrom = chosenName;
-            routeReason = cd ? `cooldown (${cd.reason})` : `binary "${primaryBinary}" missing`;
+            routeReason = check.reason;
             chosenName = candidateName;
-            adapter = candidate;
+            picked = candidate;
             break;
           }
+          if (!picked) {
+            return err(
+              `dispatch blocked: primary "${chosenName}" unavailable (${check.reason}) and no healthy compatible fallback in [${args.fallback.join(", ")}]`,
+              { code: "no_healthy_adapter", decision: check },
+            );
+          }
+          adapter = picked;
         }
       }
 

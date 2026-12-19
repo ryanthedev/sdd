@@ -57,12 +57,17 @@ export function parseReviewResult(
   return { status: "done", summary: stdout.trim(), artifacts: [], raw: stdout };
 }
 
-function stderrTail(stderr: string): string {
-  const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-  const raw = lines.slice(-3).join(" | ");
-  const sanitized = raw
+/** Scrub common bearer/API-key tokens from diagnostic output before surfacing via MCP. */
+export function redactSecrets(text: string): string {
+  return text
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]")
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]")
     .replace(/([?&](?:api_?key|key|token)=)[^&\s]+/gi, "$1[REDACTED]");
+}
+
+function stderrTail(stderr: string): string {
+  const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const raw = lines.slice(-3).join(" | ");
+  const sanitized = redactSecrets(raw);
   return sanitized.length > 300 ? `…${sanitized.slice(-300)}` : sanitized;
 }

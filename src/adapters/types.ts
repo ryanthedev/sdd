@@ -22,20 +22,29 @@ import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot
  * `limits.ts` spawns `[binary, ...args]` with `shell:false` and no prompt — so
  * unlike a dispatch argv there is no caller-controlled element at all.
  *
- * `transport: "app-server-jsonrpc"` is the only transport implemented today:
- * spawn the binary, exchange newline-delimited JSON-RPC over stdio, send
- * `initialize`, then call `method` with null params. A future harness needing a
- * different shape adds a transport tag here and a branch in limits.ts.
+ * Supported transports:
+ *   - `"app-server-jsonrpc"`: spawn the binary, exchange newline-delimited
+ *     JSON-RPC over stdio (`initialize` -> `method` with null params).
+ *   - `"cli-stdout"`: spawn the binary with fixed args and hand captured
+ *     stdout text directly to `parseLimits` (e.g. `claude -p "/usage"`).
  */
-export interface LimitsProbe {
-  transport: "app-server-jsonrpc";
-  /** Binary to spawn, e.g. "codex". */
-  binary: string;
-  /** Fixed args placed after the binary, e.g. ["app-server"]. */
-  args: string[];
-  /** JSON-RPC method to call after initialize, e.g. "account/rateLimits/read". */
-  method: string;
-}
+export type LimitsProbe =
+  | {
+      transport: "app-server-jsonrpc";
+      /** Binary to spawn, e.g. "codex". */
+      binary: string;
+      /** Fixed args placed after the binary, e.g. ["app-server"]. */
+      args: string[];
+      /** JSON-RPC method to call after initialize, e.g. "account/rateLimits/read". */
+      method: string;
+    }
+  | {
+      transport: "cli-stdout";
+      /** Binary to spawn, e.g. "claude". */
+      binary: string;
+      /** Fixed args placed after the binary, e.g. ["-p", "/usage", "--no-session-persistence", "--output-format", "text"]. */
+      args: string[];
+    };
 
 /**
  * Pure DATA describing how to list the models a harness supports. Executed by
