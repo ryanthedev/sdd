@@ -299,11 +299,11 @@ test("test_DW_1_5_cli_prints_valid_json_and_exits_nonzero_when_tool_missing", as
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DW-1.3: README documents install for all three tools + the Instagram
+// DW-1.3: docs/reference.md documents install for all three tools + the Instagram
 // cookies/nightly caveat.
 // ─────────────────────────────────────────────────────────────────────────────
 test("test_DW_1_3_readme_documents_all_three_tools_and_instagram_caveat", () => {
-  const readme = readFileSync(join(import.meta.dir, "..", "README.md"), "utf8");
+  const readme = readFileSync(join(import.meta.dir, "..", "docs", "reference.md"), "utf8");
 
   expect(readme).toMatch(/yt-dlp/);
   expect(readme).toMatch(/ffmpeg/);

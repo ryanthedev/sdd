@@ -8,6 +8,7 @@ const lines = (p: string) => read(p).split("\n");
 
 const SKILL = "skills/subagent-driven-development/SKILL.md";
 const HARN = "skills/subagent-driven-development/references/harnesses.md";
+const REF = "docs/reference.md";
 
 test("DW-2.1 every agy readOnly mention states the exact-path limit", () => {
   // [file, anchor identifying the agy readOnly mention]; the anchored line must carry the limit.
@@ -16,8 +17,8 @@ test("DW-2.1 every agy readOnly mention states the exact-path limit", () => {
     [SKILL, "`opts.readOnly: true` runs agy"],
     [HARN, "`agy` (`--sandbox --mode plan` plus a deny list"],
     [HARN, "| `agy` | General review/implement harness"],
-    ["README.md", "enforced natively on `claude`"],
-    ["README.md", "| | `agy` | Review / implement."],
+    [REF, "enforced natively on `claude`"],
+    [REF, "| | `agy` | Review / implement."],
   ];
   for (const [p, anchor] of sites) {
     const hit = lines(p).find((l) => l.includes(anchor));
@@ -34,7 +35,7 @@ test("DW-2.1 recipes tells readers to paste the diff", () => {
 });
 
 test("DW-2.1 no 'structurally preventing writes' or 'exits 0 cleanly' claims remain", () => {
-  for (const p of ["README.md", SKILL, HARN, "src/tools/dispatch.ts", "src/adapters/agy.ts"]) {
+  for (const p of ["README.md", REF, SKILL, HARN, "src/tools/dispatch.ts", "src/adapters/agy.ts"]) {
     expect(read(p)).not.toMatch(/structurally preventing writes|exits 0 cleanly/);
   }
 });
@@ -48,13 +49,13 @@ test("DW-2.2 SKILL agy gotcha: denied, unverified, artifacts, caveats, stamp", (
 });
 
 test("no agy readOnly site claims web access is denied (search_web is unverified)", () => {
-  for (const p of ["README.md", SKILL, HARN, "src/tools/dispatch.ts", "skills/subagent-driven-development/references/recipes.md"]) {
+  for (const p of ["README.md", REF, SKILL, HARN, "src/tools/dispatch.ts", "skills/subagent-driven-development/references/recipes.md"]) {
     expect(read(p)).not.toMatch(/(MCP|writes)(,| and| or) (and |or )?web\b/i);
   }
 });
 
 test("no agy readOnly site says reads are limited to files named in the prompt", () => {
-  for (const p of ["README.md", SKILL, HARN, "src/tools/dispatch.ts", "skills/subagent-driven-development/references/recipes.md"]) {
+  for (const p of ["README.md", REF, SKILL, HARN, "src/tools/dispatch.ts", "skills/subagent-driven-development/references/recipes.md"]) {
     const text = read(p);
     expect(text).not.toMatch(/named in the prompt/i);
     expect(text).not.toMatch(/named files[^.|;]{0,20}only/i);
@@ -71,7 +72,7 @@ test("SKILL failure summaries list every agy.ts prefix", () => {
 });
 
 test("agy's missing listing/search tool is attributed to agy, not stated as enforced", () => {
-  for (const p of ["README.md", SKILL, HARN]) expect(read(p)).not.toMatch(/with no listing or search|exact path only, no listing or search/);
+  for (const p of ["README.md", REF, SKILL, HARN]) expect(read(p)).not.toMatch(/with no listing or search|exact path only, no listing or search/);
   expect(read(SKILL)).toContain("not enforced by a deny rule");
   expect(read(SKILL)).toContain("Every deny-listed permission");
 });

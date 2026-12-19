@@ -161,7 +161,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters, prompt, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `preflight()`. Twelve tools total. Full parameter and return-shape reference: the project [README](../../README.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters, prompt, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `preflight()`. Twelve tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 

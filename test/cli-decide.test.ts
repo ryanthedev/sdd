@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 const CLI = resolve(import.meta.dir, "..", "src", "cli", "decide.ts");
-const README = resolve(import.meta.dir, "..", "README.md");
+const REF_DOC = resolve(import.meta.dir, "..", "docs", "reference.md");
 const CONTRACT = resolve(import.meta.dir, "..", "docs", "usage-contract.md");
 
 let dir: string;
@@ -203,8 +203,8 @@ describe("failure paths", () => {
 });
 
 describe("DW-2.4 docs", () => {
-  test("README and usage-contract.md describe the entry", () => {
-    for (const file of [README, CONTRACT]) {
+  test("reference doc and usage-contract.md describe the entry", () => {
+    for (const file of [REF_DOC, CONTRACT]) {
       const text = readFileSync(file, "utf8");
       expect(text).toContain("src/cli/decide.ts");
     }
