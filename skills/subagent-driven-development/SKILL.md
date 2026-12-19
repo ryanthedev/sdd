@@ -2,12 +2,14 @@
 name: subagent-driven-development
 description: >-
   Orchestration doctrine for delegating scoped work units to CLI agent
-  harnesses (codex, agy, grok, kimi, qwen, mistral) and the Gemini decision
-  model through the sdd MCP server's eight tools (dispatch, status, result,
-  wait, list_adapters, cancel, check_adapter, usage). Covers which adapter fits
-  which job, the caller-owned concurrency rule, poll-vs-block waits, harness
+  harnesses (claude, codex, agy, grok, kimi, qwen, mistral) and the Gemini decision
+  model through the sdd MCP server's twelve tools (dispatch, ensemble, status, result,
+  wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage,
+  preflight). Covers which adapter fits
+  which job, the caller-owned concurrency rule, isolation: "worktree",
+  poll-vs-block waits, harness
   gotchas, auth health checks, and four recipes: quota-first routing, parallel
-  writers in git worktrees, a five-vendor ensemble review ranked by agreement,
+  writers in git worktrees, a multi-vendor ensemble review ranked by agreement,
   and repo-scale targeting with the decision model. Use when delegating a task to a CLI
   harness, getting a second opinion or ensemble review, generating an image,
   fanning out or racing implementations, ranking or classifying a batch with
@@ -27,7 +29,7 @@ when_to_use: >-
 
 # Subagent-driven development
 
-The `sdd` MCP server delegates a scoped, fresh-context work unit (review, second opinion, implementation, image generation) to a CLI harness — `claude`, `codex`, `agy`, or one of their siblings — that runs as a child process in the current working tree. Nine tools: `dispatch`, `status`, `result`, `wait`, `list_adapters`, `list_models`, `cancel`, `check_adapter`, `usage`. Claude stays the brain and owns the diff; the harness does one bounded task and reports back.
+The `sdd` MCP server delegates a scoped, fresh-context work unit (review, second opinion, implementation, image generation) to a CLI harness — `claude`, `codex`, `agy`, or one of their siblings — that runs as a child process in the current working tree (or a disposable git worktree via `isolation: "worktree"`). Twelve tools: `dispatch`, `ensemble`, `status`, `result`, `wait`, `cancel`, `list_adapters`, `list_jobs`, `list_models`, `check_adapter`, `usage`, `preflight`. Claude stays the brain and owns the diff; the harness does one bounded task and reports back.
 
 ## The honest value proposition
 
@@ -159,7 +161,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, serviceTier?, addDir?, ...) → jobId`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?)`, `list_adapters()`, `list_models(adapter?, refresh?)`, `cancel(jobId)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`. Nine tools total. Full parameter and return-shape reference: the project [README](../../README.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters, prompt, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `preflight()`. Twelve tools total. Full parameter and return-shape reference: the project [README](../../README.md).
 
 ## 6. Recipes: running it at full strength
 
