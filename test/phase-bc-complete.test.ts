@@ -12,9 +12,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { activeReservationsUsd, reserveBudget } from "../assets/gemini-common.ts";
 import { buildArgs as agyVisionBuildArgs } from "../src/adapters/_agy-vision.ts";
-import { validatePath as geminiValidatePath } from "../src/adapters/_gemini-shared.ts";
 import { discoverAdaptersFromDirs } from "../src/adapters/discover.ts";
 import { parseResult as ffmpegParseResult } from "../src/adapters/ffmpeg-frames.ts";
 import { buildArgs as shazamBuildArgs } from "../src/adapters/shazam.ts";
@@ -47,7 +45,6 @@ test("consolidated path barricade rejects protected credential dirs across all a
   expect(() => agyVisionBuildArgs("p", { cwd, addDir: ssh, outputPath: join(cwd, "o.json") })).toThrow(
     /protected credential/i,
   );
-  expect(() => geminiValidatePath(ssh, { cwd }, "input", "gemini")).toThrow(/protected credential/i);
   expect(() => ytdlpBuildArgs("https://example.com/v", { cwd, outputDir: ssh })).toThrow(/protected credential/i);
   expect(() => shazamBuildArgs("/tmp/a.wav", { cwd, outputPath: join(ssh, "out.json") })).toThrow(
     /protected credential/i,
@@ -83,30 +80,6 @@ test("whisper and ffmpeg-frames reject stale files predating the job via RunCont
   });
   expect(fRes.status).toBe("failed");
   expect(fRes.summary).toContain("no frame files found");
-});
-
-test("cross-process Gemini budget reservations track active peer spend and release cleanly", () => {
-  const dir = freshDir();
-  const prev = process.env.SDD_LEDGER_PATH;
-  process.env.SDD_LEDGER_PATH = join(dir, "ledger.jsonl");
-  try {
-    const release = reserveBudget("decision", 1.25);
-    // Own PID is excluded from activeReservationsUsd to avoid double-counting;
-    // simulate a peer alive PID file (e.g. parent PID) to verify aggregation.
-    const peerFile = join(dir, "sdd-reservations", `sdd-res-${process.ppid}-decision.json`);
-    writeFileSync(
-      peerFile,
-      JSON.stringify({ kind: "sdd-budget-reservation", pid: process.ppid, pool: "decision", usd: 2.5, ts: Date.now() }),
-    );
-    expect(activeReservationsUsd("decision")).toBeCloseTo(2.5, 4);
-    expect(activeReservationsUsd("vision")).toBe(0);
-    release();
-    rmSync(peerFile, { force: true });
-    expect(activeReservationsUsd("decision")).toBe(0);
-  } finally {
-    if (prev === undefined) delete process.env.SDD_LEDGER_PATH;
-    else process.env.SDD_LEDGER_PATH = prev;
-  }
 });
 
 test("persistent job history reloads settled jobs into a fresh JobStore after restart", async () => {

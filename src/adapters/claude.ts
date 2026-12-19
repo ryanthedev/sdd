@@ -32,7 +32,7 @@ import { injectReviewContract, parseReviewResult } from "../lib/review-contract.
 
 export const name = "claude";
 
-/** Verified against Claude Code 2.1.330 (`--effort` help & live validation). */
+/** Verified against Claude Code 2.1.352 (`--effort` help & live validation). */
 export const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
@@ -40,13 +40,14 @@ export const supportsReadOnly = true;
 
 /**
  * Curated CLI aliases documented by `claude --help` (`--model`). Full model IDs
- * (e.g. `claude-opus-5-5`) are also accepted directly via `opts.model`.
+ * (e.g. `claude-opus-5-5`, `claude-fable-5-2`) are also accepted directly via
+ * `opts.model`.
  */
 export const models: readonly ModelInfo[] = [
-  { id: "opus", displayName: "Claude Opus (latest alias)", effortLevels: [...effortLevels] },
-  { id: "sonnet", displayName: "Claude Sonnet (latest alias)", effortLevels: [...effortLevels] },
-  { id: "fable", displayName: "Claude Fable (latest alias)", effortLevels: [...effortLevels] },
-  { id: "haiku", displayName: "Claude Haiku (latest alias)", effortLevels: [...effortLevels] },
+  { id: "opus", displayName: "Claude Opus 5.5 (latest alias)", effortLevels: [...effortLevels] },
+  { id: "sonnet", displayName: "Claude Sonnet 5.5 (latest alias)", effortLevels: [...effortLevels] },
+  { id: "fable", displayName: "Claude Fable 5.2 (latest alias)", effortLevels: [...effortLevels] },
+  { id: "haiku", displayName: "Claude Haiku 5.5 (latest alias)", effortLevels: [...effortLevels] },
 ];
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {

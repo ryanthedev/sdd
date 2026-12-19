@@ -1,7 +1,7 @@
 {
   "name": "sdd",
-  "version": "0.14.0",
-  "description": "Subagent-Driven Development — delegate scoped work units to CLI agent harnesses (claude, codex, agy, grok, kimi, qwen, mistral) as fresh-context subagents with optional git worktree isolation, parallel ensemble reviews, live model catalogs (list_models), native read-only mode, quota/cooldown fallback routing, and an sdd CLI; plus a video pipeline (yt-dlp, whisper, ffmpeg-frames, shazam) with preflight checks; plus the Gemini Decisions API (multimodal) and vision fallback; a spend ledger, job history, and budget caps; five helper agents (gemini-judge, video-digest, spend-watch, codex-builder, codex-reviewer); plus a commander skill supporting herdr-core and Omni Loops",
+  "version": "0.15.0",
+  "description": "Subagent-Driven Development — delegate scoped work units to CLI agent harnesses (claude, codex, agy, grok, kimi, qwen, mistral) with optional git worktree isolation, parallel ensemble reviews, live model catalogs (list_models), native read-only mode, centralized quota/pacing gate and fallback routing, and an sdd CLI; plus a local video pipeline (yt-dlp, whisper, ffmpeg-frames, shazam) with agy vision fusion and preflight checks; spend ledger, job history, four helper agents (spend-watch, video-digest, codex-builder, codex-reviewer), and a commander skill supporting herdr-core and Omni Loops",
   "author": {
     "name": "r"
   },
@@ -14,15 +14,13 @@
     "codex",
     "agy",
     "delegation",
-    "quota",
-    "gemini",
-    "decisions"
+    "quota"
   ],
   "mcpServers": {
     "sdd": {
       "command": "bun",
       "args": [
-        "--config=${CLAUDE_PLUGIN_ROOT}/assets/gemini-bunfig.toml",
+        "--config=${CLAUDE_PLUGIN_ROOT}/assets/empty-bunfig.toml",
         "--no-env-file",
         "run",
         "${CLAUDE_PLUGIN_ROOT}/src/server.ts"

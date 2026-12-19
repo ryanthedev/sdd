@@ -9,7 +9,6 @@
   "scripts": {
     "start": "bun run src/server.ts",
     "sdd": "bun run src/cli/sdd.ts",
-    "decide": "bun run src/cli/decide.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

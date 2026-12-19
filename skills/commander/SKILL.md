@@ -33,7 +33,7 @@ Everything here was mined from the user's own past operations (a multi-commander
 - **Size check.** If the task has fewer than three parts that can proceed independently, this skill is overkill. Do it yourself or hand it to one subagent, and say so in one line.
 - **Pick the interactive-pane runtime by host.**
   - **Herdr (`$HC_TERMINAL_ID` set):** use `hc` for every terminal you start. The `herdr_*` MCP tools (derp-dev) drive the older herdr server, whose terminals the user cannot see; a whole upublish operation was launched there by mistake and had to be moved.
-  - **Omni Loop (`CONTEXT.md` / `omni` CLI present):** use `omni spawn --label loops_thread=<thread_id> --label loops_kind=helper -- <command>` for interactive workers, `omni msg send --to-loop <thread_id> --delivery nudge "<text>"` for structured coordination, and `omni capture`/`omni read` to inspect panes. Keep using `sdd` (`dispatch`) for bounded headless reviews, ensembles, quota probes, Gemini Decisions, image gen, and video ingest — Omni and SDD complement each other.
+  - **Omni Loop (`CONTEXT.md` / `omni` CLI present):** use `omni spawn --label loops_thread=<thread_id> --label loops_kind=helper -- <command>` for interactive workers, `omni msg send --to-loop <thread_id> --delivery nudge "<text>"` for structured coordination, and `omni capture`/`omni read` to inspect panes. Keep using `sdd` (`dispatch` / `ensemble` / `gate`) for bounded headless reviews, quota probes, image gen, and video ingest — Omni and SDD complement each other.
 
 ## 1. Standing rules (the user's, non-negotiable)
 

@@ -130,7 +130,6 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
     claude: "prepaid",
     codex: "prepaid",
     agy: "prepaid",
-    gemini: "metered",
     grok: "metered",
     kimi: "metered",
     qwen: "metered",

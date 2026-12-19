@@ -49,14 +49,14 @@ export const inputShape = {
     .min(1)
     .optional()
     .describe(
-      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, kimi, gemini), e.g. "gpt-6.2-sol", "opus", "gemini-4-neon-high". ' +
+      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, kimi), e.g. "gpt-6.3-astra", "opus", "fable", "gemini-4-neon-high". ' +
         "Call list_models to see live model ids. Ignored by adapters that don't read it.",
     ),
   effort: z
-    .enum(["low", "medium", "high", "xhigh", "max", "ultra"])
+    .enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
     .optional()
     .describe(
-      "Adapter-specific: reasoning-effort level. Accepted values vary by harness (codex: low..ultra; agy and claude: low..max) — " +
+      "Adapter-specific: reasoning-effort level. Accepted values vary by harness (codex: low..persistent; agy and claude: low..max) — " +
         "each adapter enforces its own allowlist and rejects unsupported values loudly. Ignored by adapters that don't read it.",
     ),
   readOnly: z

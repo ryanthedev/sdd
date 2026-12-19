@@ -40,12 +40,13 @@ import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts
 export const name = "codex";
 
 /**
- * Per-call reasoning-effort allowlist. Verified against codex-cli 0.171.0
- * `model/list` (`supportedReasoningEfforts`). Mirrors the zod enum in
- * src/tools/dispatch.ts, re-checked here because JobStore.dispatch is also
- * callable programmatically (bypassing zod) — defense-in-depth, not redundancy.
+ * Per-call reasoning-effort allowlist. Verified against codex-cli 0.179.0
+ * `model/list` (`supportedReasoningEfforts`, including `persistent` on
+ * `gpt-6.3-astra`). Mirrors the zod enum in src/tools/dispatch.ts, re-checked
+ * here because JobStore.dispatch is also callable programmatically (bypassing
+ * zod) — defense-in-depth, not redundancy.
  */
-export const effortLevels = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const effortLevels = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 const EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
 /** Per-call service tier allowlist (`-c service_tier=<tier>`). */

@@ -2,7 +2,7 @@
 
 ![sdd hero](assets/hero.png)
 
-MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs (`claude`, `codex`, `agy`, `gemini`, media tools) with contract-checked results, spend caps, and optional git worktree isolation.
+MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs (`claude`, `codex`, `agy`, media tools) with contract-checked results, quota routing, and optional git worktree isolation.
 
 Runs standalone as a Claude Code / AGY plugin, from scripts via the `sdd` CLI, or underneath [Omni Floor](https://github.com/ryanthedev/floor) at the software-factory layer.
 

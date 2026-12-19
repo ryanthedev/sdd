@@ -1,19 +1,18 @@
 # Recipes: running sdd at full strength
 
-Four recipes that combine the eight tools into bigger moves. Each one says what is still a bet, because the skill's rule holds here too: don't oversell. Nothing in the decision-model steps has been measured yet: rank by the probabilities, never threshold them.
+Three recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
 
 ## Contents
 
 | Recipe | Use it when | Core move |
 |---|---|---|
-| [1. Quota-first routing](#1-quota-first-routing) | Before any fan-out of three or more jobs | Spend prepaid quota before metered keys |
-| [2. Parallel writers in worktrees](#2-parallel-writers-in-worktrees) | Two or more implementation jobs, or a bake-off | One `git worktree` per writer, Claude merges |
-| [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Five vendors, findings clustered and ranked by agreement |
-| [4. Repo-scale targeting](#4-repo-scale-targeting) | Auditing more code than anyone can read | `gemini` ranks every routine; reviewers read the top slice |
+| [1. Quota-first routing](#1-quota-first-routing) | Before any fan-out of three or more jobs | Spend prepaid quota (`claude`, `codex`, `agy`) before metered keys |
+| [2. Parallel writers in worktrees](#2-parallel-writers-in-worktrees) | Two or more implementation jobs, or a bake-off | One `git worktree` (or `isolation: "worktree"`) per writer, Claude merges |
+| [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
 
 ## 1. Quota-first routing
 
-codex and agy run on accounts you already pay for, and their quota windows reset whether you used them or not. grok, kimi, qwen, mistral and gemini bill per token. So the cheapest job is the one that spends surplus you have already bought.
+claude, codex, and agy run on accounts you already pay for, and their quota windows reset whether you used them or not. grok, kimi, qwen, and mistral bill per token. So the cheapest job is the one that spends surplus you have already bought.
 
 1. **Read the meter once:** `usage(adapter:"codex")` before a fan-out. It costs no tokens and is cached about 60 s, so one call covers the whole batch.
 2. **Route by what it says:**
@@ -29,7 +28,7 @@ codex and agy run on accounts you already pay for, and their quota windows reset
 | `scope` | What's out | Re-dispatch the same prompt on |
 |---|---|---|
 | `third-party` | Non-Google models on agy: Claude, and probably GPT-OSS (inferred from the message, unverified). Gemini models on agy still run | `claude`, mapping the agy model id: `claude-opus-5-5-high` becomes `model:"claude-opus-5-5", effort:"high"` (same for `sonnet`). Keep `readOnly`, `cwd`, `addDir`. Or stay on agy with a Gemini model if the user doesn't need Claude |
-| `individual` | Every agy model | `claude` for a Claude model; `gemini` with `kind:"vision"` for video fusion (video-ingest §11); `codex` for an image |
+| `individual` | Every agy model | `claude` for a Claude model; `codex` for code, review, or an image |
 
    - **Stop dispatching agy until `resets_in` passes.** Don't let every job in a fan-out fail first: after the first `QUOTA_EXHAUSTED`, route the rest of the batch directly. `individual` walls have been seen with resets several days out (151 h on 2026-11-22).
    - **The fallback is not free.** agy runs on the subscription; `claude` runs on the user's Claude plan. A one-line Fable job measured $0.38 equivalent (2026-11-26), probably mostly Claude Code's startup context (unverified), so prefer fewer, larger jobs on `claude`, and say so when a fan-out moves there.
@@ -77,69 +76,5 @@ Under ## Findings, one finding per line, exactly:
 
 1. **Agreement `k`, high to low.** Independent vendors converging on one line is the strongest signal this recipe has.
 2. **Reviewer severity, high to low** (the highest severity any reviewer gave).
-3. **The decision model, as a tie-breaker only** (step 4, optional).
 
-**Step 4 (optional): ask the decision model, as an experiment.** Write one request with an item per cluster and dispatch `gemini`:
-
-```json
-{
-  "questions": {
-    "real": {"type": "noul",
-      "instructions": "Considering the finding and the code, is it a genuine defect rather than a false alarm?",
-      "criteria": {"true_description": "A reviewer who traced the code would agree this is a real defect.",
-                   "false_description": "On inspection the code is fine; the finding is a false alarm."}},
-    "severity": {"type": "score",
-      "instructions": "How severe would this be in production if it is real?",
-      "criteria": "1-2: unlikely to matter. 3-5: wrong results in an edge case. 6-8: likely data loss, outage, or security impact. 9-10: exploitable or certain to corrupt data."}
-  },
-  "items": [
-    {"id": "c1", "input": "Raised independently by 3 of 5 reviewers (codex, grok, qwen).\nClaims:\n- [high] codex: ...\n- [high] grok: ...\n- [medium] qwen: ...\n\nCode (path:40-80):\n<the hunk>"}
-  ]
-}
-```
-
-`dispatch(adapter:"gemini", prompt:"<request path>", outputPath:"<results path>")`. A `noul` answer is headlined in the summary as P(yes); every answer in the results JSON has a uniform `p`. Use `real` to order clusters that tie on agreement and severity. Nothing more.
-
-**What's a bet:**
-
-- **Nothing here is measured.** Whether the decision model can tell a true finding from a false alarm is untested, so it never outranks agreement or severity.
-- **The untested angle:** putting `k of n` and every reviewer's wording into the input is new. It might help; nobody has measured it.
-- **Calibration is unmeasured.** Order by the probabilities; never act on "above 0.9".
-
-**Step 5: verify, and record the label.** Claude reads the code for the top clusters and marks each one confirmed or rejected. That verdict is free ground truth. If you ran step 4, append one line per verified cluster to `~/.local/state/sdd/ensemble-labels.jsonl`:
-
-```json
-{"date": "2026-10-29", "repo": "sdd", "cluster": "c1", "k": 3, "n": 5, "reviewerSeverity": "high", "modelReal": 0.91, "modelSeverity": 2.4, "verdict": "confirmed"}
-```
-
-After about 100 labels, compare how well `k`, reviewer severity and `modelReal` each separate confirmed from rejected. That answers whether the decision model earns a higher slot in step 3, with your own data.
-
-## 4. Repo-scale targeting
-
-When there is more code than any reader can get through (an audit of a whole repo, a vendored dependency, an unfamiliar codebase), let `gemini` rank every routine and send the reviewers only the top slice.
-
-1. **Make items.** One item per function if you can extract them (ast-grep, a language's own AST tool); otherwise one per file, splitting anything very large. Include the path in each input.
-2. **Ask one yes/no question per routine:**
-
-```json
-{"questions": {"defect": {"type": "noul",
-  "instructions": "Does this routine contain a security defect a careful reviewer would flag?",
-  "criteria": {"true_description": "A careful reviewer would flag a security defect here.",
-               "false_description": "A careful reviewer would find no security defect here."}}},
- "items": [{"id": "pkg/auth.go:Verify", "input": "// pkg/auth.go\nfunc Verify(...) {...}"}],
- "maxItems": 5000}
-```
-
-3. **Rank by `defect` probability and take the top 20-30%.** Hand those files to the review roster (recipe 3) or read them yourself. The `answers=` headline in the summary shows P(yes) per item for a small batch; the results JSON carries `p` for every answer.
-4. **Cost:** $0.10 per million input tokens, nothing for output. Two thousand routines of about 500 tokens each cost about $0.10. `"dryRun": true` prints an estimate first, and `maxCostUsd` caps the batch.
-
-**What's a bet:**
-
-- **The ranking quality is unmeasured on `gemini`.** Treat the top slice as a way to spend reviewer time first where a defect is likelier, not as a verdict.
-- **Per file is an extrapolation** from per-routine ranking. Plausible, unmeasured.
-
-**Where it must not be used:**
-
-- **Never prune inside a file for a PR review.** Reading only the top-ranked routines per file risks missing the defect that ranked low. For a PR, read the whole diff. The model ranks which files to read across a repository; it doesn't decide what to skip in one.
-- **Never threshold.** Rank only (see recipe 3).
-- **Every input leaves the machine** (to Google). Don't rank code you can't send out.
+**Step 4: verify.** Read the code for the top clusters and mark each one confirmed or rejected.

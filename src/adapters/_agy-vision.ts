@@ -17,14 +17,12 @@
  * path that can drop it. Verified this session: `--sandbox` does NOT block
  * reading files granted via `--add-dir`.
  *
- * MODEL DEFAULT: `"Gemini 4 Argon (High)"` — verified 2026-10-29 on agy
- * 1.4.10 to read `--add-dir` frames and produce the fusion (real reel, exit 0,
- * valid JSON in 47 s). It replaced `"Gemini 3.1 Pro (High)"`, which agy
- * 1.4.10 dropped from its roster: agy rejects an unknown `--model` on stderr
- * with exit 1 before any model call. agy auto-updates, so check `agy models`
- * when this step starts failing. Do NOT default to a weak/fast tier: Flash-Low
- * looped on the frame set and timed out. `opts.model` may override
- * (validated at entry).
+ * MODEL DEFAULT: `"gemini-4-carbon-high"` — verified 2026-12-19 on agy 1.6.1.
+ * Replaced `"Gemini 4 Argon (High)"` after Google deprecated `gemini-4-argon`
+ * on 2026-12-15 (rerouted to Carbon). agy rejects an unknown `--model` on
+ * stderr with exit 1 before any model call; check `agy models` when this step
+ * fails. Do NOT default to a weak/fast tier: low-effort models loop on frame
+ * sets. `opts.model` may override (validated at entry).
  *
  * OUTPUT PATH: agy has NO `--out` flag (same landmine as agy-image) — the
  * resolved absolute `opts.outputPath` is embedded into the prompt tail by
@@ -63,8 +61,8 @@ export const name = "agy-vision";
 export const binary = "agy";
 export const probeable = false;
 
-/** See MODEL DEFAULT in the header: strong tier required; Flash-Low loops. */
-const DEFAULT_VISION_MODEL = "Gemini 4 Argon (High)";
+/** See MODEL DEFAULT in the header: strong tier required; low-effort models loop. */
+const DEFAULT_VISION_MODEL = "gemini-4-carbon-high";
 
 /** Marker line the harness must print last, containing the absolute save
  *  path. `g` so every occurrence is enumerated and the LAST taken. */

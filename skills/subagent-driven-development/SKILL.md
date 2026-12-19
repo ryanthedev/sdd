@@ -2,18 +2,17 @@
 name: subagent-driven-development
 description: >-
   Orchestration doctrine for delegating scoped work units to CLI agent
-  harnesses (claude, codex, agy, grok, kimi, qwen, mistral) and the Gemini decision
-  model through the sdd MCP server's thirteen tools (dispatch, ensemble, status, result,
+  harnesses (claude, codex, agy, grok, kimi, qwen, mistral)
+  through the sdd MCP server's thirteen tools (dispatch, ensemble, status, result,
   wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage, gate,
   preflight). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
   poll-vs-block waits, harness
-  gotchas, auth health checks, and four recipes: quota-first routing, parallel
-  writers in git worktrees, a multi-vendor ensemble review ranked by agreement,
-  and repo-scale targeting with the decision model. Use when delegating a task to a CLI
+  gotchas, auth health checks, and recipes: quota-first routing, parallel
+  writers in git worktrees, and multi-vendor ensemble reviews ranked by agreement.
+  Use when delegating a task to a CLI
   harness, getting a second opinion or ensemble review, generating an image,
-  fanning out or racing implementations, ranking or classifying a batch with
-  the Gemini decision model (text or media), or checking
+  fanning out or racing implementations, or checking
   a harness's quota or login.
   Not for: in-process Agent-tool subagents (use oberskills:agent), running a
   whole task as a multi-agent operation (use commander), or writing new MCP
@@ -22,7 +21,7 @@ when_to_use: >-
   Trigger phrases: "get a second opinion", "review this with codex/agy", "have
   all the models review this", "ensemble review", "generate an image",
   "delegate this to a subagent", "fan this out", "have codex and agy both try
-  it", "run these in parallel", "rank these with the decision model", "rank these with gemini", "classify these with gemini", "ask gemini about this video", "audit this whole repo",
+  it", "run these in parallel", "audit this whole repo",
   "how much codex quota is left", "is the harness logged in". Use before
   calling any sdd MCP tool.
 ---
@@ -69,14 +68,14 @@ What follows is orchestration discipline you must apply yourself — advice, not
 
 | Want | Call |
 |---|---|
-| Balanced review / second opinion | `dispatch(adapter:"codex", readOnly:true, prompt, cwd)` — default model (`gpt-6.2-sol`), `medium` effort |
-| Deep analysis, subtle correctness, security-sensitive code | add `effort:"high"` or `effort:"xhigh"` (up to `"max"` / `"ultra"`) |
-| Fast/cheap spot-check | add `effort:"low"` (optionally `serviceTier:"priority"` or `"fast"`) |
-| Hard coding on the flagship tier | add `model:"gpt-6.2-astra", effort:"xhigh"` (call `list_models("codex")` for the live catalog) |
+| Balanced review / second opinion | `dispatch(adapter:"codex", readOnly:true, prompt, cwd)` — default model (`gpt-6.3-astra`), `medium` effort |
+| Deep analysis, subtle correctness, security-sensitive code | add `effort:"high"` or `effort:"xhigh"` (up to `"max"` / `"ultra"` / `"persistent"` on `gpt-6.3-astra`) |
+| Fast/cheap spot-check | add `effort:"low"` (optionally `model:"gpt-6.2-sol"` or `serviceTier:"priority"` / `"fast"`) |
+| Hard coding on the flagship tier | `model:"gpt-6.3-astra", effort:"xhigh"` or `"persistent"` (call `list_models("codex")` for the live catalog) |
 
 **Per-call model, effort, readOnly, and serviceTier selection:**
 - Call `list_models` to inspect live model IDs, default efforts, supported effort levels, and service tiers without guessing.
-- Use `dispatch(adapter:"codex", model:"<name>", effort:"low|medium|high|xhigh|max|ultra", serviceTier?:"fast|flex|priority", readOnly?:true, ...)`.
+- Use `dispatch(adapter:"codex", model:"<name>", effort:"low|medium|high|xhigh|max|ultra|persistent", serviceTier?:"fast|flex|priority", readOnly?:true, ...)`.
 - Per-call `model`, `effort`, and `serviceTier` are **allowlisted** — NOT arbitrary `-c key=value` config. `readOnly:true` switches codex to `--sandbox read-only`; otherwise it runs `--sandbox workspace-write`. `danger-full-access` is structurally unreachable.
 
 **Checking quota before you spend it:**
@@ -129,17 +128,15 @@ For the common cases there are two plugin subagents that run the codex procedure
 | Job | Adapter |
 |---|---|
 | Code review, second opinion | `claude`, `codex`, or the review roster (`grok`, `kimi`, `qwen`, `mistral`); pass `readOnly:true` on harnesses that support it |
-| Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"` (add `model:"gpt-6.2-astra"` for flagship) or `claude` with `model:"opus", effort:"high"` |
+| Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"`/`"persistent"` (`gpt-6.3-astra` default) or `claude` with `model:"opus"` (`claude-opus-5-5`) / `model:"fable"` (`claude-fable-5-2`), `effort:"high"` |
 | Fast/cheap spot-check | `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |
 | What models & effort levels exist right now? | `list_models` — live catalog, no tokens, no work unit |
-| Am I about to hit a quota wall? | `usage` — no tokens, no work unit |
-| How much is the decision model being used, and by which project? | `usage({breakdown:true, days:N})` — per-day and per-project jobs, items, tokens, dollars |
-| Ensemble review (multi-model, parallel) | fan out `claude` + `codex` + `grok`/`kimi`/`qwen`/`mistral`, then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
-| Implement a change in the working tree | `claude`, `agy`, or `codex` |
+| Am I about to hit a quota wall? | `usage` or `gate` — live Claude & Codex meters, cooldowns, and shift recommendations |
+| Ensemble review (multi-model, parallel) | `ensemble` or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
+| Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
-| Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"`; `gemini` with `kind: "vision"` (same opts) when agy is out of quota or down |
+| Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
-| Rank, route, or classify a batch at volume — text **or media** (which files to audit, which videos match a brief, which images show damage) | `gemini` (default kind) with a request file + `outputPath`: the Decisions API, $0.10 per million input tokens, reads images/video/audio/PDF. Never writes or edits. Legacy `state` / `boolean` request fields are accepted |
 
 The review roster (`codex`, `grok`, `kimi`, `qwen`, `mistral`) are interchangeable second-opinion harnesses sharing one output contract (`VERDICT:` + `## Findings`) — fan them out in parallel for an ensemble review. They are *scoped* to reviewing by their prompt, not sandboxed to it: each still runs permissively and could touch the tree, so don't overlap them with an implementation job in the same `cwd`. Full per-harness capability + auth detail: [`references/harnesses.md`](references/harnesses.md).
 

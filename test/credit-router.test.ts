@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as claude from "../src/adapters/claude.ts";
+import * as codex from "../src/adapters/codex.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
 import {
   activeCooldown,
@@ -652,6 +653,11 @@ export function parseResult(s) { return { status: "done", summary: s.trim(), art
     expect(ordinary.allow).toBe(true);
     expect(ordinary.recommendedAdapter).toBeUndefined();
     expect((ordinary as unknown as Record<string, unknown>).shift).toBeUndefined();
+
+    // 9. Codex accepts late-2026 gpt-6.3-astra with effort:"persistent"
+    const persistentArgv = codex.buildArgs("deep refactor", { model: "gpt-6.3-astra", effort: "persistent" });
+    expect(persistentArgv).toContain("gpt-6.3-astra");
+    expect(persistentArgv).toContain("model_reasoning_effort=persistent");
   });
 
   test("sdd CLI gate --json and route --json emit Floor-compatible JSON", async () => {

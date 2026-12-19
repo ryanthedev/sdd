@@ -43,7 +43,7 @@ test("test_DW_6_1_sandbox_add_dir_and_default_model", () => {
   expect(argv[0]).toBe("agy");
   expect(argv).toContain("--sandbox");
   expect(argv[argv.indexOf("--add-dir") + 1]).toBe(dir);
-  expect(argv[argv.indexOf("--model") + 1]).toBe("Gemini 4 Argon (High)");
+  expect(argv[argv.indexOf("--model") + 1]).toBe("gemini-4-carbon-high");
   // Flag-order invariant: --print immediately precedes the prompt, prompt last.
   expect(argv[argv.length - 2]).toBe("--print");
   expect(argv[argv.length - 1]).toContain("fuse it");

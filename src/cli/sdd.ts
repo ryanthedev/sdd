@@ -9,9 +9,7 @@
  *   sdd gate [adapter] [--task default|review|code|spec] [--candidates a,b] [--allow-metered] [--refresh] [--json]
  *   sdd route [--task default|review|code|spec] [--candidates a,b] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
- *   sdd decide <request.json> [results.json] [--model <id>] [--timeout-ms <ms>]
  */
-import { fileURLToPath } from "node:url";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouterConfigPath, type TaskKind } from "../lib/credit-policy.ts";
 import { governorDir } from "../lib/governor.ts";
@@ -29,13 +27,12 @@ Commands:
   list-adapters                List discovered adapters and PATH presence
   list-models [adapter]        Show live/static model catalogs
   usage [adapter] [--refresh] [--json]
-                               Show Claude/Codex account quota, active cooldowns, and Gemini spend
+                               Show Claude/Codex account quota, active cooldowns, and spend ledger
   gate [adapter] [--task default|review|code|spec] [--candidates a,b] [--allow-metered] [--refresh] [--json]
-                               Check pacing/quota gate and shift recommendation (Floor-compatible JSON)
+                               Check pacing/quota gate and shift recommendation
   route [--task default|review|code|spec] [--candidates a,b] [--allow-metered] [--refresh] [--json]
                                Pick the healthiest prepaid adapter for a task
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
-  decide <args...>             Run Gemini Decisions batch (delegates to src/cli/decide.ts)
   --help, -h                   Show this help
 `;
 
@@ -72,16 +69,6 @@ async function main(): Promise<void> {
   if (!cmd || cmd === "--help" || cmd === "-h") {
     process.stdout.write(HELP);
     process.exit(0);
-  }
-
-  if (cmd === "decide") {
-    const decidePath = fileURLToPath(new URL("./decide.ts", import.meta.url));
-    const proc = Bun.spawn([process.execPath, "run", decidePath, ...rest], {
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    process.exit(await proc.exited);
   }
 
   if (cmd === "preflight") {

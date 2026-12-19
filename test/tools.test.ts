@@ -444,7 +444,7 @@ test("test_DW_3_3_list_adapters_reports_codex_from_real_adapters_dir", async () 
     | undefined;
   expect(codexEntry).toBeDefined();
   expect(typeof codexEntry!.binaryPresent).toBe("boolean");
-  expect(codexEntry!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+  expect(codexEntry!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
   expect(codexEntry!.supportsReadOnly).toBe(true);
   expect(codexEntry!.supportsModels).toBe(true);
   // The rendered line carries the name + PATH verdict prefix.
