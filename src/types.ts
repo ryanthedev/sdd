@@ -68,6 +68,10 @@ export interface AdapterModalities {
  * core type having to know about them.
  */
 export interface DispatchOpts {
+  /** Nesting depth forwarded by a caller across a process boundary. */
+  callerDepth?: number;
+  /** Store-local retry key for a single dispatch request. */
+  idempotencyKey?: string;
   cwd?: string;
   timeoutMs?: number;
   readOnly?: boolean;

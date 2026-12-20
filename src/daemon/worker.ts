@@ -67,6 +67,7 @@ export interface HealthzBody {
 
 /** Where the worker learns a request's peer address. `Bun.Server` satisfies it as-is. */
 export interface RequestPeer {
+  timeout?(request: Request, sec: number): void;
   requestIP(request: Request): { address: string } | null;
 }
 
@@ -96,6 +97,20 @@ export function describeApiReach(hostname: string, port: number): string {
   return `HTTP API unreachable: worker bound to non-loopback ${hostname}, and /v1/* answers loopback peers only (every request gets 403 forbidden_remote_client)`;
 }
 
+// Match the literal authority before URL parsing can normalize aliases or userinfo.
+function localAuthority(value: string): boolean {
+  const match = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/i.exec(value);
+  return match !== null && (match[1] === undefined || Number(match[1]) <= 65535);
+}
+
+function localHeaders(headers: Headers): boolean {
+  if (!localAuthority(headers.get("host") ?? "")) return false;
+  const origin = headers.get("origin");
+  if (origin === null) return true;
+  const match = /^https?:\/\/(.+)$/i.exec(origin);
+  return match !== null && localAuthority(match[1]!);
+}
+
 function isApiPath(request: Request): boolean {
   try {
     return new URL(request.url).pathname.startsWith(HTTP_API_PREFIX);
@@ -122,7 +137,7 @@ export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerF
     if (httpApi && isApiPath(request)) {
       // Fail closed: an unknown peer (no socket address) is treated as remote.
       const address = peer.requestIP(request)?.address;
-      if (address === undefined || !isLoopbackAddress(address)) {
+      if (address === undefined || !isLoopbackAddress(address) || !localHeaders(request.headers)) {
         return remoteClientRefused();
       }
       const apiResponse = await httpApi.handle(request);
@@ -152,6 +167,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
   if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65_535) {
     throw new RangeError(`worker port must be an integer 0-65535, got ${listenPort}`);
   }
+  // Bun supplies the server itself as RequestPeer, including server.timeout(request, sec).
   const server = Bun.serve({ hostname: config.host, port: listenPort, fetch: handler });
   const port = server.port ?? listenPort;
   let stopped: Promise<void> | null = null;

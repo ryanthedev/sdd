@@ -26,12 +26,13 @@
  * Clean Architecture: this depends inward on the core types and the Adapter port
  * only. It does not know about MCP, tools, or discovery.
  */
+import { createHash, randomUUID } from "node:crypto";
 import { type ChildProcess, spawn } from "node:child_process";
 import { type WriteStream, closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
-import type { AdapterResult, DispatchOpts, Job, JobState, UsageRecord } from "../types.ts";
+import type { AdapterResult, DispatchOpts, ErrorCode, Job, JobState, UsageRecord } from "../types.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -187,6 +188,10 @@ export function buildChildEnv(
 
 /** Tunables for a JobStore instance. All optional; sane defaults for production. */
 export interface JobStoreOptions {
+  /** Number of recent events available for replay (default 500). */
+  eventBufferSize?: number;
+  /** Maximum retry keys, including active jobs (default 1000). */
+  maxIdempotencyKeys?: number;
   /** Root dir for per-job log files. Defaults to a fresh mkdtemp under the OS tmp dir. */
   logDir?: string;
   /** Install SIGINT/SIGTERM handlers that reap children. Off by default so unit tests don't leak listeners; the server turns it on. */
@@ -233,6 +238,7 @@ export interface WaitResult {
  */
 interface TrackedJob {
   job: Job;
+  idempotencyKey?: string;
   adapter: WorkUnit;
   opts: DispatchOpts;
   worktree?: ManagedWorktree;
@@ -260,7 +266,38 @@ interface TrackedJob {
   resolveDone: () => void;
 }
 
+export type JobEvent = Readonly<{
+  seq: number;
+  instanceId: string;
+  event: "job.started" | "job.completed";
+  jobId: string;
+  adapter: string;
+  kind: string;
+  status: JobState;
+  errorCode?: ErrorCode;
+  durationMs?: number;
+  timestamp: number;
+}>;
+
+// Canonicalize JSON object keys recursively, preserving array order. Retain only
+// the digest so long prompts and adapter-specific options do not fill the cache.
+function fingerprint(adapter: WorkUnit, prompt: string, opts: DispatchOpts): string {
+  const request = [adapter.name, adapter.kind ?? "default", prompt, opts];
+  const json = JSON.stringify(request, (_, value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
+  return createHash("sha256").update(json).digest("hex");
+}
+
 export class JobStore {
+  readonly instanceId = randomUUID();
+  readonly #keys = new Map<string, { jobId: string; fingerprint: string }>();
+  readonly #maxKeys: number;
+  readonly #events: JobEvent[] = [];
+  readonly #eventCapacity: number;
+  readonly #listeners = new Set<(event: JobEvent) => void>();
+  #seq = 0;
   readonly #jobs = new Map<string, TrackedJob>();
   readonly #logDir: string;
   readonly #defaultTimeoutMs: number;
@@ -280,6 +317,11 @@ export class JobStore {
   #shutdownPromise?: Promise<void>;
 
   constructor(opts: JobStoreOptions = {}) {
+    this.#eventCapacity = opts.eventBufferSize ?? 500;
+    this.#maxKeys = opts.maxIdempotencyKeys ?? 1000;
+    for (const size of [this.#eventCapacity, this.#maxKeys]) {
+      if (!Number.isSafeInteger(size) || size < 1) throw new RangeError("JobStore capacities must be positive integers");
+    }
     this.#logDir = opts.logDir ?? mkdtempLogDir();
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_WAIT_MS;
     this.#maxTimeoutMs = opts.maxTimeoutMs ?? MAX_WAIT_MS;
@@ -303,6 +345,46 @@ export class JobStore {
 
   // ── Public surface (consumed verbatim by the Phase 3 tools) ──────────────
 
+  subscribe(fn: (event: JobEvent) => void): () => void {
+    this.#listeners.add(fn);
+    return () => {
+      this.#listeners.delete(fn);
+    };
+  }
+
+  eventsSince(afterSeq: number): { instanceId: string; overflow: boolean; events: JobEvent[] } {
+    const dropped = this.#seq - this.#events.length;
+    const events: JobEvent[] = [];
+    for (let seq = Math.max(dropped, Math.floor(afterSeq)) + 1; seq <= this.#seq; seq++) {
+      events.push(this.#events[(seq - 1) % this.#eventCapacity]!);
+    }
+    return { instanceId: this.instanceId, overflow: afterSeq < dropped, events };
+  }
+
+  #publish(job: Job): void {
+    const finished = job.finishedAt;
+    const event: JobEvent = Object.freeze({
+      seq: ++this.#seq,
+      instanceId: this.instanceId,
+      event: finished === undefined ? "job.started" : "job.completed",
+      jobId: job.id,
+      adapter: job.adapter,
+      kind: job.kind,
+      status: job.state,
+      ...(job.result?.errorCode && { errorCode: job.result.errorCode }),
+      ...(finished !== undefined && { durationMs: Math.max(0, finished - job.createdAt) }),
+      timestamp: finished ?? job.createdAt,
+    });
+    this.#events[(event.seq - 1) % this.#eventCapacity] = event;
+    for (const listener of this.#listeners) {
+      try {
+        listener(event);
+      } catch {
+        log("JobStore: event listener threw");
+      }
+    }
+  }
+
   /**
    * Spawn `adapter`'s work unit as a child process and start tracking it.
    * Returns the job id SYNCHRONOUSLY — the child runs asynchronously; the caller
@@ -315,7 +397,10 @@ export class JobStore {
     if (this.#shuttingDown) {
       throw new Error("dispatch: JobStore is shutting down");
     }
-    const currentDepth = parseDepth(process.env.SDD_DEPTH);
+    if (opts.callerDepth !== undefined && !Number.isSafeInteger(opts.callerDepth)) {
+      throw new TypeError("dispatch: callerDepth must be an integer");
+    }
+    const currentDepth = Math.max(parseDepth(process.env.SDD_DEPTH), opts.callerDepth ?? 0);
     if (currentDepth >= this.#maxDepth) {
       throw new Error(
         `dispatch: recursive SDD nesting depth limit reached (SDD_DEPTH=${currentDepth}, max=${this.#maxDepth})`,
@@ -326,6 +411,27 @@ export class JobStore {
     if (typeof prompt !== "string") throw new TypeError("dispatch: prompt must be a string");
 
     const baseCwd = this.#resolveCwd(opts.cwd);
+    const key = opts.idempotencyKey;
+    let digest: string | undefined;
+    let evict: string | undefined;
+    if (key !== undefined) {
+      if (typeof key !== "string") throw new TypeError("dispatch: idempotencyKey must be a string");
+      digest = fingerprint(adapter, prompt, { ...opts, cwd: baseCwd });
+      const prior = this.#keys.get(key);
+      if (prior) {
+        if (prior.fingerprint !== digest) throw new Error("dispatch: idempotencyKey conflict");
+        return prior.jobId;
+      }
+      if (this.#keys.size >= this.#maxKeys) {
+        for (const [candidate, entry] of this.#keys) {
+          if (this.#jobs.get(entry.jobId)?.job.state !== "running") {
+            evict = candidate;
+            break;
+          }
+        }
+        if (evict === undefined) throw new Error("dispatch: active idempotency keys at capacity");
+      }
+    }
     const id = newJobId();
 
     let worktree: ManagedWorktree | undefined;
@@ -345,6 +451,13 @@ export class JobStore {
       if (worktree) removeWorktreeBestEffort(worktree);
       throw e;
     }
+    if (evict !== undefined) this.#keys.delete(evict);
+    const tracked = this.#jobs.get(id)!;
+    if (key !== undefined && digest !== undefined) {
+      tracked.idempotencyKey = key;
+      this.#keys.set(key, { jobId: id, fingerprint: digest });
+    }
+    this.#publish(tracked.job);
     return id;
   }
 
@@ -448,6 +561,11 @@ export class JobStore {
     if (!adapter || typeof adapter !== "object") throw new TypeError("dispatch: adapter must be an object");
     if (typeof adapter.name !== "string" || adapter.name.length === 0) {
       throw new TypeError("dispatch: adapter.name must be a non-empty string");
+    }
+    for (const label of [adapter.name, adapter.kind ?? "default"]) {
+      if (typeof label !== "string" || /[\\/]/.test(label)) {
+        throw new TypeError("dispatch: adapter name and kind must be identifiers without path separators");
+      }
     }
     for (const fn of ["buildArgs", "injectContract", "parseResult"] as const) {
       if (typeof adapter[fn] !== "function") throw new TypeError(`dispatch: adapter.${fn} must be a function`);
@@ -693,6 +811,7 @@ export class JobStore {
         tracked.stderr.clear();
         this.#evictOldJobs(id);
         tracked.resolveDone();
+        this.#publish(job);
       };
       if (logStream.closed) {
         settle(); // it already failed and closed; nothing left to flush
@@ -906,6 +1025,8 @@ export class JobStore {
     for (const [id] of terminal) {
       if (toEvict <= 0) break;
       if (id === protectId) continue;
+      const key = this.#jobs.get(id)?.idempotencyKey;
+      if (key !== undefined && this.#keys.get(key)?.jobId === id) this.#keys.delete(key);
       this.#jobs.delete(id);
       toEvict--;
     }

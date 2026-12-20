@@ -359,6 +359,37 @@ function fixedPeer(address: string | null): RequestPeer {
 }
 
 describe("worker /v1 HTTP API loopback-only guard", () => {
+  test("missing, malformed or nonlocal authorities fail closed even for local peers", async () => {
+    const handler = createWorkerFetch({ exec: unreachableExecutor(), api: { runtime: apiEnv().runtime } }, "1");
+    for (const host of [undefined, "localhost.", "127.0.0.2", "localhost:65536", "localhost:bad", "::1", "localhost@evil.org"]) {
+      const req = new Request("http://localhost/v1/health", { headers: host ? { host } : {} });
+      expect((await handler(req, fixedPeer("::1"))).status).toBe(403);
+    }
+  });
+
+  test("live API checks Host and Origin independently and leaves health and discovery untouched", async () => {
+    const worker = await startApiWorker(apiEnv());
+    try {
+      for (const host of ["127.0.0.1", "LOCALHOST:80", "[::1]:9000"]) {
+        const headers = { host, origin: "https://" + host };
+        expect((await fetch(worker.url + "/v1/health", { headers })).status).toBe(200);
+      }
+      for (const headers of [
+        { host: "localhost.evil.org", origin: "http://localhost" },
+        ...["null", "https://evil.org", "http://localhost@evil.org", "http://localhost/path", "file://localhost"]
+          .map(origin => ({ host: "localhost", origin })),
+      ]) {
+        expect((await fetch(worker.url + "/v1/health", { headers })).status).toBe(403);
+      }
+      const headers = { host: "evil.org", origin: "https://evil.org", accept: MANIFEST_ACCEPT };
+      for (const path of ["/healthz", "/discover"]) {
+        expect((await fetch(worker.url + path, { headers })).status).toBe(200);
+      }
+    } finally {
+      await worker.stop();
+    }
+  });
+
   test("isLoopbackAddress accepts only loopback peers", () => {
     for (const a of ["127.0.0.1", "127.8.9.10", "::1", "[::1]", "::ffff:127.0.0.1", "0:0:0:0:0:0:0:1"]) {
       expect(isLoopbackAddress(a)).toBe(true);
@@ -395,7 +426,7 @@ describe("worker /v1 HTTP API loopback-only guard", () => {
       expect(asRecord(await disc.json()).protocolMode).toBe("REQUEST_RESPONSE");
     }
     // The same handler answers a loopback peer.
-    const ok = await handler(new Request("http://w/v1/health"), fixedPeer("127.0.0.1"));
+    const ok = await handler(new Request("http://w/v1/health", { headers: { host: "localhost" } }), fixedPeer("127.0.0.1"));
     expect(ok.status).toBe(200);
     expect(asRecord(await ok.json()).ok).toBe(true);
   });

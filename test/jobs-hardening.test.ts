@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkUnit } from "../src/adapters/types.ts";
 import type { AdapterResult } from "../src/types.ts";
-import { buildChildEnv, JobStore } from "../src/lib/jobs.ts";
+import { buildChildEnv, JobStore, type JobEvent } from "../src/lib/jobs.ts";
 
 const BUN = process.execPath;
 const tmpDirs: string[] = [];
@@ -215,4 +215,116 @@ test("SDD_DEPTH limit prevents unbounded recursive nesting", () => {
     if (prev === undefined) delete process.env.SDD_DEPTH;
     else process.env.SDD_DEPTH = prev;
   }
+});
+
+const unit: WorkUnit = {
+  name: "stub",
+  injectContract: (p) => p,
+  buildArgs: () => ["/bin/sh", "-c", 'echo "$SDD_DEPTH"; echo secret >&2'],
+  parseResult: (raw, stderr) => ({ status: "done", summary: stderr, raw, artifacts: ["/secret/path"] }),
+};
+
+test("depth takes the higher source, rejects invalid numbers and propagates to children", async () => {
+  const jobs = newStore();
+  const prior = process.env.SDD_DEPTH;
+  try {
+    process.env.SDD_DEPTH = "1";
+    expect(() => jobs.dispatch(unit, "", { callerDepth: 3 })).toThrow(/depth/);
+    const id = jobs.dispatch(unit, "", { callerDepth: 2 });
+    await jobs.wait([id]);
+    expect(jobs.get(id)?.result?.raw.trim()).toBe("3");
+    process.env.SDD_DEPTH = "3";
+    for (const callerDepth of [0, 1, NaN]) expect(() => jobs.dispatch(unit, "", { callerDepth })).toThrow(/depth/i);
+  } finally {
+    if (prior === undefined) delete process.env.SDD_DEPTH;
+    else process.env.SDD_DEPTH = prior;
+  }
+});
+
+test("keyed retries reuse running and finished jobs, including reordered nested options", async () => {
+  const jobs = newStore();
+  const opts = { idempotencyKey: "secret", extra: { a: 1, b: 2 } };
+  expect(() => jobs.dispatch({ ...unit, buildArgs: () => [] }, "p", opts)).toThrow(/argv/);
+  const id = jobs.dispatch(unit, "p", opts);
+  expect(jobs.dispatch(unit, "p", { extra: { b: 2, a: 1 }, idempotencyKey: "secret" })).toBe(id);
+  expect(() => jobs.dispatch(unit, "other", opts)).toThrow(/conflict/i);
+  expect(() => jobs.dispatch({ ...unit, kind: "image" }, "p", opts)).toThrow(/conflict/i);
+  expect(() => jobs.dispatch(unit, "p", { ...opts, readOnly: true })).toThrow(/conflict/i);
+  await jobs.wait([id]);
+  expect(jobs.dispatch(unit, "p", opts)).toBe(id);
+  expect(jobs.eventsSince(0).events).toHaveLength(2);
+  expect(jobs.dispatch(unit, "p")).not.toBe(id);
+});
+
+test("key capacity protects active requests and releases settled entries", async () => {
+  const jobs = newStore({ maxIdempotencyKeys: 1 });
+  const send = (idempotencyKey: string) => jobs.dispatch(unit, "", { idempotencyKey });
+  const first = send("a");
+  expect(() => send("b")).toThrow(/capacity/);
+  expect(send("a")).toBe(first);
+  await jobs.wait([first]);
+  await jobs.wait([send("b")]);
+  expect(send("a")).not.toBe(first);
+});
+
+test("live and replay events are immutable metadata only, ordered and scoped per instance", async () => {
+  const jobs = newStore({ eventBufferSize: 3 });
+  expect(jobs.instanceId).toMatch(/^[a-f0-9-]{36}$/);
+  expect(newStore().instanceId).not.toBe(jobs.instanceId);
+  const seen: JobEvent[] = [];
+  const stopBad = jobs.subscribe(() => { throw new Error("listener"); });
+  const stop = jobs.subscribe((event) => seen.push(event));
+  const id = jobs.dispatch(unit, "secret", { idempotencyKey: "secret" });
+  await jobs.wait([id]);
+  const common = { instanceId: jobs.instanceId, jobId: id, adapter: "stub", kind: "default" };
+  expect(seen).toEqual([
+    { ...common, seq: 1, event: "job.started", status: "running", timestamp: jobs.get(id)!.createdAt },
+    { ...common, seq: 2, event: "job.completed", status: "done", timestamp: jobs.get(id)!.finishedAt!, durationMs: expect.any(Number) },
+  ]);
+  expect(Object.isFrozen(seen[0])).toBe(true);
+  expect(jobs.eventsSince(0)).toEqual({ instanceId: jobs.instanceId, events: seen, overflow: false });
+  stop();
+  stopBad();
+  const second = jobs.dispatch(unit, "secret");
+  await jobs.wait([second]);
+  expect(seen).toHaveLength(2);
+  expect(jobs.eventsSince(0).overflow).toBe(true);
+  expect(jobs.eventsSince(1).overflow).toBe(false);
+  expect(jobs.eventsSince(0).events.map(e => e.seq)).toEqual([2, 3, 4]);
+  expect(jobs.eventsSince(4).events).toEqual([]);
+});
+
+test("capture failure supersedes adapter success before completion is published", async () => {
+  const jobs = newStore();
+  const cwd = freshDir();
+  for (const args of [["init", "-q"], ["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-qm", "init"]]) {
+    expect(Bun.spawnSync(["git", ...args], { cwd }).exitCode).toBe(0);
+  }
+  const id = jobs.dispatch({ ...unit, buildArgs: () => ["/bin/sh", "-c", "mv .git broken"] }, "", { cwd, isolation: "worktree" });
+  tmpDirs.push(jobs.get(id)!.cwd);
+  await jobs.wait([id]);
+  expect(jobs.get(id)?.result?.summary).toContain("worktree patch capture failed");
+  const events = jobs.eventsSince(1).events;
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ event: "job.completed", status: "failed", errorCode: "unknown" });
+  expect(JSON.stringify(events)).not.toContain("/");
+});
+
+test("evicting a job also expires its key even when the caller reuses the options object", async () => {
+  const jobs = newStore({ maxRetainedJobs: 1 });
+  const opts = { idempotencyKey: "first" };
+  const first = jobs.dispatch(unit, "p", opts);
+  await jobs.wait([first]);
+  opts.idempotencyKey = "second";
+  await jobs.wait([jobs.dispatch(unit, "p", opts)]);
+  expect(jobs.get(first)).toBeUndefined();
+  expect(jobs.dispatch(unit, "p", { idempotencyKey: "first" })).not.toBe(first);
+});
+
+test("paths cannot enter the event stream through adapter identifiers", () => {
+  const jobs = newStore();
+  for (const adapter of [{ ...unit, name: "/tmp/secret" }, { ...unit, kind: "private/file" }]) {
+    expect(() => jobs.dispatch(adapter, "p")).toThrow(/identifier/);
+  }
+  expect(jobs.eventsSince(0).events).toEqual([]);
 });
