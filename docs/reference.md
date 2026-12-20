@@ -72,14 +72,14 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 | `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/jobs.jsonl` |
 | `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`) |
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
-| `usage` | Report `claude` weekly/Fable usage, `codex` account quota (zero tokens), active cooldowns, and configured metered spend |
+| `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
 
 ### Quota, cooldowns, and pacing
 
 Every settled job writes one line to `~/.local/state/sdd/ledger.jsonl` (private `0600`, append-only), and recent job metadata persists in `~/.local/state/sdd/jobs.jsonl`.
 
-`usage` pulls your live prepaid meters into one view: `claude` weekly + Fable usage (`claude -p "/usage"`, zero tokens), `codex` account windows and credits (`codex app-server`, zero tokens), active cross-process cooldowns (`~/.local/state/sdd/cooldowns.json`), and any configured metered spend pools. Call `usage({recent: N})` for recent jobs, or `usage({breakdown: true, days: N})` for daily and per-project totals.
+`usage` pulls your live prepaid meters into one view: `claude` weekly + Fable usage (`claude -p "/usage"`, zero tokens), `codex` account windows and credits (`codex app-server`, zero tokens), `agy` Gemini and third-party (Claude/GPT) weekly and 5-hour windows (`agy usage`, zero tokens; windows `gemini-weekly`, `gemini-5h`, `third-party-weekly`, `third-party-5h`), active cross-process cooldowns (`~/.local/state/sdd/cooldowns.json`), and any configured metered spend pools. Call `usage({recent: N})` for recent jobs, or `usage({breakdown: true, days: N})` for daily and per-project totals.
 
 `gate` evaluates pacing rules (`~/.config/sdd/router.json`) against rolling 24h samples (`~/.local/state/sdd/quota-samples.jsonl`) and recommends shifting when a prepaid pool is tight or stopped. Quota walls trigger an automatic cross-process cooldown; pass `adapter: "auto"` or `fallback: ["claude", "codex", "agy"]` on `dispatch` to route around cooled-down, stopped, or missing adapters automatically.
 
@@ -214,7 +214,7 @@ Spending prepaid plan quota that resets tonight is a very different choice from 
 |---|---|---|
 | `claude` | Claude Code login or `ANTHROPIC_API_KEY` | Prepaid plan quota (or API key) |
 | `codex` | OpenAI/ChatGPT login | Prepaid plan quota; `usage` shows remaining % and reset time |
-| `agy` | `agy` login | Account-backed, no quota meter. Fails fast with `QUOTA_EXHAUSTED` (`scope=third-party` or `scope=individual`) plus `resets_in`; move Claude work to `claude` until reset |
+| `agy` | `agy` login | Account-backed; `usage` shows remaining % per Gemini and third-party window (`agy usage`). Fails fast with `QUOTA_EXHAUSTED` (`scope=third-party` or `scope=individual`) plus `resets_in`; move Claude work to `claude` until reset |
 | `grok`, `kimi`, `qwen`, `mistral` | `XAI_API_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY` | Metered per token; fan out deliberately |
 | `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` | None | Free and local (`shazam` auto-provisions via `uv` on first run) |
 

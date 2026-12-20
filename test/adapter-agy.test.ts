@@ -548,3 +548,163 @@ test("buildArgs rejects symlink inside credential dir pointing to ordinary media
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── Sessions (agy 1.6.1: `--output-format json`, `--conversation <id>`) ──────
+
+const agyFixture = (f: string): string => readFileSync(join(import.meta.dir, "fixtures", "agy", f), "utf8");
+const SESSION_OK = agyFixture("agy-1.6.1-session-success.json");
+const SESSION_UNKNOWN = agyFixture("agy-1.6.1-session-unknown-conversation.json");
+const envelope = (over: Record<string, unknown> = {}): string =>
+  JSON.stringify({ conversation_id: "conv-1", status: "SUCCESS", response: "did it\nAGY_RESULT: DONE\n", ...over }) + "\n";
+
+test("supportsSessions is exported true and threaded by discovery", () => {
+  expect(agy.supportsSessions).toBe(true);
+  const found = discoverAdapters(join(import.meta.dir, "..", "src", "adapters")).find((a) => a.name === "agy");
+  expect(found?.supportsSessions).toBe(true);
+});
+
+test("stateless argv is unchanged by the session support", () => {
+  expect(agy.buildArgs("p", {})).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
+  expect(agy.buildArgs("p", { stateful: false })).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
+  expect(agy.buildArgs("p", { forkSession: false })).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
+});
+
+test("stateful: true emits --output-format json; --print and the prompt stay last", () => {
+  const argv = agy.buildArgs("p", { stateful: true, model: "m" });
+  expect(argv).toEqual([
+    "agy",
+    "--sandbox",
+    "--dangerously-skip-permissions",
+    "--model",
+    "m",
+    "--output-format",
+    "json",
+    "--print",
+    "p",
+  ]);
+});
+
+test("resumeSessionId emits --output-format json and --conversation <id> before --print", () => {
+  for (const opts of [{ resumeSessionId: "f666caea-2ab3" }, { stateful: true, resumeSessionId: "f666caea-2ab3" }]) {
+    const argv = agy.buildArgs("p", opts);
+    expect(argv).toEqual([
+      "agy",
+      "--sandbox",
+      "--dangerously-skip-permissions",
+      "--output-format",
+      "json",
+      "--conversation",
+      "f666caea-2ab3",
+      "--print",
+      "p",
+    ]);
+  }
+});
+
+test("session flags compose with readOnly: notice-prefixed prompt is still the last element", () => {
+  const argv = agy.buildArgs("p", { readOnly: true, resumeSessionId: "c1" });
+  expect(argv.slice(-2)).toEqual(["--print", agy.AGY_READ_ONLY_NOTICE + "p"]);
+  expect(argv).toContain("--settings");
+  const i = argv.indexOf("--conversation");
+  expect(argv[i + 1]).toBe("c1");
+  expect(i).toBeLessThan(argv.indexOf("--print"));
+});
+
+test("an invalid resumeSessionId is refused, never dropped", () => {
+  for (const bad of ["", "-rf", "--print", "a\nb", "a\u0000b", "tab\there", "del\u007f", 42, null, {}]) {
+    expect(() => agy.buildArgs("p", { resumeSessionId: bad as unknown as string })).toThrow(TypeError);
+    expect(() => agy.buildArgs("p", { stateful: true, resumeSessionId: bad as unknown as string })).toThrow(TypeError);
+  }
+});
+
+test("unsupported session opts are refused: forkSession, caller-chosen sessionId, non-boolean stateful", () => {
+  expect(() => agy.buildArgs("p", { resumeSessionId: "c1", forkSession: true })).toThrow(/forkSession/);
+  expect(() => agy.buildArgs("p", { stateful: true, sessionId: "mine" })).toThrow(/sessionId/);
+  expect(() => agy.buildArgs("p", { stateful: "yes" as unknown as boolean })).toThrow(/stateful/);
+});
+
+test("image and vision kinds are untouched: they keep their own buildArgs/parseResult", async () => {
+  const agyImage = await import("../src/adapters/_agy-image.ts");
+  const agyVision = await import("../src/adapters/_agy-vision.ts");
+  expect(agy.capabilities.image?.buildArgs).toBe(agyImage.buildArgs);
+  expect(agy.capabilities.image?.parseResult).toBe(agyImage.parseResult);
+  expect(agy.capabilities.vision?.buildArgs).toBe(agyVision.buildArgs);
+  expect(agy.capabilities.vision?.parseResult).toBe(agyVision.parseResult);
+  const image = agyImage.buildArgs("a cat", { outputPath: join(tmpdir(), "cat.png") });
+  expect(image).not.toContain("--output-format");
+});
+
+test("real 1.6.1 success envelope: done, vendorSessionId from conversation_id, summary from response", () => {
+  const r = agy.parseResult(SESSION_OK, "", 0);
+  expect(r.status).toBe("done");
+  expect(r.vendorSessionId).toBe("f666caea-2ab3-4087-956f-7289a6ae6ccd");
+  expect(r.summary).toBe("hi\nAGY_RESULT: DONE");
+  expect(r.raw).toBe(SESSION_OK);
+  expect(r.artifacts).toEqual([]);
+});
+
+test("real 1.6.1 unknown-conversation envelope: failed with agy's error text", () => {
+  const r = agy.parseResult(SESSION_UNKNOWN, 'error: conversation "00000000-0000-0000-0000-000000000000" not found\n', 1);
+  expect(r.status).toBe("failed");
+  expect(r.summary).toContain("not found");
+  expect(r.summary.length).toBeLessThanOrEqual(300);
+  expect(r.raw).toBe(SESSION_UNKNOWN);
+});
+
+test("envelope marker checks run on response: missing marker on exit 0 is failed", () => {
+  const r = agy.parseResult(envelope({ response: "I did some things" }), "", 0);
+  expect(r.status).toBe("failed");
+  expect(r.summary).toContain("missing AGY_RESULT marker");
+  expect(r.vendorSessionId).toBe("conv-1");
+});
+
+test("envelope with FAILED marker carries the model's cause; last marker wins", () => {
+  const r = agy.parseResult(envelope({ response: "AGY_RESULT: DONE\ncould not find the file\nAGY_RESULT: FAILED\n" }), "", 0);
+  expect(r.status).toBe("failed");
+  expect(r.summary).toContain("reported FAILED");
+  expect(r.summary).toContain("could not find the file");
+  expect(r.vendorSessionId).toBe("conv-1");
+});
+
+test("envelope with DONE but non-zero exit is failed", () => {
+  expect(agy.parseResult(envelope(), "", 2).status).toBe("failed");
+});
+
+test("ERROR envelope is failed even if the response carries a DONE marker", () => {
+  const r = agy.parseResult(envelope({ status: "ERROR", error: "boom" }), "", 0);
+  expect(r.status).toBe("failed");
+  expect(r.summary).toContain("boom");
+});
+
+test("quota wall on stderr is still recognised for a session run", () => {
+  const stderr =
+    'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 3h8m40s.","status":"RESOURCE_EXHAUSTED","error_code":429}\n';
+  const r = agy.parseResult(envelope({ status: "ERROR", response: "", error: "quota" }), stderr, 3);
+  expect(r.summary).toStartWith("agy: QUOTA_EXHAUSTED scope=third-party");
+});
+
+test("an unusable conversation_id is not reported as vendorSessionId", () => {
+  for (const id of ["", "-x", "a\nb"]) {
+    const r = agy.parseResult(envelope({ conversation_id: id }), "", 0);
+    expect(r.status).toBe("done");
+    expect(r.vendorSessionId).toBeUndefined();
+  }
+});
+
+test("stateless plain-text parsing is exactly preserved (no vendorSessionId, same summary/raw)", () => {
+  const plain = "did it\nAGY_RESULT: DONE\n";
+  expect(agy.parseResult(plain, "", 0)).toEqual({ status: "done", summary: "did it\nAGY_RESULT: DONE", artifacts: [], raw: plain });
+  // JSON that is not the envelope shape stays on the plain-text path.
+  for (const notEnvelope of [
+    '{"answer": 1}\nAGY_RESULT: DONE\n',
+    '{"conversation_id": 5, "status": "SUCCESS", "response": "AGY_RESULT: DONE"}',
+    '["conversation_id"]',
+    "{not json}",
+  ]) {
+    const r = agy.parseResult(notEnvelope, "", 0);
+    expect(r.vendorSessionId).toBeUndefined();
+    expect(r.raw).toBe(notEnvelope);
+  }
+  // A non-envelope JSON object whose marker sits on its own line still parses as plain text.
+  expect(agy.parseResult('{"answer": 1}\nAGY_RESULT: DONE\n', "", 0).status).toBe("done");
+});

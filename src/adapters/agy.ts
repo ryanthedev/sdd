@@ -43,8 +43,8 @@ import * as agyImage from "./_agy-image.ts";
 import * as agyVision from "./_agy-vision.ts";
 import { AGY_EFFORT_LEVELS, agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag, pushAgyOptionalStringFlag } from "./_agy-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
-import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
 import { resolveContainedPath, resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "agy";
@@ -56,6 +56,18 @@ export const supportsReadOnly = true;
 export const readOnlyNote = "reads files by exact path only; no shell, writes, MCP or URL fetches";
 /** Native multimodal inputs agy can inspect via `read_file` (including under `readOnly: true`). */
 export const modalities = { image: true, pdf: true, audio: true, video: true } as const;
+
+/**
+ * Sessions (verified against agy 1.6.1, 2026-12-19): `--output-format json`
+ * makes `--print` emit ONE JSON envelope on stdout,
+ * `{"conversation_id","status","response",...}` (an unknown id also yields an
+ * envelope, `status: "ERROR"` plus `error`, exit 1), and
+ * `--conversation <id>` resumes that conversation (`num_turns` grew to 2).
+ * agy has no fork flag and no way to choose a new conversation's id, so
+ * `forkSession` and `sessionId` are refused rather than silently ignored.
+ * Only the default kind takes part; `image`/`vision` stay stateless.
+ */
+export const supportsSessions = true;
 
 /**
  * Permission rules denied under `readOnly` (agy 1.5.14, verified 2026-11-22).
@@ -144,7 +156,40 @@ function resolveMediaEntries(
   });
 }
 
+/** Control characters a session id may never carry. */
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Validate the session opts and return the session flags for the default
+ * kind: `[]` for a stateless run (argv unchanged), else `--output-format json`
+ * plus `--conversation <id>` when resuming.
+ */
+function sessionFlags(opts: DispatchOpts): string[] {
+  if (opts.forkSession !== undefined && opts.forkSession !== false) {
+    throw new TypeError(`${name}: opts.forkSession is not supported (agy has no fork flag), got: ${JSON.stringify(opts.forkSession)}`);
+  }
+  if (opts.sessionId !== undefined) {
+    throw new TypeError(
+      `${name}: opts.sessionId is not supported (agy assigns conversation ids itself; use stateful: true and read vendorSessionId)`,
+    );
+  }
+  if (opts.stateful !== undefined && typeof opts.stateful !== "boolean") {
+    throw new TypeError(`${name}: opts.stateful must be a boolean if provided, got: ${JSON.stringify(opts.stateful)}`);
+  }
+  const resume = opts.resumeSessionId;
+  if (resume !== undefined) {
+    if (typeof resume !== "string" || resume.length === 0 || resume.startsWith("-") || CONTROL_CHARS_RE.test(resume)) {
+      throw new TypeError(
+        `${name}: opts.resumeSessionId must be a non-empty string with no leading "-" and no control characters, got: ${JSON.stringify(resume)}`,
+      );
+    }
+    return ["--output-format", "json", "--conversation", resume];
+  }
+  return opts.stateful === true ? ["--output-format", "json"] : [];
+}
+
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
+  const session = sessionFlags(opts);
   const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   const mediaEntries = [
@@ -191,7 +236,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     : ["--sandbox", "--dangerously-skip-permissions"];
   const mediaNote = mediaPaths.length > 0 ? formatMediaNote(mediaPaths) : "";
   const finalPrompt = (readOnly ? AGY_READ_ONLY_NOTICE + prompt : prompt) + mediaNote;
-  return buildAgyArgv([...modeFlags, ...flags], finalPrompt);
+  return buildAgyArgv([...modeFlags, ...flags, ...session], finalPrompt);
 }
 
 export function injectContract(prompt: string): string {
@@ -282,8 +327,60 @@ function safeStdoutTail(stdout: string, n: number): string {
  * excerpt (the third cause-bearing shape), and DONE on exit 0 is `done`.
  */
 export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  const envelope = parseSessionEnvelope(stdout);
+  if (envelope === undefined) return parseText(stdout, stdout, stderr, exitCode);
+  const result = parseText(envelope.response, stdout, stderr, exitCode, envelope.error);
+  return envelope.conversationId === undefined ? result : { ...result, vendorSessionId: envelope.conversationId };
+}
+
+interface SessionEnvelope {
+  readonly conversationId: string | undefined;
+  readonly response: string;
+  /** agy's own error text on a `status: "ERROR"` envelope. */
+  readonly error: string | undefined;
+}
+
+/**
+ * Recognize agy's `--output-format json` envelope by shape alone (parseResult
+ * gets no opts): stdout must be exactly one JSON object whose
+ * `conversation_id`, `status` and `response` are all strings. Anything else is
+ * a plain-text run and parses exactly as before. A conversation id that is
+ * empty, flag-like or holds control characters is not reported, since it
+ * could never be handed back to `--conversation`.
+ */
+function parseSessionEnvelope(stdout: string): SessionEnvelope | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const { conversation_id: id, status, response, error } = record;
+  if (typeof id !== "string" || typeof status !== "string" || typeof response !== "string") return undefined;
+  const usableId = id.length > 0 && !id.startsWith("-") && !CONTROL_CHARS_RE.test(id) ? id : undefined;
+  const errorText =
+    status.toUpperCase() === "ERROR" ? (typeof error === "string" && error.trim() ? error : `agy reported status ${status}`) : undefined;
+  return { conversationId: usableId, response, error: errorText };
+}
+
+/**
+ * Classify one run from the model's text (`stdout` for a plain run, the
+ * envelope's `response` for a session run). `raw` is always the full stdout.
+ * `envelopeError` is set when a JSON envelope reported `status: "ERROR"`.
+ */
+function parseText(text: string, raw: string, stderr: string, exitCode: number, envelopeError?: string): AdapterResult {
+  const stdout = text;
   const match = lastMarkerMatch(RESULT_MARKER_RE, stdout);
-  const failed = (summary: string): AdapterResult => ({ status: "failed", summary, artifacts: [], raw: stdout });
+  const failed = (summary: string): AdapterResult => ({ status: "failed", summary, artifacts: [], raw });
+  if (envelopeError !== undefined && !match) {
+    const quota = agyQuotaError(stdout, stderr, exitCode);
+    if (quota) return failed(agyQuotaSummary("agy", quota));
+    return failed(`agy: session run failed (exit ${exitCode}): ${tail(envelopeError, 200)}`);
+  }
   if (!match) {
     const quota = agyQuotaError(stdout, stderr, exitCode);
     if (quota) return failed(agyQuotaSummary("agy", quota));
@@ -306,11 +403,12 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
     );
   }
   if (exitCode !== 0) return failed(`agy: exited with code ${exitCode}`);
+  if (envelopeError !== undefined) return failed(`agy: session run failed: ${tail(envelopeError, 200)}`);
   if (match[1] === "FAILED") {
     const cause = excerpt(collapse(stdout.slice(0, match.index)));
     return failed(cause ? `agy: reported FAILED: ${cause}` : "agy: reported FAILED");
   }
-  return { status: "done", summary: stdout.trim(), artifacts: [], raw: stdout };
+  return { status: "done", summary: stdout.trim(), artifacts: [], raw };
 }
 
 /**
@@ -342,6 +440,136 @@ export function parseModels(raw: unknown): ModelInfo[] {
     out.push({ id, displayName, effortLevels: [...effortLevels] });
   }
   return out;
+}
+
+/**
+ * Account-limits probe via `agy usage`. Pure data; executed by
+ * `src/lib/limits.ts`. Verified against agy 1.6.1 (2026-12-19): no model call,
+ * exit 0, and over a pipe (how `runCliStdout` runs it) it prints tab-separated
+ * rows with ISO-8601 UTC resets.
+ */
+export const readLimits: LimitsProbe = {
+  transport: "cli-stdout",
+  binary: "agy",
+  args: ["usage"],
+};
+
+/**
+ * `agy usage` row label -> normalized window. "Claude and GPT models" is agy's
+ * third-party pool (the same pool `agyQuotaError` calls "third-party").
+ */
+const AGY_LIMIT_WINDOWS: ReadonlyArray<{ pool: RegExp; period: RegExp; name: string; windowMinutes: number }> = [
+  { pool: /^gemini\b/i, period: /^weekly\b/i, name: "gemini-weekly", windowMinutes: 10080 },
+  { pool: /^gemini\b/i, period: /^five\s+hour\b/i, name: "gemini-5h", windowMinutes: 300 },
+  { pool: /^claude\b/i, period: /^weekly\b/i, name: "third-party-weekly", windowMinutes: 10080 },
+  { pool: /^claude\b/i, period: /^five\s+hour\b/i, name: "third-party-5h", windowMinutes: 300 },
+];
+
+/**
+ * One `agy usage` row: `<pool>  <period> Limit Remaining  <n>%  [reset]`,
+ * columns split by a tab (piped) or 2+ spaces (TTY).
+ */
+const AGY_USAGE_ROW_RE = /^(.+?)(?:\t|\s{2,})\s*(.+?\s+Limit\s+Remaining)(?:\t|\s{2,})\s*(\d{1,3}(?:\.\d+)?)%(?:\s+(.*))?$/i;
+
+/** ANSI CSI / OSC escape sequences (agy's TTY output carries `ESC[K` after its spinner). */
+const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+
+/**
+ * Fixed abbreviation -> UTC offset (minutes) for the TTY form's local-time
+ * resets. Never the machine's local zone, so parsing stays pure. Verified:
+ * agy printed `2026-12-26 18:44 CST` for `2026-12-27T00:44:47Z`, so CST is
+ * US Central (-6), not China Standard Time. An unknown abbreviation leaves
+ * `resetsAt` null rather than guessing.
+ */
+const TZ_OFFSET_MINUTES: Readonly<Record<string, number>> = {
+  UTC: 0,
+  GMT: 0,
+  Z: 0,
+  EST: -300,
+  EDT: -240,
+  CST: -360,
+  CDT: -300,
+  MST: -420,
+  MDT: -360,
+  PST: -480,
+  PDT: -420,
+  AKST: -540,
+  AKDT: -480,
+  HST: -600,
+};
+
+/**
+ * Reset cell -> epoch seconds. Accepts the piped ISO-8601 form
+ * (`2026-12-27T00:44:47Z`, or with a numeric offset) and the TTY form
+ * (`2026-12-26 18:44 CST`, or `+HH:MM`/`+HHMM`). Anything else is null.
+ */
+export function parseAgyResetEpoch(text: string | undefined): number | null {
+  const cell = text?.trim();
+  if (!cell) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[A-Za-z]{1,5}|[+-]\d{2}:?\d{2})$/.exec(cell);
+  if (!m) return null;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map((v) => Number.parseInt(v ?? "", 10));
+  const second = m[6] ? Number.parseInt(m[6], 10) : 0;
+  if (year === undefined || month === undefined || day === undefined || hour === undefined || minute === undefined) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const zone = m[7] ?? "";
+  let offset: number | undefined;
+  const numeric = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
+  if (numeric) {
+    const hh = Number.parseInt(numeric[2] ?? "", 10);
+    const mm = Number.parseInt(numeric[3] ?? "", 10);
+    if (hh > 14 || mm > 59) return null;
+    offset = (numeric[1] === "-" ? -1 : 1) * (hh * 60 + mm);
+  } else {
+    offset = TZ_OFFSET_MINUTES[zone.toUpperCase()];
+  }
+  if (offset === undefined) return null;
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  // Reject a calendar overflow such as Feb 31 (Date.UTC would roll it into March).
+  if (new Date(utcMs).getUTCDate() !== day) return null;
+  return Math.floor((utcMs - offset * 60_000) / 1000);
+}
+
+/**
+ * Pure parser for `agy usage` stdout (agy 1.6.1). Strips ANSI escapes and
+ * `\r`-delimited spinner frames, then reads each recognized row. "Remaining"
+ * is inverted to `usedPercent = 100 - remaining`. A row with a missing or
+ * out-of-range percentage, or an unknown pool/period, is dropped (never
+ * reported as 0% used); unrecognized input yields no windows. Never throws.
+ */
+export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetchedAt"> {
+  const windows: UsageWindow[] = [];
+  if (typeof raw === "string") {
+    const seen = new Set<string>();
+    for (const rawLine of raw.replace(ANSI_RE, "").split("\n")) {
+      const line = rawLine.replace(/\r+$/, "").split("\r").at(-1)?.trim() ?? "";
+      const row = AGY_USAGE_ROW_RE.exec(line);
+      if (!row) continue;
+      const pool = (row[1] ?? "").trim();
+      const period = (row[2] ?? "").trim();
+      const remaining = Number.parseFloat(row[3] ?? "");
+      if (!Number.isFinite(remaining) || remaining < 0 || remaining > 100) continue;
+      const spec = AGY_LIMIT_WINDOWS.find((w) => w.pool.test(pool) && w.period.test(period));
+      if (!spec || seen.has(spec.name)) continue;
+      seen.add(spec.name);
+      windows.push({
+        name: spec.name,
+        usedPercent: Math.round((100 - remaining) * 1000) / 1000,
+        windowMinutes: spec.windowMinutes,
+        resetsAt: parseAgyResetEpoch(row[4]),
+      });
+    }
+  }
+  const exhausted = windows.find((w) => w.usedPercent >= 100);
+  return {
+    plan: null,
+    windows,
+    credits: null,
+    limitReached: exhausted ? exhausted.name : null,
+    individualLimit: null,
+    spendControlReached: null,
+    resetCredits: null,
+  };
 }
 
 /**
@@ -391,5 +619,8 @@ const _check: MultiAdapterModule = {
   envAllowlist,
   readModels,
   parseModels,
+  readLimits,
+  parseLimits,
+  supportsSessions,
 };
 void _check;
