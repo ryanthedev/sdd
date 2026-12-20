@@ -1,0 +1,165 @@
+import { handlers, object, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
+import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
+import {
+  resolveDaemonConfig, type DaemonConfig, type ForkSeed, type HarnessDispatchInput,
+  type RouteRequest, type RouteTarget, type SessionState, type SessionTurn,
+  type SessionTurnRequest, type SessionTurnResult,
+} from "./types.ts";
+
+// Only the durable operations used by the session, so handlers can run in memory too.
+interface Reader {
+  get(key: "state"): PromiseLike<SessionState | null>;
+}
+
+interface Writer extends Reader {
+  key: string;
+  set(key: "state", value: SessionState): void;
+  date: { now(): PromiseLike<number> };
+  rand: { uuidv4(): string };
+  run<T>(name: string, action: () => Promise<T>): PromiseLike<T>;
+  sleep(ms: number): PromiseLike<void>;
+}
+
+function step<T>(ctx: Writer, name: string, action: () => Promise<T>) {
+  return ctx.run(name, async () => {
+    try {
+      return await action();
+    } catch (error) {
+      if (error instanceof DaemonExecutorError) throw new TerminalError(error.message);
+      throw error;
+    }
+  });
+}
+
+async function initialState(ctx: Writer, cwd?: string): Promise<SessionState> {
+  const now = await ctx.date.now();
+  return { sessionId: ctx.key, cwd, turns: [], createdAtMs: now, updatedAtMs: now, status: "active" };
+}
+
+export function createSessionHandlers(exec: DaemonExecutor, options: Partial<DaemonConfig> = {}) {
+  const config = resolveDaemonConfig(options);
+
+  async function getState(ctx: Reader) {
+    return await ctx.get("state");
+  }
+
+  async function fork(ctx: Reader, req: { targetSessionId?: string } = {}): Promise<ForkSeed> {
+    const state = await getState(ctx);
+    if (!state) throw new TerminalError("Cannot fork an unknown session");
+    return {
+      targetSessionId: req.targetSessionId, turns: state.turns, cwd: state.cwd,
+      profile: state.profile, adapter: state.currentAdapter, vendorSessionId: state.vendorSessionId,
+    };
+  }
+
+  async function close(ctx: Writer) {
+    const state = await getState(ctx) ?? await initialState(ctx);
+    if (state.status === "closed") return;
+    ctx.set("state", { ...state, status: "closed", updatedAtMs: await ctx.date.now() });
+  }
+
+  async function turn(ctx: Writer, req: SessionTurnRequest): Promise<SessionTurnResult> {
+    const state = await getState(ctx) ?? await initialState(ctx, req.cwd);
+    if (state.status === "closed") throw new TerminalError("Session is closed");
+    if (req.cwd !== undefined && req.cwd !== state.cwd) throw new TerminalError("Session cwd mismatch");
+
+    const index = state.turns.length + 1;
+    let profile = state.profile ?? req.profile;
+    async function route(request: RouteRequest): Promise<RouteTarget> {
+      const decision = await step(ctx, request.exclude ? "route-fallback" : "route", () => exec.route(request));
+      const target = decision.target ?? { adapter: decision.recommendedAdapter ?? decision.adapter };
+      if (!decision.allow || !target.adapter || target.adapter === "auto" || request.exclude?.includes(target.adapter)) {
+        throw new TerminalError("No healthy session target: " + decision.reason);
+      }
+      profile = decision.profile;
+      return target;
+    }
+
+    const pinned = req.adapter && req.adapter !== "auto" ? req.adapter : undefined;
+    const current = state.currentAdapter;
+    let target: RouteTarget;
+    if (current && (!pinned || pinned === current)) {
+      target = state.target ?? { adapter: current };
+    } else if (!pinned || (!current && profile !== undefined)) {
+      target = await route({ adapter: req.adapter, profile, model: req.model, kind: req.kind });
+    } else {
+      target = { adapter: pinned };
+    }
+    target = {
+      ...target, model: req.model ?? target.model, effort: req.effort ?? target.effort,
+      kind: req.kind ?? target.kind, readOnly: req.readOnly ?? target.readOnly,
+    };
+
+    let handedOffFrom = current && current !== target.adapter ? current : undefined;
+    function dispatchInput(destination: RouteTarget): HarnessDispatchInput {
+      const resuming = !handedOffFrom && destination.adapter === current;
+      const resume = resuming ? state.vendorSessionId : undefined;
+      if (resuming && !resume) throw new TerminalError("Cannot resume session without a vendor session id");
+      return {
+        ...destination, cwd: state.cwd, timeoutMs: req.timeoutMs, stateful: true,
+        prompt: handedOffFrom ? buildHandoffPrompt(state.turns, req.prompt) : req.prompt,
+        ...(resume ? { resumeSessionId: resume } : destination.adapter === "claude" ? { sessionId: ctx.rand.uuidv4() } : {}),
+      };
+    }
+
+    let input = dispatchInput(target);
+    const dispatch = (name: string) => step(ctx, name, () => exec.executeHarness(input));
+    let output = await dispatch(`turn-${index}`);
+    let quotaWaitedMs = 0;
+    const quotaShifts: string[] = [];
+    const policy = req.onQuota ?? req.quotaPolicy ?? "fail";
+    const limited = () => output.status === "failed" && (output.errorCode === "quota" || output.errorCode === "rate_limit");
+
+    if (limited() && policy === "wait") {
+      const pool = await step(ctx, "quota", () => exec.probeLimits(target.adapter, { refresh: true }));
+      const now = await ctx.date.now();
+      const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
+        .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
+      quotaWaitedMs = parseQuotaWaitMs(output.summary, reset, now) ?? Math.min(config.pollIntervalMs, config.maxQuotaWaitMs);
+      if (quotaWaitedMs > config.maxQuotaWaitMs) throw new TerminalError("Quota reset exceeds maxQuotaWaitMs");
+      ctx.set("state", { ...state, profile, status: "waiting_quota", updatedAtMs: now });
+      try {
+        await ctx.sleep(quotaWaitedMs);
+        output = await dispatch(`turn-${index}-retry`);
+      } finally {
+        ctx.set("state", { ...state, profile, status: "active", updatedAtMs: await ctx.date.now() });
+      }
+    }
+
+    if (limited() && (policy === "fallback" || req.allowHandoff)) {
+      handedOffFrom = target.adapter;
+      quotaShifts.push(target.adapter);
+      const alternate = await route({ profile, exclude: quotaShifts, candidates: req.fallback, kind: req.kind });
+      target = { ...alternate, readOnly: target.readOnly ?? alternate.readOnly, kind: req.kind ?? alternate.kind };
+      input = dispatchInput(target);
+      output = await dispatch(`turn-${index}-handoff`);
+    }
+
+    const { adapter, status, summary, jobId, errorCode, startedAtMs, finishedAtMs } = output;
+    const vendorSessionId = output.vendorSessionId ?? input.resumeSessionId ?? input.sessionId;
+    const turn: SessionTurn = {
+      index, adapter, model: input.model, prompt: req.prompt, status, summary, jobId, errorCode,
+      vendorSessionId, startedAtMs, finishedAtMs, handedOffFrom,
+    };
+    ctx.set("state", {
+      ...state, profile, status: "active", turns: [...state.turns, turn], updatedAtMs: await ctx.date.now(),
+      ...(status === "done" ? { currentAdapter: adapter, target, vendorSessionId } : {}),
+    });
+    return { sessionId: ctx.key, turn, handoff: !!handedOffFrom, quotaShifts, quotaWaitedMs };
+  }
+
+  return { getState, fork, close, turn };
+}
+
+export function createSessionObject(exec: DaemonExecutor, options: Partial<DaemonConfig> = {}) {
+  const session = createSessionHandlers(exec, options);
+  return object({
+    name: "Session",
+    handlers: {
+      getState: handlers.object.shared((ctx: ObjectSharedContext) => session.getState(ctx)),
+      fork: handlers.object.shared((ctx: ObjectSharedContext, req: { targetSessionId?: string }) => session.fork(ctx, req)),
+      turn: (ctx: ObjectContext, req: SessionTurnRequest) => session.turn(ctx, req),
+      close: (ctx: ObjectContext) => session.close(ctx),
+    },
+  });
+}

@@ -117,6 +117,7 @@ export interface HarnessDispatchInput {
   timeoutMs?: number;
   /** Ask the harness for a resumable session. */
   stateful?: boolean;
+  sessionId?: string;
   /** Vendor session id to resume (same harness only). */
   resumeSessionId?: string;
 }
@@ -202,6 +203,7 @@ export interface AdapterSummary {
 
 /** One completed turn of a durable cross-harness session. */
 export interface SessionTurn {
+  handedOffFrom?: string;
   /** 1-based turn index. */
   index: number;
   adapter: string;
@@ -218,6 +220,9 @@ export interface SessionTurn {
 
 /** Durable state of one session (the Restate virtual-object state). */
 export interface SessionState {
+  status?: "active" | "waiting_quota" | "closed";
+  profile?: string;
+  target?: RouteTarget;
   sessionId: string;
   cwd?: string;
   /** Adapter that served the most recent successful turn. */
@@ -229,8 +234,20 @@ export interface SessionState {
   updatedAtMs: number;
 }
 
+export interface ForkSeed {
+  targetSessionId?: string;
+  turns: SessionTurn[];
+  cwd?: string;
+  profile?: string;
+  adapter?: string;
+  vendorSessionId?: string;
+}
+
 /** Request for the next turn of a session. */
 export interface SessionTurnRequest {
+  /** Takes precedence over quotaPolicy when both are supplied. */
+  onQuota?: QuotaPolicy;
+  allowHandoff?: boolean;
   prompt: string;
   /** Pin a harness; omitted = keep `currentAdapter`, else route by `profile`. */
   adapter?: string;
