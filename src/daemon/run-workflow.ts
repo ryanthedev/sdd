@@ -24,12 +24,23 @@ import {
 import { DEFAULT_ENGINE_CONCURRENCY } from "../decisions/engine.ts";
 import {
   DecisionSchemaError,
-  DEFAULT_MAX_COST_USD,
-  validateCanonicalDecisionItems,
-  validateCanonicalDecisionQuestions,
+  HARD_MAX_ITEMS,
+  MAX_QUESTIONS,
+  parseDecisionRequest,
 } from "../decisions/schema.ts";
-import type { DecisionItem, DecisionQuestion, DecisionRequest, DecisionResponse } from "../decisions/types.ts";
-import { DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor, type EvaluateDecisionOptions } from "./executor.ts";
+import type {
+  DecisionItem,
+  DecisionPart,
+  DecisionQuestion,
+  DecisionResponse,
+} from "../decisions/types.ts";
+import {
+  DaemonExecutorError,
+  parseQuotaWaitMs,
+  type DaemonExecutor,
+  type DaemonExecutorErrorCode,
+  type EvaluateDecisionOptions,
+} from "./executor.ts";
 import {
   DEFAULT_DAEMON_CONFIG,
   type DaemonEffort,
@@ -335,9 +346,218 @@ function persistStatus(ctx: RunWorkflowCtx, state: RunWorkflowStatus): void {
   ctx.set(RUN_WORKFLOW_STATUS_KEY, snapshotStatus(state));
 }
 
+const DECISION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const DECISION_MEDIA_TYPES: ReadonlySet<string> = new Set(["image", "audio", "video", "pdf"]);
+const DECISION_RESOLUTIONS: ReadonlySet<string> = new Set(["low", "medium", "high", "ultra_high"]);
+const DECISION_BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
+const DECISION_YOUTUBE_HOST_RES: readonly RegExp[] = [/(^|\.)youtube\.com$/, /^(www\.)?youtu\.be$/];
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+/**
+ * Pure structural validation for a `decide` step's questions and items
+ * (no filesystem I/O, safe before `ctx.run`). Full path barricade, symlink
+ * containment, and normalization run via `parseDecisionRequest` inside
+ * `ctx.run(step.key, ...)`.
+ */
+function validateDecideStepStructure(step: DecideWorkflowStep): void {
+  const prefix = `RunWorkflow: decide step "${step.key}"`;
+  function fail(msg: string): never {
+    throw new TerminalError(`${prefix}: ${msg}`, { errorCode: 400 });
+  }
+
+  const rawQuestions: unknown = step.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    fail("questions must be a non-empty array");
+  }
+  if (rawQuestions.length > MAX_QUESTIONS) {
+    fail(`request has ${rawQuestions.length} questions; at most ${MAX_QUESTIONS} are allowed`);
+  }
+  const seenQuestions = new Set<string>();
+  const questions: readonly unknown[] = rawQuestions;
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    if (!isPlainRecord(q)) fail(`questions[${i}] must be an object`);
+    if (typeof q.id !== "string" || !DECISION_ID_RE.test(q.id)) {
+      fail(`questions[${i}].id must match [A-Za-z0-9_-] and be at most 64 chars`);
+    }
+    if (seenQuestions.has(q.id)) fail(`duplicate question id "${q.id}"`);
+    seenQuestions.add(q.id);
+    if (!isNonEmptyString(q.instructions)) {
+      fail(`question "${q.id}" needs non-empty instructions`);
+    }
+    switch (q.type) {
+      case "boolean":
+        if (q.trueDescription !== undefined && typeof q.trueDescription !== "string") {
+          fail(`question "${q.id}" (boolean): trueDescription must be a string`);
+        }
+        if (q.falseDescription !== undefined && typeof q.falseDescription !== "string") {
+          fail(`question "${q.id}" (boolean): falseDescription must be a string`);
+        }
+        break;
+      case "choice": {
+        if (!Array.isArray(q.options) || q.options.length < 2) {
+          fail(`question "${q.id}" (choice): options must list at least two entries`);
+        }
+        const seenLabels = new Set<string>();
+        const options: readonly unknown[] = q.options;
+        for (let j = 0; j < options.length; j++) {
+          const opt = options[j];
+          if (!isPlainRecord(opt) || !isNonEmptyString(opt.label) || typeof opt.description !== "string") {
+            fail(`question "${q.id}" (choice): options[${j}] must have a non-empty string label and string description`);
+          }
+          const label = opt.label.trim();
+          if (seenLabels.has(label)) fail(`question "${q.id}" (choice): duplicate option label "${label}"`);
+          seenLabels.add(label);
+        }
+        break;
+      }
+      case "score":
+        if (!isNonEmptyString(q.rubric)) {
+          fail(`question "${q.id}" (score): rubric must be a non-empty string`);
+        }
+        break;
+      default:
+        fail(`question "${q.id}" needs type "boolean", "choice", or "score", got: ${JSON.stringify(q.type)}`);
+    }
+  }
+
+  const rawItems: unknown = step.items;
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    fail("items must be a non-empty array");
+  }
+  if (rawItems.length > HARD_MAX_ITEMS) {
+    fail(`request has ${rawItems.length} items, over the cap of ${HARD_MAX_ITEMS}`);
+  }
+  const seenItems = new Set<string>();
+  const items: readonly unknown[] = rawItems;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!isPlainRecord(item) || !isNonEmptyString(item.id)) {
+      fail(`items[${i}] needs a non-empty string id`);
+    }
+    if (seenItems.has(item.id)) fail(`duplicate item id "${item.id}"`);
+    seenItems.add(item.id);
+    if (!Array.isArray(item.parts) || item.parts.length === 0) {
+      fail(`item "${item.id}" needs a non-empty parts array`);
+    }
+    const parts: readonly unknown[] = item.parts;
+    for (let j = 0; j < parts.length; j++) {
+      const part = parts[j];
+      const label = `item "${item.id}" parts[${j}]`;
+      if (!isPlainRecord(part) || typeof part.type !== "string") {
+        fail(`${label} must be an object with a string "type"`);
+      }
+      if (part.type === "text") {
+        if (typeof part.text !== "string") fail(`${label} text part needs a string "text"`);
+        continue;
+      }
+      if (part.type === "json") {
+        const data = part.data;
+        if (!isPlainRecord(data) && !(Array.isArray(data) && data.every(isPlainRecord))) {
+          fail(`${label} json part needs an object or array of objects in "data"`);
+        }
+        continue;
+      }
+      if (!DECISION_MEDIA_TYPES.has(part.type)) {
+        fail(`${label} has unsupported type "${part.type}" (text, json, image, audio, video, pdf)`);
+      }
+      if (!isPlainRecord(part.source) || typeof part.source.kind !== "string") {
+        fail(`${label} ${part.type} part needs a "source" object with "kind"`);
+      }
+      switch (part.source.kind) {
+        case "path":
+          if (!isNonEmptyString(part.source.path) || part.source.path.includes("\0")) {
+            fail(`${label}.source.path must be a non-empty string`);
+          }
+          break;
+        case "uri": {
+          const uri = part.source.uri;
+          if (!isNonEmptyString(uri)) fail(`${label}.source.uri must be a non-empty string`);
+          let parsed: URL;
+          try {
+            parsed = new URL(uri);
+          } catch {
+            fail(`${label}.source.uri must be an absolute https:// URL`);
+          }
+          if (parsed.protocol !== "https:") {
+            fail(`${label}.source.uri must use https://, got: ${parsed.protocol}`);
+          }
+          if (DECISION_YOUTUBE_HOST_RES.some((re) => re.test(parsed.hostname))) {
+            fail(`${label}.source.uri: YouTube URLs are not accepted`);
+          }
+          break;
+        }
+        case "data":
+          if (!isNonEmptyString(part.source.data) || !DECISION_BASE64_RE.test(part.source.data)) {
+            fail(`${label}.source.data must be a non-empty base64 string`);
+          }
+          break;
+        default:
+          fail(`${label}.source.kind must be "path", "uri", or "data", got: ${JSON.stringify(part.source.kind)}`);
+      }
+      if (part.mimeType !== undefined && !isNonEmptyString(part.mimeType)) {
+        fail(`${label} mimeType must be a non-empty string`);
+      }
+      if (part.resolution !== undefined) {
+        if (part.type !== "image") fail(`${label}: resolution applies to image parts only`);
+        if (typeof part.resolution !== "string" || !DECISION_RESOLUTIONS.has(part.resolution)) {
+          fail(`${label} resolution must be one of low, medium, high, ultra_high`);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Convert a canonical `DecisionPart` to the raw input shape expected by
+ * `parseDecisionRequest`, so every media path goes through `resolveMediaPath`
+ * (containment, symlink, sensitive-dir, MIME inference) with zero bypasses.
+ */
+function toRawDecisionPart(part: DecisionPart): Record<string, unknown> {
+  if (part.type === "text") return { type: "text", text: part.text };
+  if (part.type === "json") return { type: "json", data: part.data };
+  const base: Record<string, unknown> = {
+    type: part.type,
+    ...(part.mimeType !== undefined ? { mimeType: part.mimeType } : {}),
+    ...(part.type === "image" && part.resolution !== undefined ? { resolution: part.resolution } : {}),
+  };
+  switch (part.source.kind) {
+    case "path":
+      return { ...base, path: part.source.path };
+    case "uri":
+      return { ...base, uri: part.source.uri };
+    case "data":
+      return { ...base, data: part.source.data };
+  }
+}
+
+function daemonExecutorErrorCodeToStatus(code: DaemonExecutorErrorCode): number {
+  switch (code) {
+    case "unknown_adapter":
+    case "unknown_kind":
+      return 400;
+    case "unsupported_session":
+    case "unsupported_read_only":
+    case "unsupported_effort":
+      return 422;
+    case "dispatch_failed":
+      return 500;
+  }
+}
+
 function validateInput(input: RunWorkflowInput): void {
   if (!input || !Array.isArray(input.steps) || input.steps.length === 0) {
     throw new TerminalError("RunWorkflow: steps must be a non-empty array", { errorCode: 400 });
+  }
+  if (input.cwd !== undefined && !isNonEmptyString(input.cwd)) {
+    throw new TerminalError("RunWorkflow: cwd must be a non-empty string", { errorCode: 400 });
   }
   const seenKeys = new Set<string>();
   for (let i = 0; i < input.steps.length; i++) {
@@ -391,26 +611,18 @@ function validateInput(input: RunWorkflowInput): void {
         }
         break;
       case "decide":
-        try {
-          validateCanonicalDecisionQuestions(step.questions);
-          validateCanonicalDecisionItems(step.items);
-        } catch (err) {
-          if (err instanceof DecisionSchemaError) {
-            throw new TerminalError(`RunWorkflow: decide step "${step.key}": ${err.message}`, { errorCode: 400 });
-          }
-          throw err;
-        }
-        if (step.provider !== undefined && (typeof step.provider !== "string" || step.provider.trim() === "")) {
+        validateDecideStepStructure(step);
+        if (step.provider !== undefined && !isNonEmptyString(step.provider)) {
           throw new TerminalError(`RunWorkflow: decide step "${step.key}" provider must be a non-empty string`, {
             errorCode: 400,
           });
         }
-        if (step.model !== undefined && (typeof step.model !== "string" || step.model.trim() === "")) {
+        if (step.model !== undefined && !isNonEmptyString(step.model)) {
           throw new TerminalError(`RunWorkflow: decide step "${step.key}" model must be a non-empty string`, {
             errorCode: 400,
           });
         }
-        if (step.cwd !== undefined && (typeof step.cwd !== "string" || step.cwd.trim() === "")) {
+        if (step.cwd !== undefined && !isNonEmptyString(step.cwd)) {
           throw new TerminalError(`RunWorkflow: decide step "${step.key}" cwd must be a non-empty string`, {
             errorCode: 400,
           });
@@ -756,34 +968,55 @@ async function executeDecideStep(
     );
   }
 
-  const items = interpolateDecisionItems(step.items, templateCtx);
-  const request: DecisionRequest = {
+  const explicitCwd = step.cwd ?? input.cwd;
+  if (explicitCwd !== undefined && !isNonEmptyString(explicitCwd)) {
+    throw new TerminalError(`RunWorkflow: decide step "${step.key}" effective cwd must be a non-empty string`, {
+      errorCode: 400,
+    });
+  }
+
+  const interpolatedItems = interpolateDecisionItems(step.items, templateCtx);
+  const rawReq: Record<string, unknown> = {
     ...(step.provider !== undefined ? { provider: step.provider } : {}),
     ...(step.model !== undefined ? { model: step.model } : {}),
     questions: step.questions,
-    items,
-    maxCostUsd: step.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+    items: interpolatedItems.map((item) => ({
+      id: item.id,
+      parts: item.parts.map(toRawDecisionPart),
+    })),
+    ...(step.maxCostUsd !== undefined ? { maxCostUsd: step.maxCostUsd } : {}),
     dryRun: false,
     concurrency: step.concurrency ?? DEFAULT_ENGINE_CONCURRENCY,
-  };
-  const cwd = step.cwd ?? input.cwd;
-  const evalOpts: EvaluateDecisionOptions = {
-    ...(cwd !== undefined ? { cwd } : {}),
-    ...(step.provider !== undefined ? { provider: step.provider } : {}),
-    ...(step.allowFallback !== undefined ? { fallback: step.allowFallback } : {}),
-    ...(step.concurrency !== undefined ? { concurrency: step.concurrency } : {}),
   };
 
   // Every decide call runs strictly inside ctx.run(step.key, ...) so Restate
   // replays return the journaled outcome without re-billing decision APIs.
+  // Validation via parseDecisionRequest (path barricade, symlink containment,
+  // sensitive-dir refusal, YouTube URL & maxCostUsd checks) runs inside the
+  // same journaled closure before evaluateDecision is ever invoked.
   const outcome = await ctx.run(step.key, async () => {
     try {
+      const effectiveCwd = explicitCwd ?? process.cwd();
+      const request = parseDecisionRequest(rawReq, { cwd: effectiveCwd });
+      const evalOpts: EvaluateDecisionOptions = {
+        cwd: effectiveCwd,
+        ...(step.allowFallback !== undefined ? { fallback: step.allowFallback } : {}),
+        ...(step.concurrency !== undefined ? { concurrency: request.concurrency } : {}),
+      };
       return await evaluateDecision(request, evalOpts);
     } catch (err) {
-      if (err instanceof DaemonExecutorError) {
-        throw new TerminalError(err.message, { errorCode: 400 });
+      if (err instanceof TerminalError) {
+        throw err;
       }
-      throw err;
+      if (err instanceof DecisionSchemaError) {
+        throw new TerminalError(`RunWorkflow: decide step "${step.key}": ${err.message}`, { errorCode: 400 });
+      }
+      if (err instanceof DaemonExecutorError) {
+        throw new TerminalError(err.message, { errorCode: daemonExecutorErrorCodeToStatus(err.code) });
+      }
+      // Convert any unexpected error into a TerminalError so Restate journals
+      // the failure instead of retrying ctx.run and re-billing decision APIs.
+      throw new TerminalError(err instanceof Error ? err.message : String(err), { errorCode: 500 });
     }
   });
 

@@ -390,7 +390,14 @@ export type WorkflowStepSpec =
   | WaitSignalStepSpec
   | DecideStepSpec;
 
-export type WorkflowStepType = "dispatch" | "session_turn" | "sleep" | "wait_signal" | "decide";
+export type WorkflowStepType =
+  WorkflowStepSpec extends infer S
+    ? S extends { type: infer T extends string }
+      ? T
+      : S extends { kind: infer K extends string }
+        ? K
+        : never
+    : never;
 
 export interface RunWorkflowInput {
   steps: WorkflowStepSpec[];

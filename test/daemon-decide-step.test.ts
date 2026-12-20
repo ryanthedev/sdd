@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   TerminalError,
@@ -37,6 +37,7 @@ import type {
   SessionTurnRequest,
   SessionTurnResult,
   WorkflowStepSpec,
+  WorkflowStepType,
 } from "../src/daemon/types.ts";
 import type { DecisionBatchOutcome } from "../src/decisions/engine.ts";
 import type {
@@ -345,8 +346,10 @@ describe("DecideStepSpec type surface & pure helpers", () => {
     };
     const asUnion: WorkflowStepSpec = spec;
     const asWorkflowStep: DecideWorkflowStep = spec;
+    const allStepTypes: WorkflowStepType[] = ["dispatch", "session_turn", "sleep", "wait_signal", "decide"];
     expect(asUnion.kind).toBe("decide");
     expect(asWorkflowStep.key).toBe("triage");
+    expect(allStepTypes).toHaveLength(5);
   });
 
   test("interpolateDecisionItems interpolates text parts only and never mutates inputs", () => {
@@ -794,10 +797,10 @@ describe("RunWorkflow decide step execution, interpolation, and replay safety", 
     expect(decisionCalls[0]?.req.dryRun).toBe(false);
     expect(decisionCalls[0]?.opts).toEqual({
       cwd: "/tmp/work",
-      provider: "gemini",
       fallback: true,
       concurrency: 2,
     });
+    expect(decisionCalls[0]?.opts?.provider).toBeUndefined();
 
     // Verified structured decision output and formatted summary in status.outputs.
     const triageOut = final.outputs["triage"];
@@ -1346,5 +1349,264 @@ describe("createRuntimeExecutor.evaluateDecision wiring", () => {
     });
     expect(final.outputs["after"]).toBeUndefined();
     expect(dispatches).toHaveLength(0);
+  });
+});
+
+describe("RunWorkflow decide step media path barricade, cwd validation, and retry safety", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    while (dirs.length > 0) {
+      const d = dirs.pop();
+      if (d) rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks path traversal, sensitive paths (.ssh), and symlink escapes inside ctx.run with zero provider calls", async () => {
+    const root = mkdtempSync(join(tmpdir(), "sdd-decide-barricade-"));
+    dirs.push(root);
+    const workdir = join(root, "work");
+    const outsideDir = join(root, "outside");
+    mkdirSync(workdir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const outsideFile = join(outsideDir, "secret.png");
+    writeFileSync(outsideFile, "secret-image");
+
+    const escapeLink = join(workdir, "escape.png");
+    symlinkSync(outsideFile, escapeLink);
+
+    const validFile = join(workdir, "ok.png");
+    writeFileSync(validFile, "png-bytes");
+
+    const { exec, decisionCalls } = makeFakeExecutor();
+    const handlers = createRunWorkflowHandlers(exec);
+
+    const blockedCases: Array<{ label: string; cwd: string; path: string }> = [
+      { label: "path traversal", cwd: workdir, path: "../outside/secret.png" },
+      { label: "sensitive .ssh path", cwd: homedir(), path: join(homedir(), ".ssh", "id_rsa") },
+      { label: "symlink escape outside cwd", cwd: workdir, path: "escape.png" },
+    ];
+
+    for (const { label, cwd, path } of blockedCases) {
+      const harness = new FakeWorkflowHarness();
+      const result = await handlers.run(harness.createContext(), {
+        cwd,
+        steps: [
+          {
+            kind: "decide",
+            key: "barricade",
+            questions: SAMPLE_QUESTIONS,
+            items: [
+              {
+                id: "item-1",
+                parts: [{ type: "image", source: { kind: "path", path } }],
+              },
+            ],
+          },
+        ],
+      });
+      expect(result.status, label).toBe("failed");
+      expect(result.outputs["barricade"]?.status, label).toBe("failed");
+      expect(harness.runLog, label).toEqual(["barricade"]);
+      const journaled = harness.journal.get("barricade");
+      expect(journaled?.ok, label).toBe(false);
+      if (journaled && !journaled.ok) {
+        expect(journaled.error, label).toBeInstanceOf(TerminalError);
+        expect((journaled.error as TerminalError).code, label).toBe(400);
+      }
+    }
+    expect(decisionCalls).toHaveLength(0);
+
+    // Valid contained media path passes barricade and is resolved to canonical realpath.
+    const okHarness = new FakeWorkflowHarness();
+    const okResult = await handlers.run(okHarness.createContext(), {
+      cwd: workdir,
+      steps: [
+        {
+          kind: "decide",
+          key: "allowed",
+          questions: SAMPLE_QUESTIONS,
+          items: [
+            {
+              id: "item-1",
+              parts: [{ type: "image", source: { kind: "path", path: "ok.png" } }],
+            },
+          ],
+        },
+      ],
+    });
+    expect(okResult.status).toBe("done");
+    expect(decisionCalls).toHaveLength(1);
+    const resolvedPart = decisionCalls[0]?.req.items[0]?.parts[0];
+    expect(resolvedPart).toEqual({
+      type: "image",
+      source: { kind: "path", path: realpathSync(validFile) },
+      mimeType: "image/png",
+    });
+  });
+
+  test("rejects numeric or malformed top-level input.cwd and step.cwd with TerminalError and zero provider calls", async () => {
+    const { exec, decisionCalls } = makeFakeExecutor();
+    const handlers = createRunWorkflowHandlers(exec);
+
+    const malformedCwdPayloads: Array<{ label: string; raw: Record<string, unknown> }> = [
+      {
+        label: "numeric top-level input.cwd",
+        raw: {
+          cwd: 12345,
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: SAMPLE_QUESTIONS,
+              items: [{ id: "i1", parts: [{ type: "text", text: "hi" }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "empty string top-level input.cwd",
+        raw: {
+          cwd: "   ",
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: SAMPLE_QUESTIONS,
+              items: [{ id: "i1", parts: [{ type: "text", text: "hi" }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "numeric step.cwd",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              cwd: 99,
+              questions: SAMPLE_QUESTIONS,
+              items: [{ id: "i1", parts: [{ type: "text", text: "hi" }] }],
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const { label, raw } of malformedCwdPayloads) {
+      const harness = new FakeWorkflowHarness();
+      const deserialized: RunWorkflowInput = JSON.parse(JSON.stringify(raw));
+      try {
+        await handlers.run(harness.createContext(), deserialized);
+        throw new Error(`expected TerminalError for ${label}`);
+      } catch (err) {
+        expect(err, label).toBeInstanceOf(TerminalError);
+        expect((err as TerminalError).code, label).toBe(400);
+        expect(harness.runLog, label).toHaveLength(0);
+      }
+    }
+    expect(decisionCalls).toHaveLength(0);
+  });
+
+  test("converts unexpected errors in evaluateDecision to TerminalError so Restate never retries and re-bills", async () => {
+    let calls = 0;
+    const { exec, dispatches } = makeFakeExecutor({
+      onEvaluateDecision: async () => {
+        calls += 1;
+        throw new TypeError("unexpected provider crash after billing");
+      },
+    });
+    const handlers = createRunWorkflowHandlers(exec);
+
+    // Without continueOnError: journaled as TerminalError(500), workflow fails cleanly, replay does not re-call.
+    const h1 = new FakeWorkflowHarness();
+    const input: RunWorkflowInput = {
+      steps: [
+        {
+          kind: "decide",
+          key: "classify",
+          questions: SAMPLE_QUESTIONS,
+          items: [{ id: "item-1", parts: [{ type: "text", text: "payload" }] }],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "should not run" },
+      ],
+    };
+    const r1 = await handlers.run(h1.createContext(), input);
+    expect(r1.status).toBe("failed");
+    expect(r1.error).toBe("unexpected provider crash after billing");
+    expect(calls).toBe(1);
+    const journaled = h1.journal.get("classify");
+    expect(journaled?.ok).toBe(false);
+    if (journaled && !journaled.ok) {
+      expect(journaled.error).toBeInstanceOf(TerminalError);
+      expect((journaled.error as TerminalError).code).toBe(500);
+    }
+
+    // Replaying the same workflow context uses the journaled TerminalError and does NOT re-call evaluateDecision.
+    const r1Replay = await handlers.run(h1.createContext(), input);
+    expect(r1Replay.status).toBe("failed");
+    expect(calls).toBe(1);
+    expect(dispatches).toHaveLength(0);
+
+    // With continueOnError: true, records failed step output and continues without retrying evaluateDecision.
+    const h2 = new FakeWorkflowHarness();
+    const r2 = await handlers.run(h2.createContext(), {
+      steps: [
+        {
+          kind: "decide",
+          key: "classify",
+          continueOnError: true,
+          questions: SAMPLE_QUESTIONS,
+          items: [{ id: "item-1", parts: [{ type: "text", text: "payload" }] }],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "err={{steps.classify.summary}}" },
+      ],
+    });
+    expect(r2.status).toBe("done");
+    expect(r2.outputs["classify"]?.status).toBe("failed");
+    expect(r2.outputs["classify"]?.error).toBe("unexpected provider crash after billing");
+    expect(calls).toBe(2);
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]?.prompt).toBe("err=unexpected provider crash after billing");
+  });
+
+  test("maps DaemonExecutorError codes to accurate HTTP status codes in journaled TerminalError", async () => {
+    const cases: Array<{ code: ConstructorParameters<typeof DaemonExecutorError>[0]; expectedStatus: number }> = [
+      { code: "unknown_adapter", expectedStatus: 400 },
+      { code: "unknown_kind", expectedStatus: 400 },
+      { code: "unsupported_session", expectedStatus: 422 },
+      { code: "unsupported_read_only", expectedStatus: 422 },
+      { code: "unsupported_effort", expectedStatus: 422 },
+      { code: "dispatch_failed", expectedStatus: 500 },
+    ];
+
+    for (const { code, expectedStatus } of cases) {
+      const { exec } = makeFakeExecutor({
+        onEvaluateDecision: async () => {
+          throw new DaemonExecutorError(code, `failed with ${code}`);
+        },
+      });
+      const harness = new FakeWorkflowHarness();
+      const result = await createRunWorkflowHandlers(exec).run(harness.createContext(), {
+        steps: [
+          {
+            kind: "decide",
+            key: "d1",
+            questions: SAMPLE_QUESTIONS,
+            items: [{ id: "item-1", parts: [{ type: "text", text: "x" }] }],
+          },
+        ],
+      });
+      expect(result.status, code).toBe("failed");
+      expect(result.error, code).toBe(`failed with ${code}`);
+      const journaled = harness.journal.get("d1");
+      expect(journaled?.ok, code).toBe(false);
+      if (journaled && !journaled.ok) {
+        expect(journaled.error, code).toBeInstanceOf(TerminalError);
+        expect((journaled.error as TerminalError).code, code).toBe(expectedStatus);
+      }
+    }
   });
 });

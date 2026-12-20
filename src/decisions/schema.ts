@@ -280,29 +280,26 @@ function resolveMediaPath(raw: unknown, policy: PathPolicy, label: string): stri
   return real;
 }
 
-function validateMediaUri(uri: unknown, label: string): string {
-  if (!nonEmptyString(uri)) fail(`${label}.uri must be a non-empty string`);
-  let parsed: URL;
-  try {
-    parsed = new URL(uri);
-  } catch {
-    fail(`${label}.uri must be an absolute https:// URL, got: ${uri.slice(0, 80)}`);
-  }
-  if (parsed.protocol !== "https:") {
-    fail(`${label}.uri must use https:// (local files go in "path", where the path barricade applies), got: ${parsed.protocol}`);
-  }
-  // URL lowercases the hostname, so apex/uppercase spellings can't slip past.
-  if (YOUTUBE_HOST_RES.some((re) => re.test(parsed.hostname))) {
-    fail(`${label}.uri: YouTube URLs are not accepted; download the video first (yt-dlp adapter) and pass its path`);
-  }
-  return uri;
-}
-
 function parseSource(b: Record<string, unknown>, policy: PathPolicy, label: string): DecisionMediaSource {
   const present = ["path", "uri", "data"].filter((k) => b[k] !== undefined);
   if (present.length !== 1) fail(`${label} needs exactly one of "path", "uri" or "data"`);
   if (b.path !== undefined) return { kind: "path", path: resolveMediaPath(b.path, policy, `${label}.path`) };
-  if (b.uri !== undefined) return { kind: "uri", uri: validateMediaUri(b.uri, label) };
+  if (b.uri !== undefined) {
+    const uri = b.uri;
+    if (!nonEmptyString(uri)) fail(`${label}.uri must be a non-empty string`);
+    let parsed: URL;
+    try {
+      parsed = new URL(uri);
+    } catch {
+      fail(`${label}.uri must be an absolute https:// URL, got: ${uri.slice(0, 80)}`);
+    }
+    if (parsed.protocol !== "https:") {
+      fail(`${label}.uri must use https:// (local files go in "path", where the path barricade applies), got: ${parsed.protocol}`);
+    }
+    // URL lowercases the hostname, so apex/uppercase spellings can't slip past.
+    if (YOUTUBE_HOST_RES.some((re) => re.test(parsed.hostname))) fail(`${label}.uri: YouTube URLs are not accepted; download the video first (yt-dlp adapter) and pass its path`);
+    return { kind: "uri", uri };
+  }
   const data = b.data;
   if (!nonEmptyString(data) || !BASE64_RE.test(data)) fail(`${label}.data must be a non-empty base64 string`);
   return { kind: "data", data };
@@ -427,155 +424,6 @@ export function parseDecisionRequest(raw: unknown, opts: ParseDecisionRequestOpt
     dryRun: raw.dryRun === true,
     concurrency: typeof raw.concurrency === "number" ? Math.min(raw.concurrency, MAX_CONCURRENCY) : DEFAULT_CONCURRENCY,
   };
-}
-
-// ── Pure canonical validation (no filesystem I/O; safe in Restate workflows) ─
-
-const CANONICAL_MEDIA_TYPES: ReadonlySet<string> = new Set(["image", "audio", "video", "pdf"]);
-
-/**
- * Pure structural validation for already-canonical `DecisionQuestion[]` inputs
- * (e.g. from workflow JSON). Throws `DecisionSchemaError` on any violation.
- */
-export function validateCanonicalDecisionQuestions(raw: unknown): void {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    fail("questions must be a non-empty array");
-  }
-  if (raw.length > MAX_QUESTIONS) {
-    fail(`request has ${raw.length} questions; at most ${MAX_QUESTIONS} are allowed`);
-  }
-  const seen = new Set<string>();
-  const questions: readonly unknown[] = raw;
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i];
-    if (!isRecord(q)) fail(`questions[${i}] must be an object`);
-    if (typeof q.id !== "string" || !ID_RE.test(q.id)) {
-      fail(`questions[${i}].id must match [A-Za-z0-9_-] and be at most 64 chars`);
-    }
-    if (seen.has(q.id)) fail(`duplicate question id "${q.id}"`);
-    seen.add(q.id);
-    if (!nonEmptyString(q.instructions)) {
-      fail(`question "${q.id}" needs non-empty instructions`);
-    }
-    switch (q.type) {
-      case "boolean":
-        if (q.trueDescription !== undefined && typeof q.trueDescription !== "string") {
-          fail(`question "${q.id}" (boolean): trueDescription must be a string`);
-        }
-        if (q.falseDescription !== undefined && typeof q.falseDescription !== "string") {
-          fail(`question "${q.id}" (boolean): falseDescription must be a string`);
-        }
-        break;
-      case "choice": {
-        if (!Array.isArray(q.options) || q.options.length < 2) {
-          fail(`question "${q.id}" (choice): options must list at least two entries`);
-        }
-        const seenLabels = new Set<string>();
-        const options: readonly unknown[] = q.options;
-        for (let j = 0; j < options.length; j++) {
-          const opt = options[j];
-          if (!isRecord(opt) || !nonEmptyString(opt.label) || typeof opt.description !== "string") {
-            fail(`question "${q.id}" (choice): options[${j}] must have a non-empty string label and string description`);
-          }
-          const label = opt.label.trim();
-          if (seenLabels.has(label)) {
-            fail(`question "${q.id}" (choice): duplicate option label "${label}"`);
-          }
-          seenLabels.add(label);
-        }
-        break;
-      }
-      case "score":
-        if (!nonEmptyString(q.rubric)) {
-          fail(`question "${q.id}" (score): rubric must be a non-empty string`);
-        }
-        break;
-      default:
-        fail(`question "${q.id}" needs type "boolean", "choice", or "score", got: ${JSON.stringify(q.type)}`);
-    }
-  }
-}
-
-function validateCanonicalDecisionPart(part: unknown, label: string): void {
-  if (!isRecord(part) || typeof part.type !== "string") {
-    fail(`${label} must be an object with a string "type"`);
-  }
-  if (part.type === "text") {
-    if (typeof part.text !== "string") {
-      fail(`${label} text part needs a string "text"`);
-    }
-    return;
-  }
-  if (part.type === "json") {
-    const data = part.data;
-    if (isRecord(data) || (Array.isArray(data) && data.every(isRecord))) return;
-    fail(`${label} json part needs an object or array of objects in "data"`);
-  }
-  if (!CANONICAL_MEDIA_TYPES.has(part.type)) {
-    fail(`${label} has unsupported type "${part.type}" (text, json, image, audio, video, pdf)`);
-  }
-  if (!isRecord(part.source) || typeof part.source.kind !== "string") {
-    fail(`${label} ${part.type} part needs a "source" object with "kind"`);
-  }
-  switch (part.source.kind) {
-    case "path":
-      if (!nonEmptyString(part.source.path) || part.source.path.includes("\0")) {
-        fail(`${label}.source.path must be a non-empty string`);
-      }
-      break;
-    case "uri":
-      validateMediaUri(part.source.uri, `${label}.source`);
-      break;
-    case "data":
-      if (!nonEmptyString(part.source.data) || !BASE64_RE.test(part.source.data)) {
-        fail(`${label}.source.data must be a non-empty base64 string`);
-      }
-      break;
-    default:
-      fail(`${label}.source.kind must be "path", "uri", or "data", got: ${JSON.stringify(part.source.kind)}`);
-  }
-  if (part.mimeType !== undefined && !nonEmptyString(part.mimeType)) {
-    fail(`${label} mimeType must be a non-empty string`);
-  }
-  if (part.resolution !== undefined) {
-    if (part.type !== "image") {
-      fail(`${label}: resolution applies to image parts only`);
-    }
-    if (!isResolution(part.resolution)) {
-      fail(`${label} resolution must be one of low, medium, high, ultra_high`);
-    }
-  }
-}
-
-/**
- * Pure structural validation for already-canonical `DecisionItem[]` inputs
- * (e.g. from workflow JSON). Performs no filesystem I/O so it is safe to run
- * inside deterministic Restate workflow code before `ctx.run`.
- */
-export function validateCanonicalDecisionItems(raw: unknown): void {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    fail("items must be a non-empty array");
-  }
-  if (raw.length > HARD_MAX_ITEMS) {
-    fail(`request has ${raw.length} items, over the cap of ${HARD_MAX_ITEMS}`);
-  }
-  const seen = new Set<string>();
-  const items: readonly unknown[] = raw;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (!isRecord(item) || !nonEmptyString(item.id)) {
-      fail(`items[${i}] needs a non-empty string id`);
-    }
-    if (seen.has(item.id)) fail(`duplicate item id "${item.id}"`);
-    seen.add(item.id);
-    if (!Array.isArray(item.parts) || item.parts.length === 0) {
-      fail(`item "${item.id}" needs a non-empty parts array`);
-    }
-    const parts: readonly unknown[] = item.parts;
-    for (let j = 0; j < parts.length; j++) {
-      validateCanonicalDecisionPart(parts[j], `item "${item.id}" parts[${j}]`);
-    }
-  }
 }
 
 // ── Modalities ──────────────────────────────────────────────────────────────
