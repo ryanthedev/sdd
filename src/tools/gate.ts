@@ -12,8 +12,10 @@
  * Omni Floor's `QuotaPort`.
  */
 import { z } from "zod";
+import { createDaemonClient, defaultDaemonConfig, type DaemonClient } from "../daemon/client.ts";
+import type { UsageSnapshot } from "../types.ts";
 import type { Adapter } from "../adapters/types.ts";
-import { activeCooldown } from "../lib/cooldown.ts";
+import { activeCooldown, type CooldownEntry } from "../lib/cooldown.ts";
 import {
   type AdapterObservation,
   appendQuotaSample,
@@ -90,6 +92,65 @@ export const inputShape = {
 
 export type GateInput = z.output<z.ZodObject<typeof inputShape>>;
 
+type QuotaReader = Pick<DaemonClient, "getQuotaPoolState">;
+
+function localDaemon(): QuotaReader | undefined {
+  try {
+    return createDaemonClient(defaultDaemonConfig().ingressUrl);
+  } catch {
+    // Invalid daemon configuration must leave local quota reads available.
+    return undefined;
+  }
+}
+
+async function warmSnapshot(
+  client: QuotaReader,
+  adapter: string,
+): Promise<{ snapshot: UsageSnapshot; daemonCooldown: CooldownEntry | null } | null> {
+  const controller = new AbortController();
+  // Bound even injected clients that ignore cancellation. The read doubles as the health probe.
+  const timer = setTimeout(() => controller.abort(), 200);
+  try {
+    const state = await Promise.race([
+      client.getQuotaPoolState(adapter, controller.signal),
+      new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null))),
+    ]);
+    const pool = state?.snapshot;
+    if (!pool || state.adapter !== adapter || pool.adapter !== adapter || state.limitsError || pool.error ||
+        !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" && Number.isFinite(w.usedPercent))) {
+      return null;
+    }
+    const age = Date.now() - pool.probedAtMs;
+    if (!Number.isFinite(age) || age < 0 || age > state.pollIntervalMs) return null;
+    const snapshot: UsageSnapshot = {
+      adapter,
+      fetchedAt: pool.probedAtMs,
+      plan: pool.gate?.plan ?? null,
+      spendControlReached: pool.gate?.spendControlReached ?? null,
+      limitReached: pool.limitReached,
+      windows: pool.windows.map((w, i) => ({
+        name: w.name,
+        usedPercent: w.usedPercent,
+        resetsAt: w.resetsAtMs === null ? null : Math.floor(w.resetsAtMs / 1000),
+        windowMinutes: pool.gate?.windowMinutes[i] ?? null,
+      })),
+      credits: null,
+      individualLimit: null,
+      resetCredits: null,
+    };
+    const untilMs = pool.cooldownUntilMs ?? 0;
+    const daemonCooldown = untilMs > (state.cooldown?.untilMs ?? 0)
+      ? { untilMs, reason: pool.reason }
+      : state.cooldown;
+    return { snapshot, daemonCooldown };
+  } catch {
+    // Restate is optional. An unavailable or unreadable pool is a cache miss.
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function runGate(
   rt: Runtime,
   args: Omit<GateInput, "panel"> & {
@@ -97,6 +158,7 @@ export async function runGate(
     panel?: number | true;
     /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
     cachedOnly?: boolean;
+    daemonClient?: QuotaReader;
     filterAdapter?: (adapter: Adapter) => boolean;
     /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
     commit?: boolean;
@@ -129,6 +191,7 @@ export async function runGate(
   });
 
   // Phase 1: run live (or cached-only) limits probes in parallel.
+  const daemon = args.cachedOnly || args.refresh ? undefined : args.daemonClient ?? localDaemon();
   const probed = await Promise.all(
     discoveredNames.map(async (adapterName) => {
       const adapter = byName.get(adapterName)!;
@@ -145,6 +208,11 @@ export async function runGate(
         adapter.readLimits &&
         adapter.parseLimits
       ) {
+        if (daemon) {
+          // The daemon executor already recorded the sample at probe time.
+          const warm = await warmSnapshot(daemon, adapterName);
+          if (warm) return { adapterName, adapter, binaryPresent, ...warm, limitsError };
+        }
         const lim = args.cachedOnly
           ? readCachedAdapterLimits(adapter)
           : await readAdapterLimits(adapter, { refresh: args.refresh === true });
@@ -158,15 +226,18 @@ export async function runGate(
         }
       }
 
-      return { adapterName, adapter, binaryPresent, snapshot, limitsError };
+      return { adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown: null };
     }),
   );
 
   // Phase 2: capture evaluation timestamp AFTER probes complete and re-read cooldowns/samples
   // so newly probed snapshots are never treated as future-dated and concurrent cooldowns are seen.
   const evalNowMs = Date.now();
-  const observations: AdapterObservation[] = probed.map(({ adapterName, adapter, binaryPresent, snapshot, limitsError }) => {
-    const cooldown = activeCooldown(adapterName, rt.cooldownPath, evalNowMs);
+  const observations: AdapterObservation[] = probed.map(({ adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown }) => {
+    const local = activeCooldown(adapterName, rt.cooldownPath, evalNowMs);
+    const cooldown = daemonCooldown && daemonCooldown.untilMs > (local?.untilMs ?? evalNowMs)
+      ? daemonCooldown
+      : local;
     const hasSpendBudget =
       budget[adapterName] !== undefined ||
       Object.values(adapter.capabilities).some((c) => typeof c.parseUsage === "function");

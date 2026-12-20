@@ -347,6 +347,11 @@ export function snapshotToPoolState(
 
   return {
     adapter: snapshot.adapter,
+    gate: {
+      plan: snapshot.plan,
+      spendControlReached: snapshot.spendControlReached,
+      windowMinutes: snapshot.windows.map((w) => w.windowMinutes),
+    },
     healthy,
     headroomPct,
     windows,
