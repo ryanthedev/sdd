@@ -50,3 +50,38 @@ for (const file of ["codex-builder.md", "codex-reviewer.md"]) {
     expect(body).toContain("10080");
   });
 }
+
+test("agent decision-judge uses decide with a dry-run cost check across both decision providers", () => {
+  const { fm, body } = frontmatter("decision-judge.md");
+  expect(fm.name).toBe("decision-judge");
+  expect(fm.description!.length).toBeGreaterThan(40);
+  expect(fm.model).toBe("sonnet");
+  expect(fm.tools).toBeUndefined();
+  expect(body).toContain("mcp__plugin_sdd_sdd__decide");
+  expect(body).toContain("dryRun: true");
+  for (const t of ["gemini-decision-2", "gpt-6-luna", "gemini-decisions", "openai-decisions", "allowFallback", "requestPath", "maxCostUsd"]) {
+    expect(body, t).toContain(t);
+  }
+  // decide is in-process: the judge must not wait on a job id.
+  expect(body).not.toContain("mcp__plugin_sdd_sdd__wait");
+  expect(body).toContain("never cut at a fixed probability");
+});
+
+test("agent spend-watch covers agy windows, warm QuotaPool state, and per-provider decision budgets", () => {
+  const { fm, body } = frontmatter("spend-watch.md");
+  expect(fm.name).toBe("spend-watch");
+  expect(fm.model).toBe("haiku");
+  for (const t of ["gemini-5h", "gemini-weekly", "third-party-5h", "third-party-weekly", "QuotaPool/<adapter>/getState", "/healthz",
+    "gemini-decisions", "openai-decisions", "dryRun: true", "budget.limits", "budget.spend", "pollIntervalMs"]) {
+    expect(body, t).toContain(t);
+  }
+});
+
+test("no doc or agent still points at the removed gemini adapter scripts or gemini-judge", () => {
+  for (const p of ["agents/spend-watch.md", "agents/decision-judge.md", "docs/usage-contract.md", "docs/reference.md", "README.md", "CLAUDE.md"]) {
+    const text = readFileSync(join(root, p), "utf8");
+    expect(text, p).not.toContain("gemini-judge");
+    expect(text, p).not.toContain("SDD_GEMINI_USAGE:{");
+    expect(text, p).not.toMatch(/Enforced by `gemini-(decide|vision)\.ts`/);
+  }
+});

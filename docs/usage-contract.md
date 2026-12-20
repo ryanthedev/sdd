@@ -1,17 +1,20 @@
-# Usage & spend contract (v0.9.0)
+# Usage & spend contract (v0.17.0)
 
-Status: 0.8.0 implemented one gemini pool; 0.9.0 splits it into decision and vision pools (section 4).
+Status: 0.15.0 removed the `gemini` adapter and its scripts (`assets/gemini-decide.ts`, `assets/gemini-vision.ts`, the
+`SDD_GEMINI_*` markers). Metered decisions now run in-process through generic **decision providers**
+(`src/decisions/`): `gemini-decisions` and `openai-decisions` (section 2). Their usage, ledger, and budget follow the
+rules below.
 
-Shared contract between the sdd server, the gemini scripts, and the usage governor
-(`~/repos/usage-governor`). Every part below is a cross-repo interface: change it here first.
+Shared contract between the sdd server, the decision engine, and the usage governor (`~/repos/usage-governor`). Every
+part below is a cross-repo interface: change it here first.
 
 ## 1. Usage record (pure data)
 
 ```ts
 interface UsageRecord {
-  model: string | null;        // model actually called, e.g. "gemini-decision-1"
+  model: string | null;        // model actually called, e.g. "gemini-decision-2"
   calls: number;               // billed API calls made (attempts that reached the API and returned usage)
-  items: number | null;        // decide: items in the batch; vision: null
+  items: number | null;        // decision batch: items in the batch; otherwise null
   ok: number | null;
   failed: number | null;
   inputTokens: number | null;  // null = unknown (never 0 for "unknown")
@@ -22,97 +25,130 @@ interface UsageRecord {
 }
 ```
 
-Added to the Capability port as an OPTIONAL pure function, separate from `parseResult`:
+Harness adapters produce it through an OPTIONAL pure function on the Capability port, separate from `parseResult`:
 
 ```ts
 parseUsage?(stdout: string, stderr: string): UsageRecord | null;
 ```
 
-JobStore calls it on EVERY settle — done, failed, signal-killed, cancelled — inside a try (a throw = null).
-It never changes the job's terminal status (signal-killed stays `failed`). This is how billed-but-killed
-jobs still get counted.
+JobStore calls it on EVERY settle — done, failed, signal-killed, cancelled — inside a try (a throw = null). It never
+changes the job's terminal status (signal-killed stays `failed`). This is how billed-but-killed jobs still get counted.
 
-## 2. Script marker
+Decision providers build the same record from their own per-call usage (`DecisionUsage` in `src/decisions/types.ts`);
+nothing is parsed from stdout.
 
-Scripts print, on its own line, the LATEST cumulative usage (may print several times; the LAST wins):
+## 2. Decision providers
 
-```
-SDD_GEMINI_USAGE:{"model":"gemini-decision-1","calls":3,"items":3,"ok":3,"failed":0,"inputTokens":6576,"outputTokens":0,"costUsd":0.000658,"costIsEstimate":true}
-```
+A decision provider answers typed questions (`boolean` / `choice` / `score`) about a batch of items and implements
+`DecisionProvider` (`src/decisions/types.ts`). The registry (`src/decisions/engine.ts`) holds:
 
-When it is printed:
-- after the run, before the final `SDD_GEMINI_SUMMARY` / result markers;
-- in a SIGTERM handler (flush what was spent so far, then exit 143);
-- vision: right after the API reply is received, BEFORE validating it (a MAX_TOKENS / bad-JSON reply was still billed);
-- on any `die()` after at least one billed call.
+| Provider (ledger `adapter`, budget block) | Alias | Model | Price (input) | Parts it reads | Key |
+|---|---|---|---|---|---|
+| `gemini-decisions` | `gemini` | `gemini-decision-2` | $0.10 / M tokens | text, json, image, audio, video, pdf | `GEMINI_API_KEY` |
+| `openai-decisions` | `openai` | `gpt-6-luna` | $0.10 / M tokens ($0.01 cached) | text, json, image | `OPENAI_API_KEY` |
 
-The existing `SDD_GEMINI_SUMMARY:` and `SDD_GEMINI_RESULT:` / `SDD_GEMINI_VISION_SAVED:` markers stay unchanged
-(back-compat: a 0.7.0 server running new scripts must still parse them).
+- Keys come from the environment, else a line in `$XDG_CONFIG_HOME/sdd/.env` (default `~/.config/sdd/.env`). Never the
+  job cwd's `.env`.
+- Callers: the MCP `decide` tool (`src/tools/decide.ts`), the `sdd decide` CLI (section 3a), and the `RunWorkflow`
+  daemon's `decide` step. All three call `runDecisionBatch`, so routing, budget, and ledger rules are identical.
+- Routing: `provider: "auto"` walks gemini then openai and skips a provider that is disabled, lacks a modality, doesn't
+  serve the model, has no key, is cooling down, or fails its budget check. Items with audio, video, or pdf parts are
+  pinned to `gemini-decisions`. An explicit provider is never replaced; if it can't run, the batch is refused.
+- Fallback (opt-in): when a provider hits a quota or rate-limit wall mid-run, the wall becomes a cooldown and the
+  unanswered items move to the next compatible provider, on its own default model and its own budget.
+
+### Ledger lines from a decision batch
+
+- One line per provider the batch used: normally one, two when a fallback billed a second provider. Each line counts
+  against its own provider's budget.
+- `adapter` = the provider name, `kind` = `"decision"`, `exitCode` and `signal` = `null`, `usage` = the section 1 record.
+- A dry run makes zero provider calls and writes ONE `calls: 0` line (free). A refused batch (nothing ran) writes none.
+- `summary` holds `<provider>: key=value` status tokens only, such as `model=`, `items=`, `ok=`, `failed=`, `skipped=`,
+  `calls=`, `input_tokens=`, `cached_input_tokens=`, `output_tokens=`, `cost_usd=`, `unknown_calls=`, `stopped=`,
+  `fallback=`, and on a dry run `dry_run=true`, `est_input_tokens=`, `est_cost_usd=`, `problems=`. Every value must
+  match `[A-Za-z0-9._-]{1,64}`. No prompts, item ids or contents, provider error text, or answers ever reach the ledger.
+  The ledger sanitizes these summaries again on write (`SANITIZED_SUMMARY_ADAPTERS` in `src/lib/ledger.ts`).
 
 ## 3. Ledger
 
 - Path: `${XDG_STATE_HOME:-~/.local/state}/sdd/ledger.jsonl`. Override with env `SDD_LEDGER_PATH` (tests).
-- Only writer: the sdd server (`src/lib/ledger.ts`), one `appendFileSync` of ONE line per terminal job, every
-  adapter, every terminal state. Never rewritten or truncated. Many servers (one per Claude session) append
-  concurrently; a single short `write` with O_APPEND is the concurrency story. Readers skip torn/invalid lines.
+- Only writer: `appendLedger` in `src/lib/ledger.ts`. It does one `appendFileSync` of ONE line per terminal job or
+  decision-provider leg. Lines are never rewritten or truncated. Many processes (one MCP server per Claude session,
+  the CLI, the daemon worker) append concurrently; a single short `write` with O_APPEND is the concurrency story.
+  Readers skip torn or invalid lines.
 - Never contains prompts, request contents, or env.
-- Callers of that writer: the MCP server (`src/register.ts`) and, as a second caller, the `decide` command
-  (`src/cli/decide.ts`, section 3a). Both go through `JobStore` with `appendLedger` as its sink, so the one-line-per-job
-  rule and everything above hold for both.
+- Callers of that writer: `JobStore` on every settle of a harness job (MCP server, daemon executor), and the decision
+  engine (`src/decisions/engine.ts`) for decision batches (section 2).
 
-### 3a. `decide` command (second caller)
+```jsonc
+{"v":1,"ts":1794639003485,"jobId":"…","adapter":"gemini-decisions","kind":"decision","cwd":"/abs",
+ "state":"done","exitCode":null,"signal":null,"durationMs":1234,
+ "summary":"gemini-decisions: model=gemini-decision-2 items=3 ok=3 failed=0 calls=3 cost_usd=0.000658",
+ "usage":{…UsageRecord…}|null,"host":"my-machine.local"}
+```
+
+### 3a. `sdd decide` command
 
 For programs that are not MCP clients (for example a CLI tool such as [alsp](https://github.com/ryanthedev/agent-lsp)):
 
 ```
-bun run <sdd>/src/cli/decide.ts [--timeout-ms N] [--model M] [--] <request.json> [<results.json>]
+bun run sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]
 ```
 
-- Runs the gemini adapter's `default` kind through the same `JobStore` the server uses, so the budget check (section 4,
-  enforced by the script), hermetic spawn, usage parsing and the single ledger line per job are the existing code. It adds
-  no budget logic and changes no limits.
-- Request and results formats: `assets/gemini-decide.ts` (`"dryRun": true` validates and estimates, calls nothing, and
-  records a `calls: 0` line). The request must be a file path (not inline JSON); the adapter's path rules apply (no leading
-  `-`, no control characters, a relative path may not escape the cwd).
-- stdout: the absolute results path, on success only. stderr: diagnostics.
-- Exit codes: `0` done; `1` the job failed (stderr carries the script's reason, e.g. `budget exceeded: ...`, and no API
-  call is made when the budget is already spent), also on timeout and on SIGTERM/SIGINT (the job is terminated, the script
-  flushes its usage marker and the ledger line is still written); `2` usage error (nothing spawned, nothing recorded).
-- `--timeout-ms` (default 600000) is passed to the script as its deadline and enforced by the command, which cancels the job
-  at the limit. `--model` overrides the request's model.
+`bun run src/cli/decide.ts …` takes the same arguments.
 
-```jsonc
-{"v":1,"ts":1794639003485,"jobId":"…","adapter":"gemini","kind":"default","cwd":"/abs",
- "state":"done","exitCode":0,"signal":null,"durationMs":1234,
- "summary":"≤160 chars; for gemini only status tokens (counts, cost, stopped=, failed_ids=N), never answers or error text","usage":{…UsageRecord…}|null,"host":"my-machine.local"}
-```
+- Runs `runDecisionBatch` in-process with the same routing, budget check, and ledger lines as the MCP `decide` tool. It
+  adds no budget logic and changes no limits.
+- The request is a JSON file inside the cwd: canonical (`{questions, items, provider?, model?, maxCostUsd?, dryRun?,
+  concurrency?, resolution?}`) or the legacy gemini-decide shape (`src/decisions/schema.ts`). Relative media paths
+  resolve against the request file's directory and must stay inside the cwd.
+- Results go to `<results.json>` (default `decisions-<jobId>.json` in the cwd, never the request file). `--dry-run`
+  validates and estimates, calls nothing, writes the estimate there, and records a `calls: 0` line.
+- stdout: the absolute results path on success, or with `--json` the full outcome object. stderr: diagnostics.
+- Exit codes:
+  - `0`: done.
+  - `1`: failed. This covers a budget refusal (`budget_refused`, nothing called), no usable provider, a stopped batch,
+    every item failed, a results file that couldn't be written, a timeout, and SIGTERM/SIGINT. Ledger lines for
+    anything billed are still written.
+  - `2`: usage error. Bad arguments, an invalid request, an unknown provider, an unsupported modality, an invalid
+    model, or an invalid output path. Nothing is called.
+- `--timeout-ms` (default 600000) is a whole-batch deadline; in-flight calls are aborted. `--model` overrides the
+  request's model; `--provider` overrides its provider.
 
 ## 4. Budget
 
-- File: `~/.config/sdd/budget.json` (`$XDG_CONFIG_HOME/sdd/budget.json`). Missing = defaults.
-- Default: `{"gemini": {"dailyUsd": 5, "monthlyUsd": 50, "vision": {"dailyUsd": 15, "monthlyUsd": 150}}}`.
-- TWO POOLS, each with its own limits and its own spend; neither can use up the other:
-  - **decision** pool = gemini ledger lines whose `kind` is anything but `"vision"` (including a missing `kind`).
-    Limits: the top-level `gemini.dailyUsd` / `gemini.monthlyUsd`. Enforced by `gemini-decide.ts`.
-  - **vision** pool = gemini ledger lines with `kind == "vision"` (video fusion). Limits: `gemini.vision.dailyUsd` /
-    `gemini.vision.monthlyUsd`. Enforced by `gemini-vision.ts`.
-  - Per-field merge over defaults in both blocks: `{"gemini":{"dailyUsd":8}}` keeps vision at $15/$150; an invalid,
-    negative or non-finite value falls back to that field's default. `allowUnpricedModels` stays top-level and covers both.
+- File: `~/.config/sdd/budget.json` (`$XDG_CONFIG_HOME/sdd/budget.json`). Missing = defaults. One block per provider:
+
+```jsonc
+{ "gemini-decisions": {"dailyUsd": 5, "monthlyUsd": 50, "allowUnpricedModels"?: false},
+  "openai-decisions": {"dailyUsd": 5, "monthlyUsd": 50},
+  "gemini":           {"dailyUsd": 5, "monthlyUsd": 50, "vision": {"dailyUsd": 15, "monthlyUsd": 150}} }   // legacy
+```
+
+- Built-in defaults: `gemini-decisions` and `openai-decisions` are $5 daily and $50 monthly each. A provider with no
+  configured limit and no built-in default is refused, never unlimited.
+- **Legacy `gemini` block.** `gemini-decisions` inherits, per field, the top-level `gemini` limits (and
+  `allowUnpricedModels`) when its own block doesn't set them. Legacy `gemini` decision-pool ledger lines (any `kind`
+  but `"vision"`) count toward its spend, so old and new callers share one budget. The `gemini.vision` pool is legacy
+  video-fusion spend from the removed `gemini` adapter; nothing in sdd bills it any more.
 - Windows: daily = rolling 24 h by ledger `ts`; monthly = calendar month in LOCAL time.
-- Spend (per pool) = sum of `usage.costUsd` over that pool's ledger lines with `adapter == "gemini"`. FAIL CLOSED: a line whose cost is
-  unknown (usage null, or `costUsd` null) is charged **$0.25** and counted in `unknownCostJobs`; a line whose usage
-  says `calls: 0` is free. Scripts always print a usage marker (with `calls: 0` when nothing was billed) so harmless
-  failures are recorded as $0. The scripts, the sdd `usage` tool and the governor all use this same rule and value.
-- Models without a known price are refused unless the budget file's gemini block sets `"allowUnpricedModels": true`.
-- Enforced in TWO places:
-  1. The gemini scripts check it before the first API call and refuse (`exit 1`, stderr
-     `gemini-…: budget exceeded: $X in 24h of $5 daily` etc.). This also covers ska/vana, which have no governor.
-     Per-job cap: min(request `maxCostUsd` (default 1.00), daily remaining, monthly remaining); unknown-cost calls
-     count $0.25 each toward it; it stops scheduling new items (and retries) once crossed. Residual race: N jobs that
-     start before the ledger records each other can together overshoot by up to ~N x the remaining budget.
-  2. The usage governor computes a `gemini` meter from the same ledger + budget file and its PreToolUse gate
-     blocks gemini dispatches only. A gemini STOP must NEVER make the governor's overall `decision` STOP
-     (that would block every tool in every session).
+- Spend per provider = sum of `usage.costUsd` over its ledger lines, plus any shared legacy lines. FAIL CLOSED: a line
+  whose cost is unknown (usage null, or `costUsd` null with `calls != 0`) is charged **$0.25** and counted in
+  `unknownCostJobs`; a line whose usage says `calls: 0` is free. The engine, the sdd `usage` tool, and the governor use
+  this same rule and value (`UNKNOWN_COST_CHARGE_USD`).
+- Fail-closed rules (`src/decisions/budget.ts`):
+  - an unreadable or malformed budget file → refuse (a missing file = defaults);
+  - an explicitly configured but malformed limit (negative, non-finite, wrong type) → refuse, never a looser fallback;
+  - an unreadable spend ledger → refuse (a missing ledger = $0);
+  - spend ≥ either limit → refuse;
+  - an estimate above the per-job cap, or an unknown estimate (unpriced model) without `allowUnpricedModels` → refuse.
+- Per-job cap: min(request `maxCostUsd` (default 1.00), daily remaining, monthly remaining). Unknown-cost calls count
+  $0.25 each toward it, and the batch stops scheduling new items (`stopped: "budget"`) once it would cross it.
+- Concurrent batches in one process hold their estimates against the shared budget until their ledger lines land.
+  Residual race: batches in SEPARATE processes that start before the ledger records each other can together overshoot
+  by up to ~N x the remaining budget.
+- Reading the budget without spending: a `decide` dry run returns `budget` (`limits`, `spend` with `usd24h`,
+  `usdMonth`, `jobs24h`, `unknownCostJobs24h`, and `capUsd`) for the provider it routed to.
 
 ## 5. Governor state.json addition
 
@@ -122,9 +158,10 @@ bun run <sdd>/src/cli/decide.ts [--timeout-ms N] [--model M] [--] <request.json>
              "gemini_vision": { …same fields, vision pool, daily_usd 15, monthly_usd 150… } }
 ```
 
-`meters.gemini` is the DECISION pool (unchanged field names, so older readers keep working); `meters.gemini_vision` is
-the vision pool. The gate picks the meter by what is being started: an sdd `dispatch` with `adapter: "gemini"` and
-`kind: "vision"`, or a Bash run of `gemini-vision.ts`, checks `gemini_vision`; any other gemini dispatch (missing kind =
-default) or a Bash run of `gemini-decide.ts` checks `gemini`. Neither pool's STOP ever blocks the other, or anything else.
+`meters.gemini` is the legacy decision pool and `meters.gemini_vision` the legacy vision pool, computed from
+`adapter == "gemini"` ledger lines. A gemini STOP must NEVER make the governor's overall `decision` STOP (that would
+block every tool in every session). Missing ledger = $0, RUN. Unreadable budget or ledger = that meter STOPs only.
 
-Missing ledger = $0, RUN. Unreadable budget/ledger = gemini meter STOP only.
+The governor does not yet read `gemini-decisions` or `openai-decisions` lines. Until it does, sdd's own fail-closed
+check (section 4) is the only gate on decision-provider spend. Adding meters for them is a governor-side change; define
+their field names here first.

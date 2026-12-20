@@ -10,11 +10,13 @@ description: >-
   poll-vs-block waits, harness
   gotchas, auth health checks, durable sessions and workflows on the sdd
   daemon, and recipes: quota-first routing, parallel writers in git worktrees,
-  and multi-vendor ensemble reviews ranked by agreement.
+  and multi-vendor ensemble reviews ranked by agreement, plus typed
+  decisions over a batch (decide on gemini-decision-2 or gpt-6-luna).
   Use when delegating a task to a CLI
   harness, getting a second opinion or ensemble review, generating an image,
   fanning out or racing implementations, or checking
-  a harness's quota or login.
+  a harness's quota or login, or ranking, filtering, or classifying many
+  items with probabilities.
   Not for: in-process Agent-tool subagents (use oberskills:agent), running a
   whole task as a multi-agent operation (use commander), or writing new MCP
   tools or adapters.
@@ -26,7 +28,8 @@ when_to_use: >-
   "how much codex quota is left", "how much agy quota is left", "is the harness
   logged in", "keep a conversation going with codex", "wait for the quota to
   reset and continue", "run this pipeline and wait for my approval", "start the
-  sdd daemon". Use before calling any sdd MCP tool.
+  sdd daemon", "rank these candidates", "classify these screenshots", "how much
+  decision budget is left". Use before calling any sdd MCP tool.
 ---
 
 # Subagent-driven development
@@ -126,6 +129,8 @@ What follows is orchestration discipline you must apply yourself — advice, not
 
 For the common cases there are two plugin subagents that run the codex procedure for you (quota gate, baseline, dispatch, independent verification): `sdd:codex-builder` for scoped implementation (flags out-of-scope edits, runs tests itself, leaves the diff uncommitted) and `sdd:codex-reviewer` for a second-opinion review (verifies each finding, labels it CONFIRMED / UNCONFIRMED, confirms the tree is unchanged). Prefer them over hand-rolling the same dispatch sequence. Definitions: `agents/codex-builder.md`, `agents/codex-reviewer.md`.
 
+Three more subagents cover the rest. `sdd:spend-watch` reports every meter in one read-only pass: Claude, codex, agy's four live windows, warm daemon `QuotaPool` state, and the `gemini-decisions` / `openai-decisions` budgets. `sdd:decision-judge` turns a judging task into one `decide` batch: it dry-runs it for cost, runs it, and returns a ranked list. `sdd:video-digest` turns a video URL into a fused digest. Definitions live in `agents/`.
+
 ## 4. Which adapter for which job
 
 | Job | Adapter |
@@ -142,6 +147,7 @@ For the common cases there are two plugin subagents that run the codex procedure
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
 | Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
+| Rank, filter, dedupe, or classify many items (text, JSON, images, audio, video, PDFs) with probabilities | `decide` (in-process; `gemini-decision-2` or `gpt-6-luna`), or the `sdd:decision-judge` subagent; see [Typed decisions](#typed-decisions-decide) |
 
 ### Task profiles: name the job shape, let the router pick the target
 
@@ -185,6 +191,23 @@ The video-pipeline adapters (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) wra
 
 Call `list_adapters` before dispatching to confirm the adapter's underlying CLI is actually on `PATH` (`binaryPresent`) — dispatching to an adapter whose binary is missing fails at spawn time, not at discovery time.
 
+### Typed decisions: `decide`
+
+`decide` is not a harness. It runs in the MCP server, returns when the batch is done (no job id, no `wait`), and bills a metered decision provider per input token.
+
+| Want | Call |
+|---|---|
+| Check cost and budget first | `decide(questions, items, dryRun:true)`; zero provider calls, returns `estimate` and `budget` |
+| Run the batch | `decide(questions, items)`, or `decide(requestPath)` when you need `maxCostUsd` or a large batch |
+| Pin a provider | `provider:"gemini"` (`gemini-decisions`, `gemini-decision-2`) or `provider:"openai"` (`openai-decisions`, `gpt-6-luna`) |
+| Survive a quota wall | `allowFallback:true`; unanswered items move to the other provider on its own budget |
+
+- **`auto` tries gemini, then openai.** It skips a provider with no key, a cooldown, a spent budget, or a missing modality. Audio, video, and pdf parts always go to `gemini-decisions`; openai reads text, json, and images only.
+- **An explicit provider is never swapped.** If it can't run, the call is refused with the reason. Don't retry the same batch on the other provider just to get around a budget.
+- **Paths stay inside the server's cwd.** `decide` takes no `cwd`. Media paths, `requestPath`, and `outputPath` resolve against the server's cwd and are refused outside it.
+- **Budgets are per provider.** `~/.config/sdd/budget.json` holds `gemini-decisions` and `openai-decisions` ($5 daily / $50 monthly by default), and `usage` does not show them. Read them from a dry run's `budget`, or ask `sdd:spend-watch`.
+- **Rank by the answer, never threshold it** (see §6).
+
 ### Presence ≠ usable: check before you rely
 
 `list_adapters`' `binaryPresent` is a `PATH` check only — it cannot see login or subscription state, so an installed-but-unauthenticated harness looks identical to a working one until dispatch fails. Before relying on a harness you have **not** already exercised this session, call `check_adapter(name)`. It runs a minimal live probe through the normal dispatch path — in a fresh throwaway temp dir when you name no `cwd`, so a permissive harness can't scribble on your working tree while being health-checked — and returns one of `ok | failed | timeout | present_unverified | missing`:
@@ -203,7 +226,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 6. Recipes: running it at full strength
 
-[`references/recipes.md`](references/recipes.md) turns the tools into four bigger moves. Read the recipe before running it; each one says what was measured and what is still a bet.
+[`references/recipes.md`](references/recipes.md) turns the tools into five bigger moves. Read the recipe before running it; each one says what was measured and what is still a bet.
 
 | Recipe | One line |
 |---|---|
@@ -211,8 +234,9 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 | **Parallel writers in worktrees** | One `git worktree` per writer, so implementations run in parallel or race each other; Claude reviews and merges |
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
 | **Durable sessions and workflows** | `sdd daemon start`, then `session` for multi-turn work that resumes the same harness (and waits out or hands off on a quota wall), or `workflow` for a multi-step run that sleeps, parks on quota, or waits for a human `signal` |
+| **Typed decisions over a batch** | One `decide` batch on `gemini-decision-2` or `gpt-6-luna`: typed questions, dry-run for cost, then rank the items by probability. `sdd:decision-judge` runs it end to end |
 
-Two decision-model rules hold everywhere: **rank by its probabilities, never threshold them** (calibration is unmeasured), and **never use it to judge whether a finding is true** (untested; the reviewer's own severity and agreement outrank it).
+Two decision-model rules hold everywhere: **rank by its probabilities, never threshold them** (`decide` reports `calibration: "native"`, but that calibration is unmeasured on your data), and **never use it to judge whether a finding is true** (untested; the reviewer's own severity and agreement outrank it).
 
 ## 7. Durable sessions and workflows: the sdd daemon
 
@@ -235,7 +259,7 @@ Everything above runs inside the MCP server: a job dies with it, and nothing wai
 - A failed durable turn may still have run. Check `session(action:"status")` before you resend it.
 
 **Workflows.**
-- Steps are `dispatch`, `session_turn`, `sleep`, and `wait_signal`. Each has a unique `key`.
+- Steps are `dispatch`, `session_turn`, `sleep`, and `wait_signal`. Each has a unique `key`. The `RunWorkflow` service also runs a `decide` step (one decision batch), but the MCP `workflow` tool does not accept it yet; see the [reference](../../docs/reference.md#durable-workflows-and-signals-workflow-tool-and-sdd-signal).
 - Later prompts can use `{{steps.<key>.summary}}` and `{{signals.<name>}}`.
 - A failed step stops the run unless it sets `continueOnError: true`.
 - `start` returns at once. Poll `status` (`running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`) rather than blocking.

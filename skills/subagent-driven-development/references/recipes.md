@@ -1,6 +1,6 @@
 # Recipes: running sdd at full strength
 
-Four recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
+Five recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
 
 ## Contents
 
@@ -10,6 +10,7 @@ Four recipes that combine the sdd tools into bigger moves. Each one stays honest
 | [2. Parallel writers in worktrees](#2-parallel-writers-in-worktrees) | Two or more implementation jobs, or a bake-off | One `git worktree` (or `isolation: "worktree"`) per writer, Claude merges |
 | [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
 | [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work, a quota wall worth waiting out, or a human approval gate | `session` / `workflow` on the Restate-backed sdd daemon |
+| [5. Typed decisions over a batch](#5-typed-decisions-over-a-batch) | Many items to rank, filter, dedupe, or classify | One `decide` batch, dry-run first, ranked by probability |
 
 ## 1. Quota-first routing
 
@@ -102,7 +103,9 @@ Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every dist
 1. **Agreement `k`, high to low.** Independent vendors converging on one line is the strongest signal this recipe has.
 2. **Reviewer severity, high to low** (the highest severity any reviewer gave).
 
-**Step 4: verify.** Read the code for the top clusters and mark each one confirmed or rejected.
+**Step 4 (optional, experimental): break ties with `decide`.** When many clusters tie on agreement and severity, a `score` question ("how much damage would this defect do if real? 1 = cosmetic, 5 = data loss") over the tied clusters gives an order within the tie. Use it only to order work. Never use it to decide whether a finding is true, and never let it outrank agreement or severity (recipe 5).
+
+**Step 5: verify.** Read the code for the top clusters and mark each one confirmed or rejected.
 
 ## 4. Durable sessions and workflows
 
@@ -157,3 +160,28 @@ Gotchas:
 - **readOnly agy still can't list files.** A `review` step routed to agy needs the diff in its prompt. Paste the diff, or pin that step's `adapter` to `codex` or `claude` (workflow steps take no `exclude`).
 - **One writer per tree.** The daemon doesn't serialize workflows or sessions that share a `cwd`. Give each writing workflow its own worktree (recipe 2).
 - **No daemon, no workflow.** With the daemon stopped, `workflow` returns `daemon_unavailable`, and `session` keeps only standalone `turn`. Start the daemon; don't rebuild the pipeline from bare `dispatch` calls.
+
+## 5. Typed decisions over a batch
+
+Some questions are a typed answer per item, not a review: "which of these 300 files touch auth?", "which screenshots show the error dialog?", "rank these 40 candidate fixes by how likely they address the bug". `decide` answers them in one in-process batch on a metered decision model: `gemini-decision-2` (`gemini-decisions`) or `gpt-6-luna` (`openai-decisions`), each about $0.10 per million input tokens. That is far cheaper than a harness job per item, and it spends no Claude or codex quota.
+
+**Step 1: write typed questions.** Use `boolean` for yes/no, `choice` to pick one label (at least two `options`), and `score` for a rating against one string `rubric`. Keep the instructions precise; they are the whole prompt.
+
+```
+decide(dryRun:true,
+  questions:[{ id:"auth", type:"boolean", instructions:"Does this file read, check, or issue credentials?" }],
+  items:[{ id:"src/lib/jobs.ts", parts:[{ type:"text", text:"<file text>" }] }, ...])
+```
+
+**Step 2: dry-run, then run.** The dry run makes zero provider calls and returns the routed provider, an `estimate` (`costUsd`, `inputTokens`, `problems`), and the provider's `budget`. If the estimate is worth it, re-run without `dryRun`. For a big batch, or to cap spend with `maxCostUsd`, write the request JSON to a file inside the cwd and pass `requestPath`. Add `outputPath` to get the full results as a file.
+
+**Step 3: rank.** Sort `boolean` by `probability`, `choice` by the target label's entry in `probabilities`, and `score` by `expectedScore`. Treat close values as ties. Don't cut at a fixed probability: `calibration: "native"` means the probabilities come from the model's own distribution, not that anyone measured them on your items.
+
+Gotchas:
+
+- **Media decides the provider.** Images work on both providers. Audio, video, and pdf parts only run on `gemini-decisions`, and `auto` routes them there. Pinning `provider:"openai"` with such parts is refused.
+- **Paths stay inside the server's cwd.** `decide` takes no `cwd`, so download remote media into the project first. A YouTube URL is not a media part.
+- **A refusal is a real answer.** No key, a cooldown, or a spent budget refuses the call with the reason, and `skipped` names every provider passed over. `allowFallback:true` only helps with a quota or rate-limit wall mid-run. It moves the rest of the items to the other provider on that provider's own budget.
+- **Check the budget before a big batch.** `usage` does not show decision budgets. Read `budget` from a dry run, or ask the `sdd:spend-watch` subagent.
+- **Let the subagent do it.** `sdd:decision-judge` runs this whole recipe from a plain-language task and returns the ranked list.
+- **In a workflow.** The `RunWorkflow` service runs a `decide` step (so the batch is journaled and never billed twice), but the MCP `workflow` tool does not accept that step yet. From MCP, run `decide` between `workflow` calls instead.

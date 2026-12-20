@@ -56,7 +56,40 @@ They differ along two axes:
 - **Provider / model.** Each speaks to a different vendor's model, so their blind spots and strengths differ — the reason an ensemble is worth more than one call repeated.
 - **Auth style.** `grok` / `kimi` / `qwen` / `mistral` are **API-key-auth** (a single env var), while `codex` uses **its own login flow** (an account/subscription). This matters for fan-out: an env-key harness fails instantly at spawn if the key is unset, whereas a login-flow harness fails only if the session isn't active.
 
+`claude` emits the same `VERDICT:` + `## Findings` contract, so its findings merge with the roster's. It runs on the Claude plan rather than a per-token key, which is why `ensemble(profile:"review")` includes it and the metered roster stays opt-in.
+
 `agy` can also serve as a second opinion, but it is not part of this contract-sharing roster — its output contract is the `AGY_RESULT:` marker, not `VERDICT:`/`## Findings`.
+
+## Media inputs (modalities)
+
+`dispatch` takes `images[]`, `audio[]`, and `video[]` file paths. Each capability declares what it reads as `modalities` (`image`, `pdf`, `audio`, `video`), and `list_adapters` shows them. The check runs against the resolved **kind**, not the harness:
+
+| Adapter / kind | Reads | Notes |
+|---|---|---|
+| `claude` | `image`, `pdf` | `images[]` are listed in the prompt and their parent dirs added with `--add-dir` |
+| `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
+| `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own file reads, including under `readOnly` |
+| `agy` `image` / `vision`, `grok` | none | Refused with `unsupported_modality` |
+| `whisper`, `shazam` | `audio` | Exactly one file, used in place of the prompt-as-path |
+| `ffmpeg-frames` | `video` | Exactly one file, used in place of the prompt-as-path |
+
+Routing (`adapter:"auto"`, `fallback`) skips a target that can't read the media. Naming one explicitly fails with `unsupported_modality`, and its `supporting` list says where to go instead. Media is never silently dropped. Full rules: [`docs/reference.md`](../../../docs/reference.md#input-modalities-adaptermodalities).
+
+## Sessions (multi-turn resume)
+
+Three harnesses resume their own vendor session, which is what the `session` tool and `session_turn` workflow steps use. Every other adapter is refused (`unsupported_session`).
+
+| Harness | How a later turn resumes | Limits |
+|---|---|---|
+| `claude` | `--resume <id>`; a fixed new id via `--session-id`; `--fork-session` to branch | Setting both a new id and a resume id needs `forkSession` |
+| `codex` | `codex exec resume <id>` (JSONL output carries the thread id) | Sandbox is passed as `-c sandbox_mode=…` on resume |
+| `agy` (`default` kind) | `--conversation <id>` with `--output-format json` (verified agy 1.6.1) | agy picks the id itself: `sessionId` and `forkSession` are refused. `image`/`vision` stay stateless |
+
+One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without the daemon, `session(action:"turn")` still resumes in-process (`mode: "standalone"`), but its state dies with the server.
+
+## agy quota (`agy usage`)
+
+`usage(adapter:"agy")` runs `agy usage` (no model call, zero tokens; verified agy 1.6.1) and reports four windows: `gemini-5h` and `gemini-weekly` for Gemini models, and `third-party-5h` and `third-party-weekly` for agy's Claude and GPT models. Read the window that matches the model you plan to send, because a full third-party window doesn't stop Gemini work. An unparsed reading is an error, never `0%`. With the sdd daemon running, its `QuotaPool` polls the same four windows every 3 min and `gate` reads that warm snapshot. When the wall arrives anyway, the job fails fast with `agy: QUOTA_EXHAUSTED scope=<third-party|individual> resets_in=<time>`.
 
 ## Auth is not presence
 
@@ -84,7 +117,7 @@ A job's terminal state is decided by exit code **and** the adapter's `parseResul
 
 | Harness(es) | Required output contract |
 |---|---|
-| `codex`, `grok`, `kimi`, `qwen`, `mistral` | A `VERDICT:` line **plus** a `## Findings` section. Missing either → `failed`. |
+| `claude`, `codex`, `grok`, `kimi`, `qwen`, `mistral` | A `VERDICT:` line **plus** a `## Findings` section (`src/lib/review-contract.ts`). Missing either → `failed`. `claude` checks the same markers inside its JSON envelope's `result` on a stateful turn. |
 | `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: stopped with no verdict: it auto-denied a tool needing the "<permission>" permission`, `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), and `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
 | `agy` `kind:"image"` | `AGY_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. A marker with no file on disk → `failed`. |
 | `codex` `kind:"image"` | `CODEX_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. Same shared contract (`src/lib/image-contract.ts`), same on-disk proof. |

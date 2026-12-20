@@ -4,6 +4,8 @@
 
 MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs (`claude`, `codex`, `agy`, media tools) with contract-checked results, quota routing, and optional git worktree isolation.
 
+Route by task profile (`fast`, `review`, `code`, …), attach images, audio, and video, ask metered decision models (`gemini-decision-2`, `gpt-6-luna`) typed questions with `decide`, and run durable sessions and workflows on an optional Restate daemon.
+
 Runs standalone as a Claude Code / AGY plugin, from scripts via the `sdd` CLI, or underneath [Omni Floor](https://github.com/ryanthedev/floor) at the software-factory layer.
 
 ## Install

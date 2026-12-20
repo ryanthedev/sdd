@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 16 MCP tools, 11 adapters, billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
+Detailed reference for `sdd`'s 16 MCP tools, 11 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
 
 ## Why not a shell one-liner?
 
@@ -72,10 +72,10 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 | `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/jobs.jsonl` |
 | `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`) |
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
-| `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend |
+| `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend for harness adapters. Decision-provider budgets are not listed here; read them from a `decide` dry run's `budget` |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
 | `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `readOnly`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`) |
-| `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath` (inside the cwd); optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}` |
+| `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath` (inside the cwd); optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}`; a dry run also returns `estimate` and `budget`. See [Decision providers](#decision-providers-decide) |
 | `workflow` | Durable multi-step run on the daemon (`action: start \| status \| signal`, `runId`, `steps` of `dispatch`/`session_turn`/`sleep`/`wait_signal`, `signalName` + `payload`). Daemon stopped: every action returns `daemon_unavailable` (`sdd daemon is not running — run sdd daemon start`) |
 
 ### Quota, cooldowns, and pacing
@@ -224,6 +224,29 @@ Spending prepaid plan quota that resets tonight is a very different choice from 
 
 Per-CLI flags, capabilities, and gotchas live in [`skills/subagent-driven-development/references/harnesses.md`](../skills/subagent-driven-development/references/harnesses.md), while orchestration rules and recipes live in [`skills/subagent-driven-development/SKILL.md`](../skills/subagent-driven-development/SKILL.md).
 
+## Decision providers (`decide`)
+
+`decide` asks a metered decision model typed questions about a batch of items and returns probabilities, not prose. It runs in the MCP server process through `runDecisionBatch` (`src/decisions/`): no child process, no `JobStore`, and no job id. The same engine backs the `sdd decide` CLI and the `RunWorkflow` `decide` step.
+
+| Provider | Alias (`provider`) | Model | Parts it reads | Key (env, else `~/.config/sdd/.env`) |
+|---|---|---|---|---|
+| `gemini-decisions` | `gemini` | `gemini-decision-2` (Gemini Decisions API) | text, json, image, audio, video, pdf | `GEMINI_API_KEY` |
+| `openai-decisions` | `openai` | `gpt-6-luna` (OpenAI logprobs) | text, json, image | `OPENAI_API_KEY` |
+
+Both list at $0.10 per million input tokens (openai cached input $0.01), with no output charge.
+
+- **Questions.** `boolean` returns `probability` (P(true)) and `answer`. `choice` (at least two `options`) returns `choice` and per-label `probabilities`. `score` (one string `rubric`) returns `expectedScore` and per-score `probabilities`. Legacy `noul`/`predicate` read as `boolean` and `state` as `choice`.
+- **Items.** Each item has an `id` and a `parts` list: `text`, `json`, or `image`/`audio`/`video`/`pdf` with a local `path`, an https `uri`, or base64 `data`. Local paths must stay inside the server's cwd.
+- **Routing.** `provider: "auto"` (the default) tries `gemini-decisions`, then `openai-decisions`. It skips a provider that lacks a part's modality, doesn't serve the requested model, has no key, is cooling down, or fails its budget check. Items with audio, video, or pdf parts are pinned to `gemini-decisions`. An explicit provider is never replaced: if it can't run, the call is refused with the reason, and `skipped` lists every provider passed over.
+- **Fallback.** `allowFallback: true` moves unanswered items to the next compatible provider when one hits a quota or rate-limit wall. That provider runs its own default model against its own budget. Without it, the batch stops (`stopped: "circuit"`).
+- **Cost check first.** `dryRun: true` validates the request and returns the routed `provider`/`model`, an `estimate` (`items`, `calls`, `inputTokens`, `costUsd`, `problems`), and the provider's `budget` (`limits`, `spend`, `capUsd`), with zero provider calls.
+- **Budgets.** Each provider has its own fail-closed daily and monthly budget in `~/.config/sdd/budget.json` (`gemini-decisions`, `openai-decisions`; $5/$50 by default), and the request's `maxCostUsd` (default $1.00) caps one batch. `gemini-decisions` inherits the legacy `gemini` block's limits. Every batch writes a sanitized ledger line per provider used (counts and cost only). The full contract is in [`docs/usage-contract.md`](usage-contract.md).
+- **Calibration.** Results report `calibration: "native"`: probabilities come from the model's own distribution. That calibration has not been measured on your data, so rank by the probabilities and don't threshold them.
+
+`maxCostUsd` lives in the request, not in the tool args. To set it, pass a `requestPath` file instead of inline `questions` + `items`.
+
+The `sdd:decision-judge` subagent wraps the whole loop: build the batch, dry-run it, run it, and return a ranked list.
+
 ## Durable daemon (Restate)
 
 `dispatch`, `ensemble`, `wait`, and the rest of the job tools run in the MCP server process: a job lives as long as that process does. The optional **sdd daemon** adds work that must outlive it: multi-turn sessions, multi-step workflows that sleep or wait for a human, and quota waits that last hours. It is built on [Restate](https://restate.dev) durable execution and lives in `src/daemon/`.
@@ -243,7 +266,7 @@ The worker serves four Restate services:
 |---|---|---|
 | `QuotaPool` | Virtual object, keyed by adapter | Warm account-limits snapshot, cooldown, and 24 h route commits for one harness. A self-scheduling poll loop re-probes every 3 min (backoff on probe failures). `sdd daemon start` bootstraps polling for `claude`, `codex`, and `agy` |
 | `Session` | Virtual object, keyed by session id | One multi-turn conversation: turns, current adapter, vendor session id, cwd, profile. Single-flight: one turn at a time per session |
-| `RunWorkflow` | Workflow, keyed by run id | One ordered multi-step run (`dispatch`, `session_turn`, `sleep`, `wait_signal`) with live status and named signals |
+| `RunWorkflow` | Workflow, keyed by run id | One ordered multi-step run (`dispatch`, `session_turn`, `sleep`, `wait_signal`, `decide`) with live status and named signals |
 | `HarnessService` | Stateless service | Durable one-shot `dispatch` (with `onQuota` recovery), concurrent `ensemble`, and `route`, which reads every candidate's warm `QuotaPool` state through its shared (non-blocking) handler |
 
 Every side effect inside a service (spawning a harness, probing limits, recording a cooldown or route commit) runs in a journaled `ctx.run` step, so a replay never re-runs a finished harness. Time comes from the journaled clock; durable waits use `ctx.sleep` and durable promises, so a quota park or a `wait_signal` survives a daemon restart. The harness itself still runs through the same `JobStore` as `dispatch`, with the same argv barricade, env allowlist, contract-marker check, and ledger line.
@@ -309,6 +332,8 @@ A workflow is an ordered list of steps that runs on `RunWorkflow` and survives r
 
 Prompts may reference `{{steps.<key>.summary}}` (an earlier step's summary) and `{{signals.<name>}}` (a signal payload). A failed step stops the run unless it sets `continueOnError: true`. `workflow(action:"status", runId)` returns `status` (`pending`, `running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`), `currentStep`, `completedSteps`, `waitingFor`, per-step `outputs`, and `error`. `workflow(action:"signal", runId, signalName, payload)` resolves a waiting step.
 
+**`decide` steps (RunWorkflow only).** The `RunWorkflow` service also runs a `decide` step: `{ key, kind: "decide", questions, items, provider?, model?, maxCostUsd?, concurrency?, cwd?, allowFallback?, continueOnError? }`. It runs one decision batch inside a journaled `ctx.run`, so a replay never bills twice. Text parts may use `{{steps.<key>.summary}}` and `{{signals.<name>}}`. The step takes the normalized shape: choice `options` are `{label, description}` objects and media parts carry `source: {kind: "path" | "uri" | "data", ...}`. It is `done` only when every item succeeds and the batch did not stop early. Otherwise it is `failed`, with the partial results kept in `outputs[<key>].decision`. The MCP `workflow` tool's step schema does not accept `kind: "decide"` yet, so submit such a run through the daemon client (`submitRun` in `src/daemon/client.ts`).
+
 There is no in-process fallback: with the daemon stopped, every `workflow` action returns `daemon_unavailable`. A workflow exists to survive restarts, and an in-memory one would not.
 
 ```bash
@@ -326,14 +351,15 @@ When the daemon is up, the `gate` tool (and `sdd gate`/`sdd route`) reads each a
 
 Three skills ship under `skills/`. `subagent-driven-development` carries the orchestration doctrine, concurrency rules, CLI gotchas, and recipes (quota-first routing, parallel worktree writers, ranked ensemble reviews). `video-ingest` wires `yt-dlp`, `whisper`, `ffmpeg-frames`, optional `shazam`, and `agy` vision fusion behind a preflight gate. And `commander` turns your agent into a proxy lead that charters 3 to 5 disjoint tracks across interactive panes (`herdr-core` `hc` or Omni Loops `omni`), host subagents, and `sdd` jobs, then verifies and merges the result.
 
-Four ready-made Claude Code subagents ship in `agents/`:
+Five ready-made Claude Code subagents ship in `agents/`:
 
 | Agent | Purpose |
 |---|---|
 | `sdd:codex-builder` | Checks `codex` quota, runs a scoped build, independently diffs against baseline, flags out-of-scope edits, and runs tests |
 | `sdd:codex-reviewer` | Runs a second-opinion `codex` review, confirms the tree stayed clean, and labels every finding `CONFIRMED` or `UNCONFIRMED` |
 | `sdd:video-digest` | Turns a video URL into a fused transcript-plus-visuals digest |
-| `sdd:spend-watch` | Summarizes Claude, `codex`, and active cooldown status in one pass |
+| `sdd:spend-watch` | Summarizes Claude, `codex`, and live `agy` windows (`gemini-5h`, `gemini-weekly`, `third-party-5h`, `third-party-weekly`), warm daemon `QuotaPool` state, per-provider decision budgets (`gemini-decisions`, `openai-decisions`), and active cooldowns in one pass |
+| `sdd:decision-judge` | Ranks, filters, or classifies a batch of items with `decide`: dry-runs the batch to check cost, routes across `gemini-decision-2` and `gpt-6-luna`, and returns a ranked list (never thresholds) |
 
 Both `codex-*` subagents require a git repo as `cwd`.
 
@@ -355,9 +381,12 @@ bun run sdd daemon start          # or: daemon stop | status | install | uninsta
 bun run sdd session turn <sessionId> "<prompt>" --profile review --on-quota wait
 bun run sdd workflow status <runId>
 bun run sdd signal <runId> <signalName> '{"ok":true}'
+bun run sdd decide --dry-run request.json   # then: sdd decide [--provider auto|gemini|openai] request.json results.json
 ```
 
 The daemon, session, workflow, and signal commands are covered in [Durable daemon (Restate)](#durable-daemon-restate).
+
+`sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]` runs one decision batch in-process (same engine, budget, and ledger as the `decide` tool; see [Decision providers](#decision-providers-decide)). The request file and any local media must sit inside the cwd. Results default to `decisions-<jobId>.json`. stdout is the results path, or the full outcome with `--json`. It exits `0` when done, `1` when the batch failed, was refused by the budget, stopped, or timed out, and `2` on a usage error (nothing called). Exit codes are detailed in [`docs/usage-contract.md`](usage-contract.md#3a-sdd-decide-command).
 
 Profile and routing flags on `sdd gate` and `sdd route`:
 
