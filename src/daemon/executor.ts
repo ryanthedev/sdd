@@ -19,7 +19,7 @@
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.ts";
-import { activeCooldown, parseResetDurationMs, recordCooldown } from "../lib/cooldown.ts";
+import { activeCooldown, clearCooldown, parseResetDurationMs, recordCooldown } from "../lib/cooldown.ts";
 import { appendQuotaSample, appendRouteSelection } from "../lib/credit-policy.ts";
 import { readAdapterLimits } from "../lib/limits.ts";
 import { agyModelPinsEffort, type ProfileTarget, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
@@ -56,6 +56,8 @@ export interface DaemonExecutor {
   route(req: RouteRequest): Promise<RouteDecision>;
   /** Persist a quota cooldown and return the effective (longest active) deadline. */
   recordCooldown(adapter: string, reason: string, durationMs?: number): Promise<CooldownRecord>;
+  /** Drop one adapter's persisted cooldown so later probes no longer report it. */
+  clearCooldown?(adapter: string): Promise<void>;
   /** Append a committed route selection (call only after a successful spawn). */
   recordRouteCommit(commit: RouteCommit): Promise<void>;
   /** Discovered harnesses as JSON summaries. */
@@ -269,12 +271,16 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       return { adapter: adapterName, untilMs: active.untilMs, reason: active.reason };
     },
 
+    async clearCooldown(adapterName) {
+      clearCooldown(adapterName, rt.cooldownPath, now());
+    },
+
     async recordRouteCommit(commit) {
       const target: ProfileTarget = { adapter: commit.target.adapter };
       if (commit.target.model !== undefined) target.model = commit.target.model;
       if (commit.target.effort !== undefined) target.effort = commit.target.effort;
       if (commit.target.kind !== undefined) target.kind = commit.target.kind;
-      appendRouteSelection({ profile: commit.profile, target }, rt.routeHistoryPath, now());
+      appendRouteSelection({ profile: commit.profile, target }, rt.routeHistoryPath, commit.atMs ?? now());
     },
 
     async listAdapters() {

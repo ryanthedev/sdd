@@ -89,6 +89,9 @@ interface MockExec extends DaemonExecutor {
   probes: string[];
   cooldowns: { adapter: string; reason: string; durationMs: number | undefined }[];
   commits: RouteCommit[];
+  clears: string[];
+  /** Persisted per-adapter cooldown deadlines, reported by probeLimits like the real store. */
+  active: Map<string, number>;
   probeQueue: QuotaPoolState[];
   cooldownReply?: (adapter: string, reason: string, durationMs: number | undefined) => CooldownRecord;
 }
@@ -98,10 +101,18 @@ function mockExec(clock: { ms: number }): MockExec {
     probes: [],
     cooldowns: [],
     commits: [],
+    clears: [],
+    active: new Map(),
     probeQueue: [],
     async probeLimits(adapter) {
       exec.probes.push(adapter);
-      return exec.probeQueue.shift() ?? poolState(adapter, { probedAtMs: clock.ms });
+      const queued = exec.probeQueue.shift();
+      if (queued) return queued;
+      const until = exec.active.get(adapter);
+      if (until !== undefined && until > clock.ms) {
+        return poolState(adapter, { probedAtMs: clock.ms, healthy: false, cooldownUntilMs: until, reason: "cooldown" });
+      }
+      return poolState(adapter, { probedAtMs: clock.ms });
     },
     async executeHarness() {
       throw new Error("executeHarness not used by QuotaPool");
@@ -112,7 +123,14 @@ function mockExec(clock: { ms: number }): MockExec {
     async recordCooldown(adapter, reason, durationMs) {
       exec.cooldowns.push({ adapter, reason, durationMs });
       if (exec.cooldownReply) return exec.cooldownReply(adapter, reason, durationMs);
-      return { adapter, reason, untilMs: clock.ms + (durationMs ?? 300_000) };
+      // Returns the requested deadline as-is so the object's own longest-wins logic is exercised.
+      const untilMs = clock.ms + (durationMs ?? 300_000);
+      exec.active.set(adapter, Math.max(exec.active.get(adapter) ?? 0, untilMs));
+      return { adapter, reason, untilMs };
+    },
+    async clearCooldown(adapter) {
+      exec.clears.push(adapter);
+      exec.active.delete(adapter);
     },
     async recordRouteCommit(commit) {
       exec.commits.push(commit);
@@ -175,6 +193,11 @@ describe("pure helpers", () => {
     const now = T0;
     const out = pruneRouteCommits([now - 10, now - ROUTE_COMMIT_WINDOW_MS, now - ROUTE_COMMIT_WINDOW_MS + 1, now - 5], now);
     expect(out).toEqual([now - ROUTE_COMMIT_WINDOW_MS + 1, now - 10, now - 5]);
+  });
+
+  test("pruneRouteCommits drops timestamps after nowMs (upper bound inclusive)", () => {
+    const now = T0;
+    expect(pruneRouteCommits([now + 1, now, now - 1, now + ROUTE_COMMIT_WINDOW_MS], now)).toEqual([now - 1, now]);
   });
 
   test("longerCooldown keeps the later active deadline; an expired one never wins", () => {
@@ -290,6 +313,16 @@ describe("startPolling / pollTick / stopPolling", () => {
     expect(st.lastRefreshedAt).toBe(T0 + 60_000);
     expect(st.nextPollAtMs).toBe(T0 + 120_000);
     expect(ctx.sent.at(-1)).toEqual({ req: { generation: 1 }, delayMs: 60_000 });
+  });
+
+  test("pollTick reads the journaled clock once and reuses it for nextPollAtMs", async () => {
+    const { ctx, h } = setup();
+    await h.startPolling(ctx, { intervalMs: 60_000 });
+    ctx.clock.ms = T0 + 60_000;
+    const before = ctx.dateCalls;
+    const st = await h.pollTick(ctx, { generation: 1 });
+    expect(ctx.dateCalls - before).toBe(1);
+    expect(st.nextPollAtMs).toBe((st.lastRefreshedAt ?? 0) + 60_000);
   });
 
   test("consecutive probe failures back off exponentially, success resets the cadence", async () => {
@@ -425,6 +458,34 @@ describe("recordCooldown / clearCooldown", () => {
     expect(st.snapshot).toEqual(before?.snapshot ?? null);
     expect(stored(ctx)?.cooldown).toBeNull();
   });
+
+  test("clearCooldown clears the persisted cooldown via ctx.run so a later refresh observes it", async () => {
+    const { ctx, exec, h } = setup();
+    await h.recordCooldown(ctx, { untilMs: T0 + 600_000, reason: "q" });
+    const blocked = await h.refresh(ctx);
+    expect(blocked.snapshot?.healthy).toBe(false);
+    expect(blocked.snapshot?.cooldownUntilMs).toBe(T0 + 600_000);
+
+    ctx.runs.length = 0;
+    await h.clearCooldown(ctx);
+    expect(ctx.runs).toEqual(["clear-cooldown"]);
+    expect(exec.clears).toEqual(["codex"]);
+
+    const after = await h.refresh(ctx);
+    expect(after.snapshot?.healthy).toBe(true);
+    expect(after.snapshot?.cooldownUntilMs).toBeNull();
+    expect(after.cooldown).toBeNull();
+  });
+
+  test("clearCooldown still clears state when the executor has no clearCooldown", async () => {
+    const { ctx, exec } = setup();
+    const { clearCooldown: _omit, ...bare } = exec;
+    const h = createQuotaPoolHandlers(bare);
+    await h.recordCooldown(ctx, { untilMs: T0 + 60_000, reason: "q" });
+    const st = await h.clearCooldown(ctx);
+    expect(ctx.runs).toContain("clear-cooldown");
+    expect(st.cooldown).toBeNull();
+  });
 });
 
 // ── route commits ───────────────────────────────────────────────────────────
@@ -434,15 +495,32 @@ describe("recordRouteCommit", () => {
     const { ctx, exec, h } = setup("agy");
     const st = await h.recordRouteCommit(ctx);
     expect(ctx.runs).toEqual(["record-route-commit"]);
-    expect(exec.commits).toEqual([{ profile: "default", target: { adapter: "agy" } }]);
+    expect(exec.commits).toEqual([{ profile: "default", target: { adapter: "agy" }, atMs: T0 }]);
     expect(st.routeCommits).toEqual([T0]);
   });
 
   test("honors atMs and profile", async () => {
     const { ctx, exec, h } = setup();
     const st = await h.recordRouteCommit(ctx, { atMs: T0 - 500, profile: "review" });
-    expect(exec.commits).toEqual([{ profile: "review", target: { adapter: "codex" } }]);
+    expect(exec.commits).toEqual([{ profile: "review", target: { adapter: "codex" }, atMs: T0 - 500 }]);
     expect(st.routeCommits).toEqual([T0 - 500]);
+  });
+
+  test("state and durable history record the same effective timestamp", async () => {
+    const { ctx, exec, h } = setup();
+    await h.recordRouteCommit(ctx);
+    ctx.clock.ms = T0 + 1_000;
+    const st = await h.recordRouteCommit(ctx, { atMs: T0 + 400 });
+    expect(exec.commits.map((c) => c.atMs)).toEqual(st.routeCommits);
+  });
+
+  test("atMs equal to now is accepted; a future atMs is refused terminally, persisting nothing", async () => {
+    const { ctx, exec, h } = setup();
+    await expect(h.recordRouteCommit(ctx, { atMs: T0 + 1 })).rejects.toBeInstanceOf(TerminalError);
+    expect(exec.commits).toEqual([]);
+    expect(stored(ctx)).toBeNull();
+    const st = await h.recordRouteCommit(ctx, { atMs: T0 });
+    expect(st.routeCommits).toEqual([T0]);
   });
 
   test("prunes the array to the rolling 24h window", async () => {

@@ -370,6 +370,34 @@ describe("createRuntimeExecutor", () => {
     expect(pool.cooldownUntilMs).toBe(first.untilMs);
   });
 
+  test("clearCooldown drops only that adapter's cooldown; a later probe sees it cleared", async () => {
+    const cooldownPath = join(freshDir("sdd-daemon-cd-"), "cooldowns.json");
+    const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER }, { cooldownPath });
+    const t = 1_000_000;
+    const ex = createRuntimeExecutor(rt, { now: () => t });
+    await ex.recordCooldown("dx-ok", "resets in 10m");
+    await ex.recordCooldown("dx-other", "resets in 10m");
+    expect((await ex.probeLimits("dx-ok")).healthy).toBe(false);
+    if (!ex.clearCooldown) throw new Error("runtime executor must implement clearCooldown");
+    await ex.clearCooldown("dx-ok");
+    const pool = await ex.probeLimits("dx-ok");
+    expect(pool.healthy).toBe(true);
+    expect(pool.cooldownUntilMs).toBeNull();
+    const disk = JSON.parse(readFileSync(cooldownPath, "utf8"));
+    expect(disk["dx-ok"]).toBeUndefined();
+    expect(disk["dx-other"].untilMs).toBe(t + 600_000);
+    expect(activeCooldown("dx-other", cooldownPath, t)?.untilMs).toBe(t + 600_000);
+  });
+
+  test("recordRouteCommit uses commit.atMs when given", async () => {
+    const routeHistoryPath = join(freshDir("sdd-daemon-rh-"), "route-history.jsonl");
+    const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER }, { routeHistoryPath });
+    const ex = createRuntimeExecutor(rt, { now: () => 9_000_000 });
+    await ex.recordRouteCommit({ profile: "code", target: { adapter: "dx-ok" }, atMs: 7_000_000 });
+    const entry = JSON.parse(readFileSync(routeHistoryPath, "utf8").trim());
+    expect(entry.t).toBe(7000);
+  });
+
   test("recordRouteCommit appends exactly the committed target", async () => {
     const routeHistoryPath = join(freshDir("sdd-daemon-rh-"), "route-history.jsonl");
     const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER }, { routeHistoryPath });

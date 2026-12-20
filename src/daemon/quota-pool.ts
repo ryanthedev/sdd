@@ -14,11 +14,9 @@
  * that port, which is what lets the tests drive every handler with a
  * lightweight mock and no restate-server.
  *
- * Known limit: `clearCooldown` clears this object's recorded cooldown only. The
- * `DaemonExecutor` port has no per-adapter cooldown delete (and the shared
- * `cooldowns.json` store only supports wiping every adapter), so a cooldown
- * persisted by `recordCooldown` stays in the shared store until it expires and
- * the next `refresh` still reports it in `snapshot.cooldownUntilMs`.
+ * `clearCooldown` drops both this object's recorded cooldown and (through the
+ * executor's optional `clearCooldown`) the persisted per-adapter entry, so the
+ * next `refresh` no longer reports it.
  */
 import { handlers, object, rpc, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
 import type { DaemonExecutor } from "./executor.ts";
@@ -108,10 +106,10 @@ export function pollDelayMs(intervalMs: number, consecutiveFailures: number): nu
   return Math.min(base * 2 ** exponent, Math.max(MAX_POLL_BACKOFF_MS, base));
 }
 
-/** Keep timestamps inside (nowMs - window, +inf), ascending. Pure. */
+/** Keep timestamps inside (nowMs - window, nowMs], ascending. Pure. */
 export function pruneRouteCommits(commits: readonly number[], nowMs: number, windowMs: number = ROUTE_COMMIT_WINDOW_MS): number[] {
   const floor = nowMs - windowMs;
-  return commits.filter((t) => Number.isFinite(t) && t > floor).sort((a, b) => a - b);
+  return commits.filter((t) => Number.isFinite(t) && t > floor && t <= nowMs).sort((a, b) => a - b);
 }
 
 /** The cooldown with the later deadline; an expired one never wins. Pure. */
@@ -225,7 +223,8 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
       if (!state.pollingActive || generation !== state.pollGeneration) return state;
       const probed = await probeInto(ctx, exec, state);
       const delay = pollDelayMs(probed.pollIntervalMs, probed.consecutiveFailures);
-      const now = await ctx.date.now();
+      // probeInto already journaled the clock as lastRefreshedAt; reuse it.
+      const now = probed.lastRefreshedAt ?? (await ctx.date.now());
       const next: QuotaPoolObjectState = { ...probed, nextPollAtMs: now + delay };
       ctx.set(STATE_KEY, next);
       ctx.sendPollTick({ generation: state.pollGeneration }, delay);
@@ -253,6 +252,9 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
 
     async clearCooldown(ctx) {
       const state = await loadState(ctx);
+      await ctx.run("clear-cooldown", async () => {
+        await exec.clearCooldown?.(ctx.key);
+      });
       const next: QuotaPoolObjectState = { ...state, cooldown: null };
       ctx.set(STATE_KEY, next);
       return next;
@@ -266,10 +268,16 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
       const profile = req?.profile ?? "default";
       const state = await loadState(ctx);
       const now = await ctx.date.now();
-      await ctx.run("record-route-commit", () => exec.recordRouteCommit({ profile, target: { adapter: ctx.key } }));
+      // A future commit would sit outside the (now - 24h, now] window and skew pacing.
+      if (atMs !== undefined && atMs > now) throw new TerminalError(`atMs ${atMs} is in the future (now ${now})`);
+      const effectiveAtMs = atMs ?? now;
+      // State and durable route history record the SAME timestamp.
+      await ctx.run("record-route-commit", () =>
+        exec.recordRouteCommit({ profile, target: { adapter: ctx.key }, atMs: effectiveAtMs }),
+      );
       const next: QuotaPoolObjectState = {
         ...state,
-        routeCommits: pruneRouteCommits([...state.routeCommits, atMs ?? now], now),
+        routeCommits: pruneRouteCommits([...state.routeCommits, effectiveAtMs], now),
       };
       ctx.set(STATE_KEY, next);
       return next;

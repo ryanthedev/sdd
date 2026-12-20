@@ -183,3 +183,18 @@ export function clearCooldowns(storePath?: string): void {
     writeDiskMap(storePath, {});
   });
 }
+
+/**
+ * Clear ONE adapter's cooldown (in-memory and, when `storePath` is given, on
+ * disk under the store lock), leaving every other adapter's deadline intact.
+ */
+export function clearCooldown(adapter: string, storePath?: string, nowMs: number = Date.now()): void {
+  memCooldowns.delete(adapter);
+  if (!storePath) return;
+  withFileLock(storePath, () => {
+    const disk = readDiskMap(storePath, nowMs);
+    if (!(adapter in disk)) return;
+    delete disk[adapter];
+    writeDiskMap(storePath, disk);
+  });
+}

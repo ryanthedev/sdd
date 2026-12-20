@@ -182,6 +182,8 @@ export interface RouteDecision {
 export interface RouteCommit {
   profile: string;
   target: RouteTarget;
+  /** When the selection was committed (epoch ms). Defaults to the executor's clock. */
+  atMs?: number;
 }
 
 /** JSON summary of one discovered harness. */
