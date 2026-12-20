@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSddHttpClient } from "../src/client.ts";
 import { DEFAULT_DAEMON_CONFIG } from "../src/daemon/types.ts";
-import { createHttpApiHandler, type HealthResponse } from "../src/daemon/http-api.ts";
+import { createHttpApiHandler, HTTP_METHODS, type HealthResponse } from "../src/daemon/http-api.ts";
 import { createRuntime } from "../src/tools/runtime.ts";
 
 const root = join(import.meta.dir, "..");
@@ -40,10 +40,10 @@ async function liveEndpoints(): Promise<HealthResponse["endpoints"]> {
   return body.endpoints;
 }
 
-function isHealth(v: unknown): v is HealthResponse {
+function isHealth(v: unknown): v is Pick<HealthResponse, "endpoints"> {
   if (typeof v !== "object" || v === null || !("endpoints" in v) || !Array.isArray(v.endpoints)) return false;
   return v.endpoints.every((e: unknown) =>
-    typeof e === "object" && e !== null && "method" in e && typeof e.method === "string" && "path" in e && typeof e.path === "string");
+    typeof e === "object" && e !== null && "method" in e && HTTP_METHODS.some((m) => m === e.method) && "path" in e && typeof e.path === "string");
 }
 
 test("reference documents every live /v1 route with its methods", async () => {

@@ -310,7 +310,7 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/gate` | `POST` | `gate` (read-only, never commits a route) |
 | `/v1/decide` | `POST` | `decide` (in-process, fail-closed budget). A body that names a local path (`requestPath`, `outputPath`, a media `path`) must give an absolute `cwd` |
 | `/v1/dispatch` | `POST` | `dispatch`, plus optional `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
-| `/v1/jobs` | `GET` | `list_jobs`; optional `?state=running\|done\|failed` |
+| `/v1/jobs` | `GET` | `list_jobs` (the worker's in-memory jobs only, no `jobs.jsonl` history); optional `?state=running\|done\|failed` |
 | `/v1/jobs/:id` | `GET` | `status` + `result` (one job report) |
 | `/v1/jobs/:id/wait` | `POST` | `wait` (`timeoutMs`, max `600000`) |
 | `/v1/jobs/:id/cancel` | `POST` | `cancel` |
@@ -326,7 +326,7 @@ Request bodies are JSON objects up to 4 MiB (`413 payload_too_large` above that)
 Things that differ from the MCP tools:
 
 - **Jobs belong to the worker.** `/v1/dispatch` and `/v1/ensemble` spawn in the worker's own `JobStore`. A job id from the MCP server is unknown to `/v1/jobs/:id`, and the other way round.
-- **Sessions and workflows never fall back.** There is no standalone turn. If Restate ingress is unreachable the route returns `503 daemon_unavailable`; an upstream error is `502 daemon_error`.
+- **Sessions and workflows never fall back.** There is no standalone turn. If Restate ingress is unreachable the route returns `503 daemon_unavailable`. An upstream `404` stays `404 not_found`; any other upstream error is `502 daemon_error`.
 
 The API is unauthenticated, so it answers **loopback peers only** (`127.0.0.0/8`, `::1`, IPv4-mapped loopback), whatever `SDD_DAEMON_HOST` says. Any other peer, or one whose address is unknown, gets `403` with code `forbidden_remote_client`. `/healthz`, `/discover` and the Restate service routes keep the configured bind. If the worker binds a specific non-loopback address, `/v1` cannot be reached at all; with `0.0.0.0` it is reachable at `http://127.0.0.1:<port>/v1/`.
 
@@ -348,7 +348,7 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 | `sessionTurn(id, req)`, `sessionStatus(id)`, `sessionClose(id)` | `/v1/sessions/:id/turn`, `GET` / `DELETE /v1/sessions/:id` |
 | `workflowStart(id, req)`, `workflowStatus(id)`, `workflowSignal(id, name, payload?)` | `/v1/workflows/:id/start`, `/v1/workflows/:id`, `.../signal` |
 
-- **Origin.** `baseUrl` defaults to `SDD_DAEMON_URL`, else `http://${SDD_DAEMON_HOST}:${SDD_WORKER_PORT}`. It must be a bare loopback origin (`localhost`, `127.x.x.x` or `[::1]`, no path, query or credentials), or the client throws a `TypeError`.
+- **Origin.** `baseUrl` defaults to `SDD_DAEMON_URL`, else `http://${SDD_DAEMON_HOST}:${SDD_WORKER_PORT}`. It must be a bare loopback origin (`localhost`, `127.x.x.x` or `[::1]`, no path, query or credentials), or the client throws a `TypeError`. The default is computed when the module loads, so with a widened `SDD_DAEMON_HOST=0.0.0.0` the import itself throws, even if you pass `baseUrl`. Set `SDD_DAEMON_URL=http://127.0.0.1:9080` in that case.
 - **Errors.** A non-2xx response throws `SddHttpError` with `status`, `code` (from the error body) and the parsed `body`. Redirects are not followed.
 - **Deadline.** `timeoutMs` (default 11 min) is the transport deadline, separate from server-side waits. Ids are path-encoded; `.`, `..` and blank ids are refused.
 - **`fetch`** can be injected for tests.
