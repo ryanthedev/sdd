@@ -76,8 +76,10 @@ export function injectContract(prompt: string): string {
  * as args). Flag assembly is delegated to the shared buildCodexArgv so ordering
  * and the sandbox barricade live in one place.
  *
- * SECURITY (per-call allowlist): this trust boundary reads ONLY `opts.model`
- * and `opts.effort` — never arbitrary configOverrides from opts. An open
+ * SECURITY (per-call allowlist): this trust boundary reads ONLY `opts.model`,
+ * `opts.effort`, `opts.serviceTier`, `opts.readOnly`, `opts.addDir` and the
+ * media keys (`images` validated by the path barricade; `audio`/`video`
+ * refused) — never arbitrary configOverrides from opts. An open
  * `-c key=value` passthrough would let a caller emit
  * `-c sandbox_mode=danger-full-access` and subvert the `--sandbox` barricade.
  * `effort` maps to the single hardcoded key `model_reasoning_effort`, so a
@@ -105,7 +107,7 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
   if (addDir !== undefined) cfg.addDir = addDir;
   rejectUnsupportedMedia(opts);
   const images = resolveMediaPaths(name, opts.images, opts.cwd, "images");
-  if (images !== undefined && images.length > 0) cfg.images = images;
+  if (images !== undefined && images.length > 0) cfg.images = rejectCommaPaths(images);
 
   const { model, effort, serviceTier } = opts;
   if (model !== undefined) {
@@ -132,6 +134,21 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
   if (Object.keys(overrides).length > 0) cfg.configOverrides = overrides;
 
   return cfg;
+}
+
+/**
+ * codex splits each `-i` value on `,` (verified 2026-12-19, codex-cli 0.179.0:
+ * a PNG named `p,q.png` was not attached; the same file as `red.png` was). A
+ * comma path would therefore reach codex as pieces the barricade never vetted,
+ * e.g. `x,/home/u/.ssh/id_rsa` passes containment as one relative path. Refuse it.
+ */
+function rejectCommaPaths(images: readonly string[]): string[] {
+  images.forEach((path, i) => {
+    if (path.includes(",")) {
+      throw new TypeError(`codex: opts.images[${i}] must not contain ',' — codex splits -i values on commas: ${path}`);
+    }
+  });
+  return [...images];
 }
 
 /**

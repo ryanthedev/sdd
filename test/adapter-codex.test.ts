@@ -461,6 +461,12 @@ test("codex.buildArgs rejects invalid opts.images via the media barricade", () =
   expect(() => codex.buildArgs("p", { cwd, images: [""] })).toThrow(TypeError);
 });
 
+test("codex.buildArgs rejects image paths containing a comma (codex splits -i on ',')", () => {
+  const cwd = "/home/user/repo";
+  expect(() => codex.buildArgs("p", { cwd, images: ["x,/home/user/.ssh/id_rsa"] })).toThrow(/opts\.images\[0\] must not contain ','/);
+  expect(() => codex.buildArgs("p", { cwd, images: ["/abs/ok.png", "/abs/a,b.png"] })).toThrow(/opts\.images\[1\]/);
+});
+
 test("codex.buildArgs loudly rejects non-empty opts.audio and opts.video on every kind", () => {
   for (const key of ["audio", "video"] as const) {
     const opts = { [key]: ["/abs/clip.media"] };
