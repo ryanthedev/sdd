@@ -223,6 +223,8 @@ export type DecisionItemResult =
       errorCode?: DecisionErrorCode;
       retryable?: boolean;
       skipped?: boolean;
+      /** Server-suggested wait before a retry (bounded), only on a retryable failure. */
+      retryAfterMs?: number;
       /** What the failed item may already have been billed (e.g. a 2xx with an unreadable body); absent = nothing billed. */
       usage?: DecisionUsage;
     };

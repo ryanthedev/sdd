@@ -32,12 +32,14 @@
  * sent in a header (never the URL) and is redacted from every error text.
  *
  * One `evaluateItem` = one attempt per question chunk; retries are the
- * runner's, steered by `retryable` and `errorCode`. Never throws.
+ * runner's, steered by `retryable`, `errorCode` and `retryAfterMs`. Never throws.
+ * Redirects are never followed (the key header must not travel elsewhere).
+ * An image part without `resolution` sends none, so the API default applies.
  *
  * DATA EGRESS: every part of the item, including the bytes of any local file
  * it names, is sent to Google.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { UNKNOWN_COST_CHARGE_USD } from "../../lib/ledger.ts";
@@ -76,7 +78,10 @@ export const GEMINI_INLINE_MAX_BYTES = 14 * 1024 * 1024;
 export const GEMINI_ERROR_MAX_CHARS = 300;
 
 /** The fetch subset this provider uses (injectable for hermetic tests). */
-export type GeminiFetch = (url: string, init: { method: "POST"; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<Response>;
+export type GeminiFetch = (
+  url: string,
+  init: { method: "POST"; headers: Record<string, string>; body: string; signal: AbortSignal; redirect: "manual" },
+) => Promise<Response>;
 
 /** Returns the API key, or null when none is configured. May throw (treated as "no key"). */
 export type GeminiKeyResolver = () => string | null;
@@ -86,6 +91,8 @@ export interface GeminiDecisionProviderOpts {
   resolveKey?: GeminiKeyResolver;
   /** Reads a local media file (default `readFileSync`). */
   readFile?: (path: string) => Uint8Array;
+  /** Size of a local media file in bytes, checked BEFORE it is read (default `statSync(path).size`). */
+  fileSize?: (path: string) => number;
   endpoint?: string;
   timeoutMs?: number;
 }
@@ -148,12 +155,36 @@ export interface GeminiErrorClass {
   retryable: boolean;
 }
 
+/** Upper bound on a server-suggested wait. */
+export const GEMINI_MAX_RETRY_AFTER_MS = 60_000;
+
+/** A bounded wait hint from `Retry-After` (seconds or HTTP date) or the body's RetryInfo, else null. Pure given `now`. */
+export function geminiRetryAfterMs(headers: Headers, body: string, now: number = Date.now()): number | null {
+  const h = headers.get("retry-after");
+  let ms: number | null = null;
+  if (h !== null && h.trim().length > 0) {
+    const secs = Number(h);
+    ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(h) - now;
+  }
+  if (ms === null || !Number.isFinite(ms)) ms = googleError(body)?.retryDelayMs ?? null;
+  return ms === null || !Number.isFinite(ms) ? null : Math.max(0, Math.min(Math.round(ms), GEMINI_MAX_RETRY_AFTER_MS));
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** `{error: {code, message, status, details}}` → its status / message / reasons, when present. */
-function googleError(body: string): { status: string; message: string; reasons: string[] } | null {
+interface GoogleError {
+  status: string;
+  message: string;
+  /** `details[].reason` plus every `details[].violations[].quotaId` / `quotaMetric`. */
+  reasons: string[];
+  /** `google.rpc.RetryInfo.retryDelay` ("12s", "1.5s") in ms, when present. */
+  retryDelayMs: number | null;
+}
+
+/** `{error: {code, message, status, details}}` → its status / message / reasons / retry delay, when present. */
+function googleError(body: string): GoogleError | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
@@ -163,25 +194,44 @@ function googleError(body: string): { status: string; message: string; reasons: 
   const err = isRecord(parsed) ? parsed.error : undefined;
   if (!isRecord(err)) return null;
   const reasons: string[] = [];
+  let retryDelayMs: number | null = null;
   if (Array.isArray(err.details)) {
     const details: readonly unknown[] = err.details;
-    for (const d of details) if (isRecord(d) && typeof d.reason === "string") reasons.push(d.reason);
+    for (const d of details) {
+      if (!isRecord(d)) continue;
+      if (typeof d.reason === "string") reasons.push(d.reason);
+      if (Array.isArray(d.violations)) {
+        const violations: readonly unknown[] = d.violations;
+        for (const v of violations) {
+          if (!isRecord(v)) continue;
+          if (typeof v.quotaId === "string") reasons.push(v.quotaId);
+          if (typeof v.quotaMetric === "string") reasons.push(v.quotaMetric);
+        }
+      }
+      const m = typeof d.retryDelay === "string" ? /^(\d+(?:\.\d+)?)s$/.exec(d.retryDelay) : null;
+      if (m?.[1] !== undefined) retryDelayMs = Number(m[1]) * 1000;
+    }
   }
   return {
     status: typeof err.status === "string" ? err.status : "",
     message: typeof err.message === "string" ? err.message : "",
     reasons,
+    retryDelayMs,
   };
 }
 
 const AUTH_TEXT_RE = /api[ _-]?key (?:not valid|invalid|expired)|API_KEY_INVALID|API_KEY_EXPIRED|unauthenticated|permission denied/i;
 /**
- * Quota (vs. throttling) on a 429 / RESOURCE_EXHAUSTED: Google reports both as
- * RESOURCE_EXHAUSTED, so this is a text heuristic — a body that names a
- * quota, billing, or a per-day/plan limit is `quota` (not retryable soon);
- * any other 429 is `rate_limit` (retry with backoff).
+ * Quota (vs. throttling) on a 429 / RESOURCE_EXHAUSTED. Google reports both as
+ * RESOURCE_EXHAUSTED and its standard 429 text ("You exceeded your current
+ * quota, please check your plan and billing details") is the same for a
+ * per-minute throttle, so neither "quota" nor "billing" alone decides it. A
+ * 429 is `rate_limit` (retryable, like the legacy script) UNLESS the body
+ * carries a positive exhaustion signal: a per-day quota id/metric
+ * (`…PerDay…`), "daily"/"per day", a billing account / prepayment problem or
+ * depleted credits — then `quota` (retrying soon won't help).
  */
-const QUOTA_TEXT_RE = /quota|billing|per[ _-]?day|daily limit|plan and billing|insufficient (?:credit|balance)/i;
+const QUOTA_TEXT_RE = /per[ _-]?day|daily|billing account|prepa(?:y|id)|insufficient (?:credit|balance|funds)|credits? (?:are |is |have been )?(?:depleted|exhausted)/i;
 
 /** Classify a non-2xx reply. Pure. */
 export function classifyGeminiHttpError(status: number, body: string): GeminiErrorClass {
@@ -217,8 +267,8 @@ export function toWireQuestion(q: DecisionQuestion): WireQuestion {
     return Object.keys(criteria).length > 0 ? { type: "noul", instructions: q.instructions, criteria } : { type: "noul", instructions: q.instructions };
   }
   if (q.type === "choice") {
-    const criteria: Record<string, string> = {};
-    for (const o of q.options) criteria[o.label] = o.description;
+    // fromEntries defines own properties, so a "__proto__" label is kept, never swallowed by the prototype setter.
+    const criteria: Record<string, string> = Object.fromEntries(q.options.map((o) => [o.label, o.description]));
     return { type: "choice", instructions: q.instructions, criteria };
   }
   return { type: "score", instructions: q.instructions, criteria: q.rubric };
@@ -235,7 +285,7 @@ function wireMediaType(p: DecisionMediaPart): "image" | "audio" | "video" | "doc
 }
 
 /** Canonical parts → wire blocks; local files are read and inlined. Throws InputError on a part it cannot send. */
-function toWireBlocks(parts: DecisionPart[], readFile: (path: string) => Uint8Array): WireBlock[] {
+function toWireBlocks(parts: DecisionPart[], readFile: (path: string) => Uint8Array, fileSize: (path: string) => number): WireBlock[] {
   const out: WireBlock[] = [];
   let inlineBytes = 0;
   for (const p of parts) {
@@ -258,15 +308,29 @@ function toWireBlocks(parts: DecisionPart[], readFile: (path: string) => Uint8Ar
         inlineBytes += Math.floor((data.length * 3) / 4);
         block.data = data;
       } else {
-        let bytes: Uint8Array;
-        try {
-          bytes = readFile(src.path);
-        } catch (e) {
+        const readErr = (e: unknown): InputError => {
           const code = isRecord(e) && typeof e.code === "string" ? e.code : "read error";
-          throw new InputError(`cannot read ${p.type} file ${src.path} (${code})`);
+          return new InputError(`cannot read ${p.type} file ${src.path} (${code})`);
+        };
+        // Size first, so an oversize file is refused without being buffered.
+        let size: number;
+        try {
+          size = fileSize(src.path);
+        } catch (e) {
+          throw readErr(e);
         }
-        inlineBytes += bytes.byteLength;
-        if (inlineBytes <= GEMINI_INLINE_MAX_BYTES) block.data = Buffer.from(bytes).toString("base64");
+        inlineBytes += size;
+        if (inlineBytes <= GEMINI_INLINE_MAX_BYTES) {
+          let bytes: Uint8Array;
+          try {
+            bytes = readFile(src.path);
+          } catch (e) {
+            throw readErr(e);
+          }
+          // The file may have grown between stat and read.
+          inlineBytes += bytes.byteLength - size;
+          if (inlineBytes <= GEMINI_INLINE_MAX_BYTES) block.data = Buffer.from(bytes).toString("base64");
+        }
       }
     }
     if (inlineBytes > GEMINI_INLINE_MAX_BYTES) {
@@ -286,12 +350,12 @@ const isProb = (v: number | null): v is number => v !== null && v >= 0 && v <= 1
 
 /** A probabilities payload — object `{label: p}` or array `[{label|choice|score|name, p|probability|value}]` — as a record, or null. */
 function probabilityRecord(raw: unknown): Record<string, number> | null {
-  const out: Record<string, number> = {};
+  const pairs: Array<[string, number]> = [];
   if (isRecord(raw)) {
     for (const [k, v] of Object.entries(raw)) {
       const p = num(v);
       if (!isProb(p)) return null;
-      out[k] = p;
+      pairs.push([k, p]);
     }
   } else if (Array.isArray(raw)) {
     const entries: readonly unknown[] = raw;
@@ -300,12 +364,12 @@ function probabilityRecord(raw: unknown): Record<string, number> | null {
       const label = e.label ?? e.choice ?? e.score ?? e.name;
       const p = num(e.p ?? e.probability ?? e.value);
       if ((typeof label !== "string" && typeof label !== "number") || !isProb(p)) return null;
-      out[String(label)] = p;
+      pairs.push([String(label), p]);
     }
   } else {
     return null;
   }
-  return Object.keys(out).length > 0 ? out : null;
+  return pairs.length > 0 ? Object.fromEntries(pairs) : null;
 }
 
 /** One wire answer → canonical answer, or an error string. Never fabricates a missing field. */
@@ -378,8 +442,8 @@ function usageOf(data: Record<string, unknown>, price: DecisionModelPricing): De
 // ── Provider ────────────────────────────────────────────────────────────────
 
 type CallOutcome =
-  | { ok: true; answers: Record<string, DecisionAnswer>; usage: DecisionUsage }
-  | { ok: false; error: string; errorCode: DecisionErrorCode; retryable: boolean; usage: DecisionUsage };
+  | { ok: true; answers: Array<[string, DecisionAnswer]>; usage: DecisionUsage }
+  | { ok: false; error: string; errorCode: DecisionErrorCode; retryable: boolean; usage: DecisionUsage; retryAfterMs?: number };
 
 function chunk<T>(xs: readonly T[], n: number): T[][] {
   const out: T[][] = [];
@@ -391,6 +455,7 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
   const doFetch: GeminiFetch = opts.fetch ?? ((url, init) => fetch(url, init));
   const resolveKey: GeminiKeyResolver = opts.resolveKey ?? (() => resolveGeminiApiKey());
   const readFile = opts.readFile ?? ((p: string): Uint8Array => readFileSync(p));
+  const fileSize = opts.fileSize ?? ((p: string): number => statSync(p).size);
   const endpoint = opts.endpoint ?? GEMINI_DECISIONS_ENDPOINT;
   const timeoutMs = opts.timeoutMs ?? GEMINI_DEFAULT_TIMEOUT_MS;
 
@@ -411,8 +476,7 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
     input: WireBlock[],
     signal: AbortSignal | undefined,
   ): Promise<CallOutcome> {
-    const wireQuestions: Record<string, WireQuestion> = {};
-    for (const q of questions) wireQuestions[q.id] = toWireQuestion(q);
+    const wireQuestions: Record<string, WireQuestion> = Object.fromEntries(questions.map((q) => [q.id, toWireQuestion(q)]));
     const body = JSON.stringify({ model, input, questions: wireQuestions });
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal !== undefined ? AbortSignal.any([signal, timeout]) : timeout;
@@ -431,6 +495,8 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
         headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
         body,
         signal: combined,
+        // Never follow a redirect: it would forward the key header to another location.
+        redirect: "manual",
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -447,16 +513,19 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
       text = await res.text();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (res.ok) return fail("bad_response", false, `could not read the response body (HTTP ${res.status}): ${msg}`, unknownUsage());
+      if (res.status >= 200 && res.status <= 299) return fail("bad_response", false, `could not read the response body (HTTP ${res.status}): ${msg}`, unknownUsage());
       const c = classifyGeminiHttpError(res.status, "");
       return fail(c.code, c.retryable, `HTTP ${res.status} (body unreadable)`);
     }
 
-    if (!res.ok) {
+    // Redirects are never followed (`redirect: "manual"`), so a 3xx lands here too and is rejected.
+    if (res.status < 200 || res.status > 299) {
       const c = classifyGeminiHttpError(res.status, text);
       const g = googleError(text);
       const detail = g !== null ? [g.status, g.message].filter((s) => s.length > 0).join(": ") : text;
-      return fail(c.code, c.retryable, `HTTP ${res.status}${detail.length > 0 ? `: ${detail}` : ""}`);
+      const out = fail(c.code, c.retryable, `HTTP ${res.status}${detail.length > 0 ? `: ${detail}` : ""}`);
+      const wait = geminiRetryAfterMs(res.headers, text);
+      return !out.ok && wait !== null ? { ...out, retryAfterMs: wait } : out;
     }
 
     let data: unknown;
@@ -468,14 +537,14 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
     if (!isRecord(data)) return fail("bad_response", false, "response was not a JSON object", unknownUsage());
     const usage = usageOf(data, price);
     if (!isRecord(data.answers)) return fail("bad_response", false, "response carried no answers object", usage);
-    const answers: Record<string, DecisionAnswer> = {};
+    const pairs: Array<[string, DecisionAnswer]> = [];
     for (const q of questions) {
       const raw = Object.hasOwn(data.answers, q.id) ? data.answers[q.id] : undefined;
       const a = parseGeminiAnswer(q, raw);
       if (typeof a === "string") return fail("bad_response", false, a, usage);
-      answers[q.id] = a;
+      pairs.push([q.id, a]);
     }
-    return { ok: true, answers, usage };
+    return { ok: true, answers: pairs, usage };
   }
 
   return {
@@ -494,12 +563,13 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
     async evaluateItem(input: DecisionEvaluateInput): Promise<DecisionItemResult> {
       const id = input.item.id;
       const t0 = performance.now();
-      const failItem = (errorCode: DecisionErrorCode, retryable: boolean, error: string, usage?: DecisionUsage): DecisionItemResult => ({
+      const failItem = (errorCode: DecisionErrorCode, retryable: boolean, error: string, usage?: DecisionUsage, retryAfterMs?: number): DecisionItemResult => ({
         id,
         ok: false,
         error,
         errorCode,
         retryable,
+        ...(retryable && retryAfterMs !== undefined ? { retryAfterMs } : {}),
         ...(usage !== undefined && usage.calls > 0 ? { usage } : {}),
       });
 
@@ -521,21 +591,21 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
 
       let blocks: WireBlock[];
       try {
-        blocks = toWireBlocks(input.item.parts, readFile);
+        blocks = toWireBlocks(input.item.parts, readFile, fileSize);
       } catch (e) {
         const msg = e instanceof InputError ? e.message : "could not prepare the item's parts";
         return failItem("invalid_request", false, sanitizeGeminiText(`invalid_request: ${msg}`, key));
       }
 
       let usage: DecisionUsage = ZERO_USAGE;
-      const answers: Record<string, DecisionAnswer> = {};
+      const answers: Array<[string, DecisionAnswer]> = [];
       for (const qs of chunk(input.questions, GEMINI_MAX_QUESTIONS_PER_REQUEST)) {
         const r = await callOnce(key, input.model, price, qs, blocks, input.signal);
         usage = addUsage(usage, r.usage);
-        if (!r.ok) return failItem(r.errorCode, r.retryable, r.error, usage);
-        Object.assign(answers, r.answers);
+        if (!r.ok) return failItem(r.errorCode, r.retryable, r.error, usage, r.retryAfterMs);
+        answers.push(...r.answers);
       }
-      return { id, ok: true, answers, usage, seconds: (performance.now() - t0) / 1000 };
+      return { id, ok: true, answers: Object.fromEntries(answers), usage, seconds: (performance.now() - t0) / 1000 };
     },
   };
 }

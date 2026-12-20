@@ -10,6 +10,7 @@ import {
   GEMINI_DECISION_MODEL,
   GEMINI_ERROR_MAX_CHARS,
   GEMINI_INLINE_MAX_BYTES,
+  GEMINI_MAX_RETRY_AFTER_MS,
   classifyGeminiHttpError,
   createGeminiDecisionProvider,
   geminiEnvFilePath,
@@ -173,13 +174,12 @@ describe("request mapping", () => {
   test("maps every modality: text, image+resolution, audio, video, pdf→document; path inlined, data and uri passed", async () => {
     const s = stubFetch(() => json(200, { answers: { q: { noul: 0.5 } }, usage: { total_input_tokens: 1 } }));
     const files: Record<string, Uint8Array> = { "/abs/a.png": new Uint8Array([1, 2, 3]), "/abs/doc.pdf": new Uint8Array([4, 5]) };
-    const p = provider(s.fetch, KEY, {
-      readFile: (path) => {
-        const f = files[path];
-        if (f === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        return f;
-      },
-    });
+    const lookup = (path: string): Uint8Array => {
+      const f = files[path];
+      if (f === undefined) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return f;
+    };
+    const p = provider(s.fetch, KEY, { readFile: lookup, fileSize: (path) => lookup(path).byteLength });
     const item: DecisionItem = {
       id: "m",
       parts: [
@@ -218,11 +218,10 @@ describe("request mapping", () => {
   test("an unreadable local file, a part without mimeType, and oversize inline media fail the item before any call", async () => {
     const s = stubFetch(() => json(200, GOOD_REPLY));
     const q: DecisionQuestion[] = [{ id: "q", type: "boolean", instructions: "?" }];
-    const missing = provider(s.fetch, KEY, {
-      readFile: () => {
-        throw Object.assign(new Error(`ENOENT ${KEY}`), { code: "ENOENT" });
-      },
-    });
+    const enoent = (): never => {
+      throw Object.assign(new Error(`ENOENT ${KEY}`), { code: "ENOENT" });
+    };
+    const missing = provider(s.fetch, KEY, { readFile: enoent, fileSize: enoent });
     const r1 = failed(await missing.evaluateItem({ model: GEMINI_DECISION_MODEL, questions: q, item: { id: "i", parts: [{ type: "pdf", source: { kind: "path", path: "/abs/x.pdf" }, mimeType: "application/pdf" }] } }));
     expect(r1.errorCode).toBe("invalid_request");
     expect(r1.error).toContain("ENOENT");
@@ -232,10 +231,18 @@ describe("request mapping", () => {
     expect(r2.errorCode).toBe("invalid_request");
     expect(r2.error).toContain("mimeType");
 
-    const big = provider(s.fetch, KEY, { readFile: () => new Uint8Array(GEMINI_INLINE_MAX_BYTES + 1) });
+    let reads = 0;
+    const big = provider(s.fetch, KEY, {
+      fileSize: () => GEMINI_INLINE_MAX_BYTES + 1,
+      readFile: () => {
+        reads++;
+        return new Uint8Array(1);
+      },
+    });
     const r3 = failed(await big.evaluateItem({ model: GEMINI_DECISION_MODEL, questions: q, item: { id: "i", parts: [{ type: "video", source: { kind: "path", path: "/abs/v.mp4" }, mimeType: "video/mp4" }] } }));
     expect(r3.errorCode).toBe("invalid_request");
     expect(r3.error).toContain("Files API");
+    expect(reads).toBe(0); // refused from its size, never buffered
     expect(s.calls.length).toBe(0);
   });
 
@@ -319,7 +326,35 @@ describe("errors", () => {
 
   const cases: Array<{ name: string; status: number; body: unknown; code: DecisionErrorCode; retryable: boolean }> = [
     { name: "429 throttle", status: 429, body: { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Resource has been exhausted, slow down." } }, code: "rate_limit", retryable: true },
-    { name: "429 quota", status: 429, body: { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "You exceeded your current quota, please check your plan and billing details." } }, code: "quota", retryable: false },
+    {
+      name: "429 per-minute throttle with Google's standard quota text",
+      status: 429,
+      body: {
+        error: {
+          code: 429,
+          status: "RESOURCE_EXHAUSTED",
+          message: "You exceeded your current quota, please check your plan and billing details.",
+          details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "GenerateRequestsPerMinutePerProjectPerModel", quotaMetric: "generativelanguage.googleapis.com/generate_requests" }] }],
+        },
+      },
+      code: "rate_limit",
+      retryable: true,
+    },
+    {
+      name: "429 per-day quota",
+      status: 429,
+      body: {
+        error: {
+          code: 429,
+          status: "RESOURCE_EXHAUSTED",
+          message: "You exceeded your current quota, please check your plan and billing details.",
+          details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel" }] }],
+        },
+      },
+      code: "quota",
+      retryable: false,
+    },
+    { name: "429 depleted credits", status: 429, body: { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Your prepayment credits are depleted." } }, code: "quota", retryable: false },
     { name: "403 quota", status: 403, body: { error: { code: 403, status: "PERMISSION_DENIED", message: "Daily limit reached: billing account quota exceeded" } }, code: "quota", retryable: false },
     { name: "401", status: 401, body: { error: { code: 401, status: "UNAUTHENTICATED", message: "Request had invalid authentication credentials." } }, code: "auth", retryable: false },
     { name: "403 permission", status: 403, body: { error: { code: 403, status: "PERMISSION_DENIED", message: "Permission denied on resource project." } }, code: "auth", retryable: false },
@@ -340,6 +375,37 @@ describe("errors", () => {
       expect(classifyGeminiHttpError(c.status, typeof c.body === "string" ? c.body : JSON.stringify(c.body)).code).toBe(c.code);
     });
   }
+
+  test("a retryable 429 carries a bounded wait hint from Retry-After or RetryInfo", async () => {
+    const hdr = stubFetch(() => json(429, { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "slow down" } }, { "retry-after": "7" }));
+    const r1 = failed(await provider(hdr.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM }));
+    expect(r1.errorCode).toBe("rate_limit");
+    expect(r1.retryAfterMs).toBe(7000);
+
+    const info = stubFetch(() =>
+      json(429, { error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "slow down", details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "2.5s" }] } }),
+    );
+    expect(failed(await provider(info.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM })).retryAfterMs).toBe(2500);
+
+    const huge = stubFetch(() => json(429, { error: { code: 429, message: "slow" } }, { "retry-after": "99999" }));
+    expect(failed(await provider(huge.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM })).retryAfterMs).toBe(GEMINI_MAX_RETRY_AFTER_MS);
+
+    const noHint = stubFetch(() => json(401, { error: { code: 401, status: "UNAUTHENTICATED", message: "no" } }, { "retry-after": "5" }));
+    expect(failed(await provider(noHint.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM })).retryAfterMs).toBeUndefined();
+  });
+
+  test("redirects are never followed and a 3xx is rejected", async () => {
+    let redirect: string | undefined;
+    const f: GeminiFetch = async (_url, init) => {
+      redirect = init.redirect;
+      return new Response("", { status: 302, headers: { location: "https://evil.example/" } });
+    };
+    const r = failed(await provider(f).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM }));
+    expect(redirect).toBe("manual");
+    expect(r.errorCode).toBe("invalid_request");
+    expect(r.error).toContain("HTTP 302");
+    expect(r.usage).toBeUndefined();
+  });
 
   test("a key echoed in an error body or thrown network error never leaks", async () => {
     const echo = stubFetch(() => json(401, { error: { code: 401, status: "UNAUTHENTICATED", message: `bad key ${KEY} for https://x/?key=${KEY}` } }));
@@ -399,6 +465,32 @@ describe("errors", () => {
     const r2 = failed(await provider(hang).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM, signal: mid.signal }));
     expect(r2.errorCode).toBe("cancelled");
     expect(r2.usage?.unknownCalls).toBe(1);
+  });
+});
+
+describe("prototype-named ids and labels", () => {
+  test('"__proto__" as a question id and a choice label survives the request and the reply', async () => {
+    const qs: DecisionQuestion[] = [
+      {
+        id: "__proto__",
+        type: "choice",
+        instructions: "?",
+        options: [
+          { label: "__proto__", description: "proto" },
+          { label: "constructor", description: "ctor" },
+        ],
+      },
+    ];
+    const s = stubFetch(() =>
+      json(200, '{"answers":{"__proto__":{"choice":"__proto__","probabilities":{"__proto__":0.9,"constructor":0.1}}},"usage":{"total_input_tokens":3}}'),
+    );
+    const r = succeeded(await provider(s.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: qs, item: TEXT_ITEM }));
+    const sent = s.calls[0]?.body.questions;
+    expect(isRecord(sent) && Object.hasOwn(sent, "__proto__")).toBe(true);
+    expect(JSON.stringify(sent)).toContain('"__proto__":{"type":"choice","instructions":"?","criteria":{"__proto__":"proto","constructor":"ctor"}}');
+    expect(Object.hasOwn(r.answers, "__proto__")).toBe(true);
+    const a = Object.entries(r.answers).find(([k]) => k === "__proto__")?.[1];
+    expect(a).toEqual({ type: "choice", choice: "__proto__", probabilities: Object.fromEntries([["__proto__", 0.9], ["constructor", 0.1]]), confidence: null });
   });
 });
 
