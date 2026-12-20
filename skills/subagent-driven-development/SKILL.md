@@ -266,4 +266,6 @@ Everything above runs inside the MCP server: a job dies with it, and nothing wai
 - Resume a `wait_signal` step with `workflow(action:"signal", runId, signalName, payload)` or `sdd signal <runId> <signalName> '<json>'`.
 - There is no fallback without the daemon: every action returns `daemon_unavailable`.
 
+**Outside MCP: the `/v1` HTTP API.** The running worker also serves `http://127.0.0.1:9080/v1/` to loopback callers: Omni Floor, theGrid, or a script. It covers `health`, `adapters`, `profiles`, `gate`, `decide`, `dispatch` (optional `wait: true`), `jobs` (get, wait, cancel), `ensemble`, `sessions`, and `workflows`, over the same code as the tools. From TypeScript use `SddHttpClient` (`createSddHttpClient()` from `sdd/client`, i.e. `src/client.ts`). Two differences from the tools: jobs live in the worker, so an MCP job id is unknown there, and sessions/workflows return `503 daemon_unavailable` rather than falling back. Route table and client methods: [`docs/reference.md`](../../docs/reference.md#local-http-api-v1-and-sddhttpclient).
+
 **Concurrency still applies.** The daemon serializes turns *within* one session, nothing else. Two sessions, two workflows, or a workflow and a `dispatch` writing the same `cwd` still collide (§1). Give writers separate worktrees. Worked examples are in [recipe 4](references/recipes.md#4-durable-sessions-and-workflows).

@@ -6,7 +6,7 @@ MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs 
 
 Route by task profile (`fast`, `review`, `code`, …), attach images, audio, and video, ask metered decision models (`gemini-decision-2`, `gpt-6-luna`) typed questions with `decide`, and run durable sessions and workflows on an optional Restate daemon.
 
-Runs standalone as a Claude Code / AGY plugin, from scripts via the `sdd` CLI, or underneath [Omni Floor](https://github.com/ryanthedev/floor) at the software-factory layer.
+Runs standalone as a Claude Code / AGY plugin, from scripts via the `sdd` CLI or the loopback `/v1` HTTP API on `127.0.0.1:9080` (typed client: `sdd/client`), or underneath [Omni Floor](https://github.com/ryanthedev/floor) at the software-factory layer.
 
 ## Install
 
@@ -25,6 +25,7 @@ bun run sdd --help
 ## Docs
 
 - **Tools, adapters, billing & CLI:** [docs/reference.md](docs/reference.md)
+- **HTTP API & `SddHttpClient`:** [docs/reference.md](docs/reference.md#local-http-api-v1-and-sddhttpclient)
 - **Usage & budget contract:** [docs/usage-contract.md](docs/usage-contract.md)
 - **Orchestration & harness gotchas:** [skills/subagent-driven-development/SKILL.md](skills/subagent-driven-development/SKILL.md)
 - **Video pipeline:** [skills/video-ingest/SKILL.md](skills/video-ingest/SKILL.md)
