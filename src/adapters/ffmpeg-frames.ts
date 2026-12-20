@@ -102,7 +102,7 @@
 import { lstatSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
-import type { AdapterResult, DispatchOpts } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
 import { assertNotSensitivePath, resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "ffmpeg-frames";
@@ -367,5 +367,8 @@ function errMessage(e: unknown): string {
 
 export const envAllowlist: readonly string[] = [];
 
-const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult };
+/** Input media ffmpeg-frames accepts: samples frames from a video file. */
+export const modalities: AdapterModalities = { video: true };
+
+const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult, modalities };
 void _check;

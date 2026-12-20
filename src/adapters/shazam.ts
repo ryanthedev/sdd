@@ -68,7 +68,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FlatAdapterModule } from "./types.ts";
-import type { AdapterResult, DispatchOpts } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "shazam";
@@ -265,5 +265,8 @@ function stderrTail(stderr: string): string {
 
 export const envAllowlist: readonly string[] = ["UV_*", "PYTHON*"];
 
-const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult };
+/** Input media shazam accepts: identifies music in an audio file. */
+export const modalities: AdapterModalities = { audio: true };
+
+const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult, modalities };
 void _check;

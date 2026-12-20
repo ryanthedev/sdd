@@ -14,7 +14,7 @@
  * `-m <model>`. Omitting it keeps the CLI's default model
  * (grok-4.20-*-non-reasoning today). Available ids come from `grok models`.
  */
-import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
@@ -136,6 +136,9 @@ export const defaultKind = DEFAULT_KIND;
 
 export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
 
+/** Input media grok accepts alongside its prompt. */
+export const modalities: AdapterModalities = { image: true };
+
 const _check: MultiAdapterModule = {
   name,
   capabilities,
@@ -144,5 +147,6 @@ const _check: MultiAdapterModule = {
   envAllowlist,
   readModels,
   parseModels,
+  modalities,
 };
 void _check;

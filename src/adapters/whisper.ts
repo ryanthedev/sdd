@@ -81,7 +81,7 @@
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
-import type { AdapterResult, DispatchOpts } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 
 export const name = "whisper";
@@ -263,5 +263,8 @@ function stderrTail(stderr: string): string {
 
 export const envAllowlist: readonly string[] = ["HF_*", "HUGGINGFACE_*", "MLX_*", "PYTHON*"];
 
-const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult };
+/** Input media whisper accepts: transcribes an audio file. */
+export const modalities: AdapterModalities = { audio: true };
+
+const _check: FlatAdapterModule = { name, binary, probeable, envAllowlist, buildArgs, injectContract, parseResult, modalities };
 void _check;
