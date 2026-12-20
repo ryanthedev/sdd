@@ -207,6 +207,8 @@ export interface DecisionBudgetCheckInput {
   requestedCapUsd: number;
   /** Dry-run estimate for this job: a number, `null` = unknown (unpriced model), absent = not checked. */
   estimateUsd?: number | null;
+  /** USD already committed to this provider by unsettled batches (not yet in the ledger). Default 0. */
+  reservedUsd?: number;
 }
 
 export interface DecisionBudgetCheck {
@@ -248,14 +250,21 @@ export function checkDecisionBudget(input: DecisionBudgetCheckInput): DecisionBu
   if (input.ledger.error !== null) {
     return refuse(`${provider} budget unknown: the spend ledger could not be read (${input.ledger.error}); refusing paid calls`, limits);
   }
+  const reserved = input.reservedUsd ?? 0;
+  if (!Number.isFinite(reserved) || reserved < 0) {
+    return refuse(`${provider} budget: reserved spend ${String(input.reservedUsd)} is not a finite non-negative number; refusing paid calls`, limits);
+  }
   const spend = providerSpend(input.ledger.entries, provider, input.now);
-  if (spend.usd24h >= limits.dailyUsd) {
-    return refuse(`${provider} budget exceeded: ${usd(spend.usd24h)} in 24h of $${limits.dailyUsd} daily`, limits, spend);
+  const held = reserved > 0 ? ` (incl. ${usd(reserved)} reserved by batches in flight)` : "";
+  const day = spend.usd24h + reserved;
+  const month = spend.usdMonth + reserved;
+  if (day >= limits.dailyUsd) {
+    return refuse(`${provider} budget exceeded: ${usd(day)} in 24h of $${limits.dailyUsd} daily${held}`, limits, spend);
   }
-  if (spend.usdMonth >= limits.monthlyUsd) {
-    return refuse(`${provider} budget exceeded: ${usd(spend.usdMonth)} this month of $${limits.monthlyUsd} monthly`, limits, spend);
+  if (month >= limits.monthlyUsd) {
+    return refuse(`${provider} budget exceeded: ${usd(month)} this month of $${limits.monthlyUsd} monthly${held}`, limits, spend);
   }
-  const capUsd = Math.min(input.requestedCapUsd, limits.dailyUsd - spend.usd24h, limits.monthlyUsd - spend.usdMonth);
+  const capUsd = Math.min(input.requestedCapUsd, limits.dailyUsd - day, limits.monthlyUsd - month);
   if (input.estimateUsd === null && !allowUnpricedModels) {
     return refuse(
       `${provider}: the model has no known price, so its spend can't be tracked; use a priced model or set "allowUnpricedModels": true in the "${provider}" budget block`,
@@ -265,7 +274,7 @@ export function checkDecisionBudget(input: DecisionBudgetCheckInput): DecisionBu
   }
   if (typeof input.estimateUsd === "number" && input.estimateUsd > capUsd) {
     return refuse(
-      `${provider} budget: estimated ${usd(input.estimateUsd)} exceeds this job's cap ${usd(capUsd)} = min(maxCostUsd $${input.requestedCapUsd}, daily remaining ${usd(limits.dailyUsd - spend.usd24h)}, monthly remaining ${usd(limits.monthlyUsd - spend.usdMonth)})`,
+      `${provider} budget: estimated ${usd(input.estimateUsd)} exceeds this job's cap ${usd(capUsd)} = min(maxCostUsd $${input.requestedCapUsd}, daily remaining ${usd(limits.dailyUsd - day)}, monthly remaining ${usd(limits.monthlyUsd - month)})${held}`,
       limits,
       spend,
     );

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,7 +11,7 @@ import {
   type DecisionBatchOpts,
 } from "../src/decisions/index.ts";
 import * as barrel from "../src/decisions/index.ts";
-import { parseDecisionRequest } from "../src/decisions/schema.ts";
+import { estimateDecisionRequest, parseDecisionRequest } from "../src/decisions/schema.ts";
 import type {
   DecisionEvaluateInput,
   DecisionItemResult,
@@ -42,6 +42,8 @@ interface FakeOpts {
   configured?: boolean;
   models?: string[];
   priced?: boolean;
+  /** USD per million input tokens (default 0.1). */
+  price?: number;
   delayMs?: number;
   evaluate?: (input: DecisionEvaluateInput, n: number) => DecisionItemResult | Promise<DecisionItemResult>;
 }
@@ -69,7 +71,7 @@ function fake(name: string, o: FakeOpts = {}): FakeProvider {
     defaultModel: models[0]!,
     models,
     modalities: o.modalities ?? { image: true, json: true },
-    pricing: o.priced === false ? {} : Object.fromEntries(models.map((m) => [m, { inputPerMTokUsd: 0.1, outputPerMTokUsd: 0 }])),
+    pricing: o.priced === false ? {} : Object.fromEntries(models.map((m) => [m, { inputPerMTokUsd: o.price ?? 0.1, outputPerMTokUsd: 0 }])),
     supportsCaching: false,
     maxQuestionsPerRequest: 100,
     calls: [],
@@ -111,6 +113,18 @@ function opts(providers: DecisionProvider[], extra: Partial<DecisionBatchOpts> =
 }
 
 const ledgerLines = () => readLedger({ path: paths.ledgerPath });
+const ledgerSpend = () => ledgerLines().reduce((n, l) => n + (l.usage?.costUsd ?? 0), 0);
+
+/** Price that makes estimates meaningful, and the per-item estimate it yields for `req` (all items alike). */
+const PRICE = 1000;
+function perItemEstimate(req: DecisionRequest): number {
+  const est = estimateDecisionRequest(req, {
+    model: "gemini-decisions-model",
+    pricing: { "gemini-decisions-model": { inputPerMTokUsd: PRICE, outputPerMTokUsd: 0 } },
+    maxQuestionsPerRequest: 100,
+  });
+  return est.costUsd! / req.items.length;
+}
 
 // ── Registry / barrel ───────────────────────────────────────────────────────
 
@@ -194,7 +208,7 @@ describe("routeDecisionProvider", () => {
   test("an active cooldown (disk or memory) is skipped", () => {
     recordCooldown("gemini-decisions", "decisions: quota wall", 60_000, paths.cooldownPath);
     clearCooldowns(); // drop memory: the disk entry alone must still count
-    recordCooldown("gemini-decisions", "decisions: quota wall", 60_000, paths.cooldownPath);
+    expect(activeCooldown("gemini-decisions")).toBeUndefined(); // memory really is empty
     const r = route({}, [gem(), oai()]);
     expect(r.ok && r.provider.name).toBe("openai-decisions");
     const x = route({}, [gem(), oai()], { provider: "gemini" });
@@ -535,6 +549,116 @@ describe("runDecisionBatch", () => {
     expect(out.outputError).toBeDefined();
     expect(out.response.artifactPath).toBeUndefined();
     expect(ledgerLines()).toHaveLength(1);
+  });
+});
+
+describe("runDecisionBatch hardening", () => {
+  test("outputPath may never resolve onto the ledger, cooldown store or budget file (directly or via symlink)", async () => {
+    for (const target of ["ledger.jsonl", "cooldowns.json", "budget.json"]) {
+      const g = gem();
+      const r = await runDecisionBatch(request(), opts([g], { outputPath: target }));
+      expect(!r.ok && r.code).toBe("invalid_output_path");
+      expect(g.calls).toHaveLength(0);
+    }
+    appendLedger(
+      { ts: Date.now(), jobId: "j", adapter: "codex", kind: "default", cwd: dir, state: "done", exitCode: 0, signal: null, durationMs: 1, summary: "keep", usage: null },
+      paths.ledgerPath,
+    );
+    const before = readFileSync(paths.ledgerPath, "utf8");
+    symlinkSync(paths.ledgerPath, join(dir, "alias.json"));
+    const g = gem();
+    const r = await runDecisionBatch(request(), opts([g], { outputPath: "alias.json" }));
+    expect(!r.ok && r.code).toBe("invalid_output_path");
+    expect(g.calls).toHaveLength(0);
+    expect(readFileSync(paths.ledgerPath, "utf8")).toBe(before);
+  });
+
+  test("overlapping batches share in-flight budget holds: a nearly exhausted cap admits only one", async () => {
+    const req = request({}, 3);
+    const e = perItemEstimate(req);
+    writeFileSync(paths.budgetPath, JSON.stringify({ "gemini-decisions": { dailyUsd: 4.5 * e, monthlyUsd: 100 } }));
+    const mk = () => gem({ price: PRICE, delayMs: 20, evaluate: (i) => okResult(i.item.id, e) });
+    const ga = mk();
+    const gb = mk();
+    const [a, b] = await Promise.all([
+      runDecisionBatch(req, opts([ga], { provider: "gemini" })),
+      runDecisionBatch(req, opts([gb], { provider: "gemini" })),
+    ]);
+    expect(a.ok && !a.dryRun && a.response.summary.ok).toBe(3);
+    expect(!b.ok && b.code).toBe("budget_refused");
+    expect(!b.ok && b.error).toContain("reserved by batches in flight");
+    expect(gb.calls).toHaveLength(0);
+    expect(ledgerSpend()).toBeLessThanOrEqual(4.5 * e + 1e-9);
+    // Settled: the hold is released and the ledger alone now governs (1.5e left fits one item).
+    const one = await runDecisionBatch(request({}, 1), opts([mk()], { provider: "gemini" }));
+    expect(one.ok && !one.dryRun && one.response.summary.ok).toBe(1);
+  });
+
+  test("an output directory swapped for an outside symlink during the provider call is refused", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "sdd-outside-"));
+    try {
+      mkdirSync(join(dir, "out"));
+      const g = gem({
+        evaluate: (i) => {
+          renameSync(join(dir, "out"), join(dir, "out-moved"));
+          symlinkSync(outside, join(dir, "out"));
+          return okResult(i.item.id);
+        },
+      });
+      const out = await runDecisionBatch(request({}, 1), opts([g], { outputPath: "out/results.json" }));
+      if (!out.ok || out.dryRun) throw new Error("expected a run");
+      expect(out.outputError).toContain("outside the job cwd");
+      expect(out.response.artifactPath).toBeUndefined();
+      expect(readdirSync(outside)).toEqual([]);
+      expect(readdirSync(join(dir, "out-moved"))).toEqual([]);
+      expect(ledgerLines()).toHaveLength(1);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  describe("fallback under concurrency counts primary items still in flight against maxCostUsd", () => {
+    const run = async (capInItems: number) => {
+      const base = request({}, 4);
+      const e = perItemEstimate(base);
+      const req = { ...base, maxCostUsd: capInItems * e };
+      // item-0 hits a BILLED quota wall at once; items 1-3 are still in flight on gemini.
+      const g = gem({
+        price: PRICE,
+        evaluate: async (i) => {
+          if (i.item.id === "item-0") return { id: "item-0", ok: false, error: "quota", errorCode: "quota", retryable: false, usage: { calls: 1, inputTokens: 1, outputTokens: 0, costUsd: e } };
+          await Bun.sleep(30);
+          return okResult(i.item.id, e);
+        },
+      });
+      const o = oai({ price: PRICE, evaluate: (i) => okResult(i.item.id, e) });
+      const out = await runDecisionBatch(req, opts([g, o], { concurrency: 4, fallback: true }));
+      if (!out.ok || out.dryRun) throw new Error("expected a run");
+      return { out, o, e, cap: req.maxCostUsd };
+    };
+
+    test("tight cap: the fallback is not admitted, spend stays within maxCostUsd", async () => {
+      const { out, o, cap } = await run(4.5);
+      expect(o.calls).toHaveLength(0);
+      expect(out.response.usage.costUsd).toBeLessThanOrEqual(cap + 1e-9);
+      expect(ledgerSpend()).toBeLessThanOrEqual(cap + 1e-9);
+      expect(out.response.summary).toMatchObject({ ok: 3, failed: 1 });
+    });
+
+    test("room for the retry: the fallback runs it and the total still fits", async () => {
+      const { out, o, cap } = await run(5.01);
+      expect(o.calls.map((c) => c.item.id)).toEqual(["item-0"]);
+      expect(out.response.summary).toEqual({ items: 4, ok: 4, failed: 0, skipped: 0 });
+      expect(ledgerSpend()).toBeLessThanOrEqual(cap + 1e-9);
+    });
+  });
+
+  test("a provider-redacted result id is preserved; results map to items by position", async () => {
+    const g = gem({ evaluate: (i) => ({ ...okResult(i.item.id), id: i.item.id === "item-1" ? "[redacted]" : i.item.id }) });
+    const out = await runDecisionBatch(request(), opts([g], { concurrency: 3 }));
+    if (!out.ok || out.dryRun) throw new Error("expected a run");
+    expect(out.response.results.map((r) => r.id)).toEqual(["item-0", "[redacted]", "item-2"]);
+    expect(out.response.summary).toEqual({ items: 3, ok: 3, failed: 0, skipped: 0 });
   });
 });
 

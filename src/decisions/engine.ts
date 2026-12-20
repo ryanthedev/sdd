@@ -31,12 +31,12 @@
  * against its own budget). A dry run makes zero provider calls and writes a
  * `calls: 0` line. A refused batch (nothing ran) writes no line.
  */
-import { renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { activeCooldown, defaultCooldownPath, recordCooldown } from "../lib/cooldown.ts";
 import { newJobId } from "../lib/ids.ts";
-import { appendLedger, ledgerPath as defaultLedgerPath, readLedgerChecked, UNKNOWN_COST_CHARGE_USD } from "../lib/ledger.ts";
-import { realpathOrNearest, resolveContainedPath } from "../lib/path-barricade.ts";
+import { appendLedger, budgetPath as defaultBudgetPath, ledgerPath as defaultLedgerPath, readLedgerChecked, UNKNOWN_COST_CHARGE_USD } from "../lib/ledger.ts";
+import { assertNotSensitivePath, realpathOrNearest, resolveContainedPath } from "../lib/path-barricade.ts";
 import type { UsageRecord } from "../types.ts";
 import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "./budget.ts";
 import { createGeminiDecisionProvider, GEMINI_DECISIONS_PROVIDER } from "./providers/gemini.ts";
@@ -141,6 +141,8 @@ export interface DecisionRouteOpts {
   requestedCapUsd?: number;
   /** This job's estimated USD on a candidate (null = unpriced); absent = not checked. */
   estimateFor?: (provider: DecisionProvider, model: string) => number | null | undefined;
+  /** USD held on a provider by unsettled batches (not yet in the ledger); counted against its caps. */
+  reservedFor?: (provider: string) => number;
   now?: number;
   budgetPath?: string;
   ledgerPath?: string;
@@ -254,6 +256,7 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
       now,
       requestedCapUsd: cap,
       ...(estimate !== undefined ? { estimateUsd: estimate } : {}),
+      ...(opts.reservedFor !== undefined ? { reservedUsd: opts.reservedFor(name) } : {}),
     });
     if (!budget.allowed) {
       skip("budget_refused", budget.reason ?? `${name} budget refused`);
@@ -276,7 +279,7 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
 
 // ── Batch ───────────────────────────────────────────────────────────────────
 
-export interface DecisionBatchOpts extends Omit<DecisionRouteOpts, "estimateFor" | "requestedCapUsd" | "exclude" | "model" | "now"> {
+export interface DecisionBatchOpts extends Omit<DecisionRouteOpts, "estimateFor" | "reservedFor" | "requestedCapUsd" | "exclude" | "model" | "now"> {
   /** The job cwd: `outputPath` must stay inside it; recorded in the ledger. */
   cwd: string;
   /** Max items in flight. Default min(request.concurrency, DEFAULT_ENGINE_CONCURRENCY), clamped 1..MAX_CONCURRENCY. */
@@ -360,11 +363,128 @@ export function resolveDecisionOutputPath(raw: string, cwd: string, allowOutside
   return abs;
 }
 
-/** Atomic private write: temp file in the same dir, then rename (replaces a symlink, never follows it). */
-function writeArtifact(path: string, body: unknown): void {
-  const tmp = join(dirname(path), `.${process.pid}.${Math.random().toString(36).slice(2, 10)}.decisions.tmp`);
+/** What the artifact write must re-check right before it writes and renames. */
+interface ArtifactGuard {
+  cwd: string;
+  allowOutside: boolean;
+  /** Canonical paths the artifact must never replace (the ledger, cooldown store, budget file). */
+  forbidden: readonly string[];
+}
+
+const canonical = (p: string): string => realpathOrNearest(resolve(p));
+
+/**
+ * Resolve the artifact's REAL directory and target now, refusing if the
+ * directory (or any symlink on the way to it) has come to resolve outside the
+ * job cwd, into a credential dir, or onto a protected state file.
+ */
+function verifiedArtifactTarget(path: string, guard: ArtifactGuard): { dir: string; target: string } {
+  const dir = realpathSync(dirname(path));
+  if (!statSync(dir).isDirectory()) throw new Error("outputPath's directory is no longer a directory");
+  if (!guard.allowOutside) {
+    const rel = relative(realpathSync(resolve(guard.cwd)), dir);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error("outputPath's directory now resolves outside the job cwd");
+    }
+  }
+  const target = join(dir, basename(path));
+  assertNotSensitivePath("decisions", target, "outputPath");
+  if (guard.forbidden.includes(target) || guard.forbidden.includes(canonical(target))) {
+    throw new Error("outputPath resolves to a protected sdd state file");
+  }
+  return { dir, target };
+}
+
+/**
+ * Atomic private write: temp file in the verified real directory, then rename
+ * (replaces a symlinked leaf, never follows it). Containment is re-verified
+ * immediately before the write and again before the rename, so a directory
+ * swapped for an outside symlink while the provider ran is refused.
+ */
+function writeArtifact(path: string, body: unknown, guard: ArtifactGuard): void {
+  const first = verifiedArtifactTarget(path, guard);
+  const tmp = join(first.dir, `.${process.pid}.${Math.random().toString(36).slice(2, 10)}.decisions.tmp`);
   writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  renameSync(tmp, path);
+  try {
+    const again = verifiedArtifactTarget(path, guard);
+    if (again.dir !== first.dir || again.target !== first.target) throw new Error("outputPath's directory changed during the write");
+    renameSync(tmp, first.target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+// ── Shared in-flight budget holds ───────────────────────────────────────────
+
+/**
+ * One batch's not-yet-ledgered commitment on one provider: the estimate of
+ * items it may still send, the estimate of items in flight, and what it has
+ * already been billed. Lives from admission until the batch's ledger line is
+ * appended, so overlapping batches in this process cannot both admit against
+ * the same remaining daily / monthly cap.
+ */
+interface BudgetHold {
+  held: number;
+  /** slot → estimated USD still covered by `held`. */
+  heldSlots: Map<number, number>;
+  inFlight: number;
+  inFlightCount: number;
+  spent: number;
+  /** `settledUsd` of the shared pool when this hold was opened (its ledger read). */
+  settledAtOpen: number;
+}
+
+interface SharedProviderBudget {
+  holds: Set<BudgetHold>;
+  /** Spend by holds released (now in the ledger) — invisible to an older ledger read. */
+  settledUsd: number;
+}
+
+/** Keyed by canonical ledger path + provider name. */
+const SHARED_BUDGETS = new Map<string, SharedProviderBudget>();
+
+const budgetKey = (ledgerCanon: string, provider: string): string => `${ledgerCanon}\u0000${provider}`;
+
+/** USD held on `key` by every live batch (estimates queued + in flight + billed, not yet ledgered). */
+function outstandingUsd(key: string): number {
+  const pool = SHARED_BUDGETS.get(key);
+  if (pool === undefined) return 0;
+  let n = 0;
+  for (const h of pool.holds) n += h.held + h.inFlight + h.spent;
+  return n;
+}
+
+function openHold(key: string, heldSlots: Map<number, number>): BudgetHold {
+  let pool = SHARED_BUDGETS.get(key);
+  if (pool === undefined) {
+    pool = { holds: new Set(), settledUsd: 0 };
+    SHARED_BUDGETS.set(key, pool);
+  }
+  let held = 0;
+  for (const v of heldSlots.values()) held += v;
+  const hold: BudgetHold = { held, heldSlots, inFlight: 0, inFlightCount: 0, spent: 0, settledAtOpen: pool.settledUsd };
+  pool.holds.add(hold);
+  return hold;
+}
+
+/** Spend on `key` this hold cannot see in its ledger read: live holds plus holds settled since it opened. */
+function sharedUsedUsd(key: string, hold: BudgetHold): number {
+  const pool = SHARED_BUDGETS.get(key);
+  return outstandingUsd(key) + (pool === undefined ? 0 : pool.settledUsd - hold.settledAtOpen);
+}
+
+function releaseHold(key: string, hold: BudgetHold): void {
+  const pool = SHARED_BUDGETS.get(key);
+  if (pool === undefined || !pool.holds.delete(hold)) return;
+  pool.settledUsd += hold.spent;
+  if (pool.holds.size === 0) SHARED_BUDGETS.delete(key);
+}
+
+/** Ledger-only headroom of an admitted provider: min(daily, monthly) remaining. */
+function ledgerHeadroomUsd(b: DecisionBudgetCheck): number {
+  if (b.limits === null || b.spend === null) return b.capUsd;
+  return Math.min(b.limits.dailyUsd - b.spend.usd24h, b.limits.monthlyUsd - b.spend.usdMonth);
 }
 
 /** Float slack so a batch estimated at exactly its cap is not refused item by item. */
@@ -428,9 +548,18 @@ function toUsageRecord(model: string, u: DecisionUsage, items: number, ok: numbe
 interface ActiveProvider {
   provider: DecisionProvider;
   model: string;
-  capUsd: number;
-  /** USD per item, from the estimate (unknown → flat charge per call). */
-  perItemUsd: Map<string, number>;
+  /** Ledger-only daily/monthly headroom at admission; shared holds are counted against it per item. */
+  limitUsd: number;
+  /** slot → estimated USD per item (unknown price → flat charge per call). */
+  perItemUsd: Map<number, number>;
+  key: string;
+  hold: BudgetHold;
+}
+
+/** An item and its position in the request: results are mapped by slot, never by the provider-returned id. */
+interface Slot {
+  slot: number;
+  item: DecisionItem;
 }
 
 /**
@@ -451,16 +580,23 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     return { ok: false, code: "invalid_request", error: "a decision batch needs at least one item and one question", skipped: [] };
   }
 
+  const ledgerCanon = canonical(ledgerFile);
+  const forbidden = [ledgerCanon, canonical(cooldownPath), canonical(opts.budgetPath ?? defaultBudgetPath())];
+
   // Barricade the output path before any routing or spend.
   let outputPath: string | undefined;
   if (opts.outputPath !== undefined) {
     try {
       outputPath = resolveDecisionOutputPath(opts.outputPath, opts.cwd, opts.allowOutsidePaths === true);
+      if (forbidden.includes(canonical(outputPath))) {
+        throw new TypeError(`decisions: outputPath must not be the spend ledger, cooldown store or budget file: ${opts.outputPath}`);
+      }
     } catch (e) {
       return { ok: false, code: "invalid_output_path", error: e instanceof Error ? e.message : String(e), skipped: [] };
     }
   }
 
+  const slots: Slot[] = request.items.map((item, slot) => ({ slot, item }));
   const estimates = new Map<string, DecisionEstimate>();
   const estimateOn = (p: DecisionProvider, model: string, items: readonly DecisionItem[] = request.items): DecisionEstimate => {
     const key = `${p.name}\u0000${model}`;
@@ -486,6 +622,8 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     ...(model !== undefined ? { model } : {}),
     requestedCapUsd: capUsd,
     estimateFor: (p, m) => estimateOn(p, m, items).costUsd,
+    // The ledger was just read, so only live (unledgered) holds are missing from it.
+    reservedFor: (name) => outstandingUsd(budgetKey(ledgerCanon, name)),
     now: clock(),
   });
 
@@ -493,12 +631,15 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
   if (!first.ok) return first;
   const skipped = [...first.skipped];
 
-  const perItemUsdOf = (p: DecisionProvider, model: string, items: readonly DecisionItem[]): Map<string, number> => {
-    const est = estimateOn(p, model, items);
+  const perItemUsdOf = (p: DecisionProvider, model: string, of: readonly Slot[]): Map<number, number> => {
+    const est = estimateOn(p, model, of.length === slots.length ? request.items : of.map((s) => s.item));
     const price = Object.hasOwn(p.pricing, model) ? p.pricing[model] : undefined;
     const callsPerItem = Math.ceil(request.questions.length / p.maxQuestionsPerRequest);
     return new Map(
-      est.perItem.map((x) => [x.id, price === undefined ? callsPerItem * UNKNOWN_COST_CHARGE_USD : (x.inputTokens * price.inputPerMTokUsd) / 1_000_000]),
+      of.map((s, i) => {
+        const tokens = est.perItem[i]?.inputTokens ?? 0;
+        return [s.slot, price === undefined ? callsPerItem * UNKNOWN_COST_CHARGE_USD : (tokens * price.inputPerMTokUsd) / 1_000_000];
+      }),
     );
   };
 
@@ -531,219 +672,256 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     return { ok: true, dryRun: true, provider: first.provider.name, model: first.model, estimate: est, budget: first.budget, skipped };
   }
 
-  // ── Run.
-  const concurrency = clampConcurrency(opts.concurrency ?? Math.min(request.concurrency, DEFAULT_ENGINE_CONCURRENCY));
-  const fallbackAllowed = opts.fallback === true;
-  const tried: string[] = [first.provider.name];
-  let active: ActiveProvider | null = {
-    provider: first.provider,
-    model: first.model,
-    capUsd: first.budget.capUsd,
-    perItemUsd: perItemUsdOf(first.provider, first.model, request.items),
+  // ── Run. The primary's hold is opened in the same synchronous step as its ledger read.
+  const holds: Array<{ key: string; hold: BudgetHold }> = [];
+  const admit = (provider: DecisionProvider, model: string, budget: DecisionBudgetCheck, of: readonly Slot[]): ActiveProvider => {
+    const perItemUsd = perItemUsdOf(provider, model, of);
+    const key = budgetKey(ledgerCanon, provider.name);
+    const hold = openHold(key, new Map(perItemUsd));
+    holds.push({ key, hold });
+    return { provider, model, limitUsd: ledgerHeadroomUsd(budget), perItemUsd, key, hold };
   };
-  const primary = active;
-  const providerRows = new Map<string, DecisionProviderUsage>();
-  const rowFor = (a: ActiveProvider): DecisionProviderUsage => {
-    let row = providerRows.get(a.provider.name);
-    if (row === undefined) {
-      row = { provider: a.provider.name, model: a.model, items: 0, ok: 0, failed: 0, usage: { ...ZERO_USAGE } };
-      providerRows.set(a.provider.name, row);
-    }
-    return row;
-  };
-  rowFor(primary);
-  const spentBy = new Map<string, number>();
-  const reservedBy = new Map<string, number>();
-  let inFlight = 0;
-  let totalSpent = 0;
-  let stopped: DecisionSummary["stopped"];
-  const results = new Map<string, DecisionItemResult>();
-  const queue: DecisionItem[] = [...request.items];
-  const servedBy = new Map<string, string>();
-
-  const stop = (why: NonNullable<DecisionSummary["stopped"]>): void => {
-    if (stopped === undefined) stopped = why;
-    active = null;
-  };
-
-  const trip = (from: ActiveProvider, r: DecisionItemResult): void => {
-    const code = !r.ok && r.errorCode !== undefined ? r.errorCode : "quota";
-    const retryAfter = !r.ok ? r.retryAfterMs : undefined;
-    // Fixed reason token: the provider's error text never reaches the cooldown store.
-    recordCooldown(from.provider.name, `decisions: ${code} wall`, retryAfter, cooldownPath, clock());
-    if (!fallbackAllowed) return stop("circuit");
-    const remaining = [...queue, ...request.items.filter((i) => !results.has(i.id) && !queue.includes(i))];
-    const capLeft = request.maxCostUsd - totalSpent;
-    if (!(capLeft > 0)) return stop("budget");
-    const next = routeDecisionProvider(required, routeOpts(tried, remaining, undefined, capLeft, undefined));
-    skipped.push(...next.skipped.filter((s) => s.reason !== "excluded"));
-    if (!next.ok) return stop("circuit");
-    tried.push(next.provider.name);
-    active = { provider: next.provider, model: next.model, capUsd: next.budget.capUsd, perItemUsd: perItemUsdOf(next.provider, next.model, remaining) };
-  };
-
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      if (opts.signal?.aborted === true) stop("fatal");
-      const current: ActiveProvider | null = active;
-      if (current === null) return;
-      const item = queue.shift();
-      if (item === undefined) return;
-      const name = current.provider.name;
-      const itemUsd = current.perItemUsd.get(item.id) ?? 0;
-      const spent = spentBy.get(name) ?? 0;
-      const reserved = reservedBy.get(name) ?? 0;
-      if (overCap(spent + reserved + itemUsd, current.capUsd) || overCap(totalSpent + itemUsd, request.maxCostUsd)) {
-        queue.unshift(item);
-        // Wait for in-flight items to settle before deciding the budget is exhausted.
-        if (inFlight > 0) return;
-        stop("budget");
-        return;
-      }
-      reservedBy.set(name, reserved + itemUsd);
-      inFlight += 1;
-      let r: DecisionItemResult;
-      try {
-        r = await current.provider.evaluateItem({
-          model: current.model,
-          questions: request.questions,
-          item,
-          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-        });
-      } catch {
-        r = { id: item.id, ok: false, error: `${name}: provider error`, errorCode: "transient", retryable: true };
-      }
-      if (r.id !== item.id) r = { ...r, id: item.id };
-      inFlight -= 1;
-      reservedBy.set(name, inFlight === 0 ? 0 : Math.max(0, (reservedBy.get(name) ?? itemUsd) - itemUsd));
-      const u: DecisionUsage | undefined = r.usage;
-      const row = rowFor(current);
-      if (u !== undefined) {
-        const charged = chargedUsage(u);
-        row.usage = addUsage(row.usage, u);
-        spentBy.set(name, (spentBy.get(name) ?? 0) + (charged.costUsd ?? 0));
-        totalSpent += charged.costUsd ?? 0;
-      }
-      if (isWall(r)) {
-        const stillActive: ActiveProvider | null = active;
-        if (stillActive !== null && stillActive.provider.name === name) trip(current, r);
-        const now: ActiveProvider | null = active;
-        if (now !== null && now.provider.name !== name) {
-          queue.unshift(item); // retry on the fallback provider
-          continue;
-        }
-      } else if (isFatal(r) && active !== null && active.provider.name === name) {
-        stop("fatal");
-      }
-      results.set(item.id, r);
-      servedBy.set(item.id, name);
-    }
-  };
-
-  // A worker that found the next item over the cap while others were in flight
-  // exits; once everything has settled (nothing reserved) the next round either
-  // fits the item or stops the batch for budget, so this loop always ends.
-  while (queue.length > 0 && active !== null) {
-    await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
-  }
-
-  const stopReason: DecisionSummary["stopped"] = stopped;
-  const stopText =
-    stopReason === "budget"
-      ? "skipped: the batch's budget cap was reached"
-      : stopReason === "circuit"
-        ? "skipped: the provider hit a quota or rate-limit wall"
-        : stopReason === "fatal"
-          ? "skipped: the batch stopped (cancelled or provider unusable)"
-          : "skipped";
-  const ordered: DecisionItemResult[] = request.items.map(
-    (item) =>
-      results.get(item.id) ?? {
-        id: item.id,
-        ok: false,
-        error: stopText,
-        skipped: true,
-        ...(opts.signal?.aborted === true ? { errorCode: "cancelled" as const } : {}),
-      },
-  );
-  for (const item of request.items) {
-    const by = servedBy.get(item.id);
-    const r = results.get(item.id);
-    if (by === undefined || r === undefined) continue;
-    const row = providerRows.get(by);
-    if (row === undefined) continue;
-    row.items += 1;
-    if (r.ok) row.ok += 1;
-    else row.failed += 1;
-  }
-
-  const summary: DecisionSummary = {
-    items: ordered.length,
-    ok: ordered.filter((r) => r.ok).length,
-    failed: ordered.filter((r) => !r.ok && r.skipped !== true).length,
-    skipped: ordered.filter((r) => !r.ok && r.skipped === true).length,
-    ...(stopReason !== undefined ? { stopped: stopReason } : {}),
-  };
-  const byProvider = [...providerRows.values()];
-  const usage = byProvider.reduce<DecisionUsage>((acc, row) => addUsage(acc, row.usage), { ...ZERO_USAGE });
-  const response: DecisionResponse = {
-    provider: primary.provider.name,
-    model: primary.model,
-    calibration: "native",
-    results: ordered,
-    summary,
-    usage,
-  };
-
-  let outputError: string | undefined;
+  const primary = admit(first.provider, first.model, first.budget, slots);
   try {
-    if (outputPath !== undefined) {
-      try {
-        response.artifactPath = outputPath;
-        writeArtifact(outputPath, { ...response, byProvider });
-      } catch (e) {
-        delete response.artifactPath;
-        outputError = `could not write ${outputPath}: ${e instanceof Error ? e.message : String(e)}`;
-      }
-    }
+    return await runAdmitted(primary);
   } finally {
-    const jobId = opts.jobId ?? newJobId();
-    const ts = clock();
-    const fellBack = byProvider.length > 1 ? byProvider[byProvider.length - 1]?.provider : undefined;
-    for (const row of byProvider) {
-      if (row !== providerRows.get(primary.provider.name) && row.usage.calls === 0 && row.items === 0) continue;
-      const rowSkipped = row.provider === primary.provider.name ? summary.skipped : 0;
-      appendLedger(
-        {
-          ts,
-          jobId,
-          adapter: row.provider,
-          kind: DECISION_LEDGER_KIND,
-          cwd: resolve(opts.cwd),
-          state: summary.failed === 0 && summary.skipped === 0 ? "done" : "failed",
-          exitCode: null,
-          signal: null,
-          durationMs: Math.max(0, ts - started),
-          summary: ledgerSummaryText(row.provider, [
-            ["model", row.model],
-            ["items", row.items],
-            ["ok", row.ok],
-            ["failed", row.failed],
-            ["skipped", rowSkipped],
-            ["calls", row.usage.calls],
-            ["input_tokens", row.usage.inputTokens],
-            ["output_tokens", row.usage.outputTokens],
-            ["cost_usd", fmtUsd(row.usage.costUsd ?? 0)],
-            ["unknown_calls", row.usage.unknownCalls],
-            ["stopped", stopReason],
-            ["fallback", row.provider === primary.provider.name ? fellBack : undefined],
-          ]),
-          usage: toUsageRecord(row.model, row.usage, row.items, row.ok, row.failed),
-        },
-        ledgerFile,
-      );
-    }
+    for (const { key, hold } of holds) releaseHold(key, hold);
   }
 
-  return { ok: true, dryRun: false, response, byProvider, skipped, ...(outputError !== undefined ? { outputError } : {}) };
+  async function runAdmitted(primaryProvider: ActiveProvider): Promise<DecisionBatchOutcome> {
+    const concurrency = clampConcurrency(opts.concurrency ?? Math.min(request.concurrency, DEFAULT_ENGINE_CONCURRENCY));
+    const fallbackAllowed = opts.fallback === true;
+    const tried: string[] = [primaryProvider.provider.name];
+    let active: ActiveProvider | null = primaryProvider;
+    const providerRows = new Map<string, DecisionProviderUsage>();
+    const rowFor = (a: ActiveProvider): DecisionProviderUsage => {
+      let row = providerRows.get(a.provider.name);
+      if (row === undefined) {
+        row = { provider: a.provider.name, model: a.model, items: 0, ok: 0, failed: 0, usage: { ...ZERO_USAGE } };
+        providerRows.set(a.provider.name, row);
+      }
+      return row;
+    };
+    rowFor(primaryProvider);
+    let inFlight = 0;
+    /** Estimated USD of every item in flight, across ALL providers (for maxCostUsd). */
+    let inFlightUsd = 0;
+    const inFlightSlots = new Set<number>();
+    let totalSpent = 0;
+    let stopped: DecisionSummary["stopped"];
+    const results = new Map<number, DecisionItemResult>();
+    const queue: Slot[] = [...slots];
+    const servedBy = new Map<number, string>();
+
+    const stop = (why: NonNullable<DecisionSummary["stopped"]>): void => {
+      if (stopped === undefined) stopped = why;
+      active = null;
+    };
+
+    const trip = (from: ActiveProvider, r: DecisionItemResult): void => {
+      const code = !r.ok && r.errorCode !== undefined ? r.errorCode : "quota";
+      const retryAfter = !r.ok ? r.retryAfterMs : undefined;
+      // Fixed reason token: the provider's error text never reaches the cooldown store.
+      recordCooldown(from.provider.name, `decisions: ${code} wall`, retryAfter, cooldownPath, clock());
+      // Nothing more goes to `from`: drop its estimate hold for the unsent items.
+      from.hold.held = 0;
+      from.hold.heldSlots.clear();
+      if (!fallbackAllowed) return stop("circuit");
+      // Items still in flight on `from` are not re-estimated here: they are reserved already.
+      const remaining = slots.filter((s) => !results.has(s.slot) && !inFlightSlots.has(s.slot));
+      const capLeft = request.maxCostUsd - totalSpent - inFlightUsd;
+      if (!(capLeft > 0)) return stop("budget");
+      const next = routeDecisionProvider(required, routeOpts(tried, remaining.map((s) => s.item), undefined, capLeft, undefined));
+      skipped.push(...next.skipped.filter((s) => s.reason !== "excluded"));
+      if (!next.ok) return stop("circuit");
+      tried.push(next.provider.name);
+      active = admit(next.provider, next.model, next.budget, remaining);
+    };
+
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (opts.signal?.aborted === true) stop("fatal");
+        const current: ActiveProvider | null = active;
+        if (current === null) return;
+        const next = queue.shift();
+        if (next === undefined) return;
+        const { slot, item } = next;
+        const name = current.provider.name;
+        let itemUsd = current.perItemUsd.get(slot);
+        if (itemUsd === undefined) {
+          // Requeued from a provider that walled after this one was admitted.
+          itemUsd = perItemUsdOf(current.provider, current.model, [next]).get(slot) ?? 0;
+          current.perItemUsd.set(slot, itemUsd);
+        }
+        const hold = current.hold;
+        // Others' holds count in full (they were admitted beside ours); our own
+        // queued estimate only warns them off, so count our billed + in-flight + this item.
+        if (
+          overCap(sharedUsedUsd(current.key, hold) - hold.held + itemUsd, current.limitUsd) ||
+          overCap(totalSpent + inFlightUsd + itemUsd, request.maxCostUsd)
+        ) {
+          queue.unshift(next);
+          // Wait for in-flight items to settle before deciding the budget is exhausted.
+          if (inFlight > 0) return;
+          stop("budget");
+          return;
+        }
+        const heldUsd = hold.heldSlots.get(slot);
+        if (heldUsd !== undefined) {
+          hold.heldSlots.delete(slot);
+          hold.held = hold.heldSlots.size === 0 ? 0 : Math.max(0, hold.held - heldUsd);
+        }
+        hold.inFlight += itemUsd;
+        hold.inFlightCount += 1;
+        inFlightUsd += itemUsd;
+        inFlight += 1;
+        inFlightSlots.add(slot);
+        let r: DecisionItemResult;
+        try {
+          r = await current.provider.evaluateItem({
+            model: current.model,
+            questions: request.questions,
+            item,
+            ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+          });
+        } catch {
+          r = { id: item.id, ok: false, error: `${name}: provider error`, errorCode: "transient", retryable: true };
+        }
+        inFlight -= 1;
+        inFlightSlots.delete(slot);
+        inFlightUsd = inFlight === 0 ? 0 : Math.max(0, inFlightUsd - itemUsd);
+        hold.inFlightCount -= 1;
+        hold.inFlight = hold.inFlightCount === 0 ? 0 : Math.max(0, hold.inFlight - itemUsd);
+        const u: DecisionUsage | undefined = r.usage;
+        const row = rowFor(current);
+        if (u !== undefined) {
+          const charged = chargedUsage(u).costUsd ?? 0;
+          row.usage = addUsage(row.usage, u);
+          hold.spent += charged;
+          totalSpent += charged;
+        }
+        if (isWall(r)) {
+          const stillActive: ActiveProvider | null = active;
+          if (stillActive !== null && stillActive.provider.name === name) trip(current, r);
+          const now: ActiveProvider | null = active;
+          if (now !== null && now.provider.name !== name) {
+            queue.unshift(next); // retry on the fallback provider
+            continue;
+          }
+        } else if (isFatal(r) && active !== null && active.provider.name === name) {
+          stop("fatal");
+        }
+        results.set(slot, r);
+        servedBy.set(slot, name);
+      }
+    };
+
+    // A worker that found the next item over the cap while others were in flight
+    // exits; once everything has settled (nothing in flight) the next round either
+    // fits the item or stops the batch for budget, so this loop always ends.
+    while (queue.length > 0 && active !== null) {
+      await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+    }
+
+    const stopReason: DecisionSummary["stopped"] = stopped;
+    const stopText =
+      stopReason === "budget"
+        ? "skipped: the batch's budget cap was reached"
+        : stopReason === "circuit"
+          ? "skipped: the provider hit a quota or rate-limit wall"
+          : stopReason === "fatal"
+            ? "skipped: the batch stopped (cancelled or provider unusable)"
+            : "skipped";
+    const ordered: DecisionItemResult[] = slots.map(
+      ({ slot, item }) =>
+        results.get(slot) ?? {
+          id: item.id,
+          ok: false,
+          error: stopText,
+          skipped: true,
+          ...(opts.signal?.aborted === true ? { errorCode: "cancelled" as const } : {}),
+        },
+    );
+    for (const { slot } of slots) {
+      const by = servedBy.get(slot);
+      const r = results.get(slot);
+      if (by === undefined || r === undefined) continue;
+      const row = providerRows.get(by);
+      if (row === undefined) continue;
+      row.items += 1;
+      if (r.ok) row.ok += 1;
+      else row.failed += 1;
+    }
+
+    const summary: DecisionSummary = {
+      items: ordered.length,
+      ok: ordered.filter((r) => r.ok).length,
+      failed: ordered.filter((r) => !r.ok && r.skipped !== true).length,
+      skipped: ordered.filter((r) => !r.ok && r.skipped === true).length,
+      ...(stopReason !== undefined ? { stopped: stopReason } : {}),
+    };
+    const byProvider = [...providerRows.values()];
+    const usage = byProvider.reduce<DecisionUsage>((acc, row) => addUsage(acc, row.usage), { ...ZERO_USAGE });
+    const response: DecisionResponse = {
+      provider: primaryProvider.provider.name,
+      model: primaryProvider.model,
+      calibration: "native",
+      results: ordered,
+      summary,
+      usage,
+    };
+
+    let outputError: string | undefined;
+    try {
+      if (outputPath !== undefined) {
+        try {
+          response.artifactPath = outputPath;
+          writeArtifact(outputPath, { ...response, byProvider }, { cwd: opts.cwd, allowOutside: opts.allowOutsidePaths === true, forbidden });
+        } catch (e) {
+          delete response.artifactPath;
+          outputError = `could not write ${outputPath}: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
+    } finally {
+      const jobId = opts.jobId ?? newJobId();
+      const ts = clock();
+      const primaryName = primaryProvider.provider.name;
+      const fellBack = byProvider.length > 1 ? byProvider[byProvider.length - 1]?.provider : undefined;
+      for (const row of byProvider) {
+        if (row.provider !== primaryName && row.usage.calls === 0 && row.items === 0) continue;
+        const rowSkipped = row.provider === primaryName ? summary.skipped : 0;
+        appendLedger(
+          {
+            ts,
+            jobId,
+            adapter: row.provider,
+            kind: DECISION_LEDGER_KIND,
+            cwd: resolve(opts.cwd),
+            state: summary.failed === 0 && summary.skipped === 0 ? "done" : "failed",
+            exitCode: null,
+            signal: null,
+            durationMs: Math.max(0, ts - started),
+            summary: ledgerSummaryText(row.provider, [
+              ["model", row.model],
+              ["items", row.items],
+              ["ok", row.ok],
+              ["failed", row.failed],
+              ["skipped", rowSkipped],
+              ["calls", row.usage.calls],
+              ["input_tokens", row.usage.inputTokens],
+              ["output_tokens", row.usage.outputTokens],
+              ["cost_usd", fmtUsd(row.usage.costUsd ?? 0)],
+              ["unknown_calls", row.usage.unknownCalls],
+              ["stopped", stopReason],
+              ["fallback", row.provider === primaryName ? fellBack : undefined],
+            ]),
+            usage: toUsageRecord(row.model, row.usage, row.items, row.ok, row.failed),
+          },
+          ledgerFile,
+        );
+      }
+    }
+
+    return { ok: true, dryRun: false, response, byProvider, skipped, ...(outputError !== undefined ? { outputError } : {}) };
+  }
 }

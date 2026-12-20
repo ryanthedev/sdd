@@ -641,6 +641,21 @@ describe("checkDecisionBudget", () => {
     },
   );
 
+  test("reservedUsd (unsettled in-flight batches) counts against daily/monthly caps", () => {
+    const ledger = { entries: [entry("gemini", 4)], error: null };
+    const withHold = checkDecisionBudget({ ...base, provider: "gemini-decisions", budgetFile: file(null), ledger, reservedUsd: 0.75 });
+    expect(withHold.allowed).toBe(true);
+    expect(withHold.capUsd).toBeCloseTo(0.25, 10);
+    const tooBig = checkDecisionBudget({ ...base, provider: "gemini-decisions", budgetFile: file(null), ledger, reservedUsd: 0.5, estimateUsd: 0.6 });
+    expect(tooBig.allowed).toBe(false);
+    expect(tooBig.reason).toMatch(/reserved by batches in flight/);
+    const full = checkDecisionBudget({ ...base, provider: "gemini-decisions", budgetFile: file(null), ledger, reservedUsd: 1 });
+    expect(full.reason).toMatch(/budget exceeded: \$5\.0000 in 24h of \$5 daily \(incl\. \$1\.0000 reserved/);
+    for (const bad of [-1, Number.NaN]) {
+      expect(checkDecisionBudget({ ...base, provider: "gemini-decisions", budgetFile: file(null), ledger, reservedUsd: bad }).allowed).toBe(false);
+    }
+  });
+
   test("a zero estimate is allowed", () => {
     expect(checkDecisionBudget({ ...base, provider: "openai-decisions", budgetFile: file(null), ledger: noLedger, estimateUsd: 0 }).allowed).toBe(true);
   });
