@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
-import { isJsonObject, validateJsonSchema } from "./json-schema.ts";
+import { isJsonObject, validateJsonSchema, validateParams } from "./json-schema.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -191,7 +191,7 @@ export function buildChildEnv(
 export interface JobStoreOptions {
   /** Synchronous, once per new dispatch. Throw to veto before spawn. */
   admit?: (request: { id: string; adapter: WorkUnit; prompt: string; opts: DispatchOpts }) => void;
-  /** Called once after terminal usage is recorded, including failures. */
+  /** Called once after terminal usage is recorded or if setup fails after admission. */
   onSettle?: (job: Readonly<Job>) => void;
   /** Number of recent events available for replay (default 500). */
   eventBufferSize?: number;
@@ -427,7 +427,7 @@ export class JobStore {
     if (opts.params !== undefined || adapter.paramSchema !== undefined) {
       const params = opts.params === undefined ? {} : opts.params;
       if (!isJsonObject(params)) throw new TypeError("dispatch: params must be a plain JSON object");
-      const error = validateJsonSchema(params, adapter.paramSchema ?? {}, "$.params");
+      const error = validateParams(params, adapter.paramSchema ?? {}, "$.params");
       if (error) throw new TypeError(`dispatch: ${error}`);
     }
 
@@ -464,12 +464,35 @@ export class JobStore {
       effectiveOpts = { ...opts, cwd: worktree.effectiveCwd };
     }
 
+    const job: Job = {
+      id,
+      adapter: adapter.name,
+      cwd: effectiveCwd,
+      state: "running",
+      logPath: join(this.#logDir, `${id}.log`),
+      createdAt: Date.now(),
+      kind: adapter.kind ?? "default",
+    };
+    let admitted = false;
     try {
       const argv = this.#buildArgv(adapter, prompt, effectiveOpts);
       this.#admit?.({ id, adapter, prompt, opts: effectiveOpts });
-      const logPath = this.#openLogPath(id);
-      this.#spawnAndTrack(id, adapter, effectiveCwd, logPath, argv, effectiveOpts, currentDepth + 1, worktree);
+      admitted = this.#admit !== undefined;
+      this.#openLogPath(job.logPath);
+      this.#spawnAndTrack(job, adapter, argv, effectiveOpts, currentDepth + 1, worktree);
     } catch (e) {
+      if (admitted) {
+        job.state = "failed";
+        job.finishedAt = Date.now();
+        job.result = {
+          status: "failed",
+          summary: `spawn error: ${errMessage(e)}`,
+          artifacts: [],
+          raw: "",
+          errorCode: "spawn_error",
+        };
+        this.#notifySettle(job);
+      }
       if (worktree) removeWorktreeBestEffort(worktree);
       throw e;
     }
@@ -652,33 +675,38 @@ export class JobStore {
     return argv;
   }
 
+  #notifySettle(job: Job): void {
+    try {
+      this.#onSettle?.({ ...job });
+    } catch (e) {
+      log(`job ${job.id}: onSettle failed: ${errMessage(e)}`);
+    }
+  }
+
   /** Ensure the log dir exists and the per-job log is writable — fail fast if not. */
-  #openLogPath(id: string): string {
+  #openLogPath(logPath: string): void {
     try {
       mkdirSync(this.#logDir, { recursive: true });
     } catch (e) {
       throw new Error(`dispatch: cannot create log directory ${this.#logDir}: ${errMessage(e)}`);
     }
-    const logPath = join(this.#logDir, `${id}.log`);
     try {
       closeSync(openSync(logPath, "a", 0o600)); // touch to prove writability before spawning
     } catch (e) {
       throw new Error(`dispatch: cannot open log file ${logPath}: ${errMessage(e)}`);
     }
-    return logPath;
   }
 
   /** Spawn the child (no shell, new process group), wire streaming + exit handling. */
   #spawnAndTrack(
-    id: string,
+    job: Job,
     adapter: WorkUnit,
-    cwd: string,
-    logPath: string,
     argv: string[],
     opts: DispatchOpts,
     nextDepth: number,
     worktree?: ManagedWorktree,
   ): void {
+    const { id, cwd, logPath } = job;
     const child = spawn(argv[0]!, argv.slice(1), {
       cwd,
       detached: true, // new process group → cancel/shutdown can kill the whole group
@@ -748,16 +776,6 @@ export class JobStore {
         armDrainTimer(tracked.exitCode, tracked.signal as NodeJS.Signals | null);
       }
     });
-
-    const job: Job = {
-      id,
-      adapter: adapter.name,
-      cwd,
-      state: "running",
-      logPath,
-      createdAt: Date.now(),
-      kind: adapter.kind ?? "default",
-    };
 
     let resolveDone!: () => void;
     const done = new Promise<void>((res) => {
@@ -843,11 +861,7 @@ export class JobStore {
         }
         job.finishedAt = Date.now();
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
-        try {
-          this.#onSettle?.({ ...job });
-        } catch (e) {
-          log(`job ${id}: onSettle failed: ${errMessage(e)}`);
-        }
+        this.#notifySettle(job);
         if (this.#historyPath) appendJobHistory(this.#historyPath, job);
         tracked.stdout.clear();
         tracked.stderr.clear();

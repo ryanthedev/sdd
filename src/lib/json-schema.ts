@@ -66,9 +66,10 @@ function checkPayload(value: unknown): string | null {
   return visit(value);
 }
 
-export function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path = "$"): string | null {
+/** Apply caller payload limits once, before checking schema constraints. */
+export function validateParams(value: unknown, schema: Record<string, unknown>, path = "$"): string | null {
   const error = checkPayload(value);
-  return error ? `${path}: ${error}` : validateFields(value, schema, path);
+  return error ? `${path}: ${error}` : validateJsonSchema(value, schema, path);
 }
 
 function matchesJsonType(value: unknown, typeName: string): boolean {
@@ -92,7 +93,7 @@ function matchesJsonType(value: unknown, typeName: string): boolean {
   }
 }
 
-function validateFields(value: unknown, schema: Record<string, unknown>, path: string): string | null {
+export function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path = "$"): string | null {
   if ("const" in schema && !Object.is(value, schema.const)) {
     return `${path}: expected constant ${JSON.stringify(schema.const)}`;
   }
@@ -138,7 +139,7 @@ function validateFields(value: unknown, schema: Record<string, unknown>, path: s
     if (isJsonObject(schema.items)) {
       const itemSchema = schema.items;
       for (let i = 0; i < value.length; i++) {
-        const err = validateFields(value[i], itemSchema, `${path}[${i}]`);
+        const err = validateJsonSchema(value[i], itemSchema, `${path}[${i}]`);
         if (err) return err;
       }
     }
@@ -155,7 +156,7 @@ function validateFields(value: unknown, schema: Record<string, unknown>, path: s
       for (const [k, propSchema] of Object.entries(props)) {
         if (!Object.hasOwn(value, k)) continue;
         if (isJsonObject(propSchema)) {
-          const err = validateFields(value[k], propSchema, `${path}.${k}`);
+          const err = validateJsonSchema(value[k], propSchema, `${path}.${k}`);
           if (err) return err;
         }
       }

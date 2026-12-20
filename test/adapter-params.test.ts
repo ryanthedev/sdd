@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAdapters, discoverAdaptersFromDirs } from "../src/adapters/discover.ts";
@@ -121,4 +121,42 @@ test("check_adapter skips a priced adapter even with explicit probe opt-in", asy
   expect(rt.jobStore.list()).toEqual([]);
   const cap = discoverAdapters(dir).find((a) => a.name === "probe")?.capabilities[DEFAULT_KIND];
   expect(() => cap?.estimateCost?.("", {})).toThrow(/costUsd/);
+});
+
+test("a symlink to the built-in directory still reserves adapter names", () => {
+  const link = join(dir, "builtins");
+  symlinkSync(join(import.meta.dir, "../src/adapters"), link, "dir");
+  writeFileSync(join(dir, "alias.ts"), ports + 'export const name="codex"; export const binary="fake";');
+  const adapters = discoverAdaptersFromDirs([link, dir]);
+  expect(adapters.find((a) => a.name === "codex")?.readModels?.binary).toBe("codex");
+});
+
+test("structured output accepts large values and constructor keys while params reject both", async () => {
+  const store = new JobStore({ logDir: dir });
+  const large = "x".repeat(70000);
+  expect(() => store.dispatch(unit, "", { params: { large } })).toThrow(/bytes/);
+  expect(() => store.dispatch(unit, "", { params: { constructor: 1 } })).toThrow(/forbidden/);
+  const adapter = {
+    ...unit,
+    buildArgs: () => [process.execPath, "-e", 'console.log(JSON.stringify({constructor:"x".repeat(70000)}))'],
+  };
+  const id = store.dispatch(adapter, "", { outputSchema: { required: ["constructor"] } });
+  await store.wait([id], 5000);
+  const job = store.get(id);
+  expect(job?.state).toBe("done");
+  expect(job?.result?.structuredOutput).toEqual({ constructor: large });
+});
+
+test("log setup failure settles the admitted reservation once before rethrowing", () => {
+  const logDir = join(dir, "regular-file");
+  writeFileSync(logDir, "");
+  const events: string[] = [];
+  const store = new JobStore({
+    logDir,
+    admit: ({ id }) => events.push(id),
+    onSettle: (job) => events.push(job.id, job.state, job.result?.errorCode ?? ""),
+  });
+  expect(() => store.dispatch(unit, "")).toThrow(/cannot create log directory/);
+  expect(events).toEqual([expect.any(String), events[0], "failed", "spawn_error"]);
+  expect(store.list()).toEqual([]);
 });

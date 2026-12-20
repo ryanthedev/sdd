@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { validateJsonSchema } from "../src/lib/json-schema.ts";
+import { validateJsonSchema, validateParams } from "../src/lib/json-schema.ts";
 
 test("validate nested constraints and reject undeclared properties", () => {
   const schema = { properties: { n: { type: "integer", minimum: 1 } }, additionalProperties: false };
@@ -33,8 +33,8 @@ test("safety checks cover unconstrained subtrees without invoking getters", () =
     { "a\0": 1 },
     ...["__proto__", "prototype", "constructor"].map((key) => ({ [key]: 1 })),
   ]) {
-    expect(validateJsonSchema({ nested: [value] }, {})).toBeTruthy();
+    expect(validateParams({ nested: [value] }, {})).toBeTruthy();
   }
   expect(read).toBe(false);
-  expect(validateJsonSchema("😀".repeat(17000), {})).toContain("bytes");
+  expect(validateParams("😀".repeat(17000), {})).toContain("bytes");
 });

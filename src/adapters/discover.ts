@@ -15,11 +15,11 @@
  * Loading is synchronous (createRequire) so the pinned `Adapter[]` return type
  * holds — Bun's require() resolves ESM/TS modules synchronously.
  */
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
-import { isJsonObject, validateJsonSchema } from "../lib/json-schema.ts";
+import { isJsonObject, validateParams } from "../lib/json-schema.ts";
 import { log } from "../lib/log.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Adapter, Capability, LimitsProbe, ModelsProbe } from "./types.ts";
@@ -44,7 +44,7 @@ function isCandidate(fileName: string): boolean {
 
 function capabilityMetadata(raw: Record<string, unknown>): Pick<Capability, "paramSchema" | "estimateCost"> | null {
   const { paramSchema, estimateCost } = raw;
-  if (paramSchema !== undefined && (!isJsonObject(paramSchema) || validateJsonSchema(paramSchema, {}))) return null;
+  if (paramSchema !== undefined && (!isJsonObject(paramSchema) || validateParams(paramSchema, {}))) return null;
   if (estimateCost !== undefined && typeof estimateCost !== "function") return null;
   const metadata: Pick<Capability, "paramSchema" | "estimateCost"> = {};
   if (paramSchema !== undefined) metadata.paramSchema = paramSchema;
@@ -394,15 +394,26 @@ export function extraAdapterDirs(): string[] {
   return dirs;
 }
 
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    // Discovery handles missing or unreadable directories.
+    return resolve(dir);
+  }
+}
+
 /**
  * Built-in names are reserved. Later external directories may override earlier external ones.
  */
 export function discoverAdaptersFromDirs(dirs: string[]): Adapter[] {
   const byName = new Map<string, Adapter>();
+  const builtinDir = canonicalDir(import.meta.dir);
   const reserved = new Set<string>();
   for (const dir of dirs) {
-    const builtin = resolve(dir) === import.meta.dir;
-    for (const adapter of discoverAdapters(dir)) {
+    const builtin = canonicalDir(dir) === builtinDir;
+    // Load built-ins from their real location so relative imports resolve through directory aliases.
+    for (const adapter of discoverAdapters(builtin ? builtinDir : dir)) {
       if (!builtin && reserved.has(adapter.name)) {
         log(`adapter discovery: skipping "${adapter.name}" from ${dir} — reserved built-in name`);
         continue;
