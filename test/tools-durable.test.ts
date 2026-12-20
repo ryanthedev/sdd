@@ -13,9 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DaemonHealth } from "../src/daemon/client.ts";
 import type { DaemonExecutor } from "../src/daemon/executor.ts";
-import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus } from "../src/daemon/run-workflow.ts";
+import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus, RunWorkflowStep } from "../src/daemon/run-workflow.ts";
 import type { SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
-import { DAEMON_NOT_RUNNING, type DaemonAccess, type DaemonPort } from "../src/tools/daemon-access.ts";
+import { DAEMON_NOT_RUNNING, defaultDaemonAccess, probeDaemon, type DaemonAccess, type DaemonPort } from "../src/tools/daemon-access.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 import { createSessionTool, inputShape as sessionShape } from "../src/tools/session.ts";
 import type { ToolResult } from "../src/tools/shared.ts";
@@ -178,6 +178,23 @@ function structured(r: ToolResult): Record<string, unknown> {
   return r.structuredContent ?? {};
 }
 
+/** The harness echo (JSON) carried in a turn result's summary. */
+function echoOf(r: ToolResult): Record<string, unknown> {
+  const turn = structured(r).turn;
+  if (typeof turn !== "object" || turn === null || !("summary" in turn) || typeof turn.summary !== "string") {
+    throw new Error("turn result has no summary");
+  }
+  const parsed: unknown = JSON.parse(turn.summary);
+  if (typeof parsed !== "object" || parsed === null) throw new Error("echo is not an object");
+  return { ...parsed };
+}
+
+function indexOf(r: ToolResult): number {
+  const turn = structured(r).turn;
+  if (typeof turn !== "object" || turn === null || !("index" in turn) || typeof turn.index !== "number") throw new Error("no index");
+  return turn.index;
+}
+
 function text(r: ToolResult): string {
   return r.content.map((c) => c.text).join("\n");
 }
@@ -268,6 +285,7 @@ test("a failing durable call is an error and is never re-run standalone", async 
   const r = await createSessionTool(rt, { executor }).handler(sessionArgs.parse({ action: "turn", sessionId: "s1", prompt: "x", adapter: "sess" }));
   expect(r.isError).toBe(true);
   expect(text(r)).toContain("ingress 500");
+  expect(text(r)).toContain("may still be running; check action=status before retrying");
   expect(structured(r)).toMatchObject({ code: "session_failed", mode: "durable" });
   expect(rt.jobStore.list()).toHaveLength(0);
 });
@@ -310,12 +328,12 @@ test("standalone turn runs through the JobStore statefully, then resumes the ven
   const first = await tool.handler(sessionArgs.parse({ action: "turn", sessionId: "s1", prompt: "one", adapter: "sess" }));
   expect(first.isError).toBeUndefined();
   expect(structured(first)).toMatchObject({ mode: "standalone", sessionId: "s1", turn: { index: 1, adapter: "sess", status: "done", vendorSessionId: "vendor-1" } });
-  const firstEcho = JSON.parse(String((structured(first).turn as { summary: string }).summary)) as Record<string, unknown>;
+  const firstEcho = echoOf(first);
   expect(firstEcho).toMatchObject({ prompt: "one", stateful: true, resumeSessionId: null });
 
   const second = await tool.handler(sessionArgs.parse({ action: "turn", sessionId: "s1", prompt: "two" }));
   expect(structured(second)).toMatchObject({ mode: "standalone", turn: { index: 2, adapter: "sess" } });
-  const secondEcho = JSON.parse(String((structured(second).turn as { summary: string }).summary)) as Record<string, unknown>;
+  const secondEcho = echoOf(second);
   expect(secondEcho).toMatchObject({ prompt: "two", stateful: true, resumeSessionId: "vendor-1" });
 
   expect(rt.jobStore.list()).toHaveLength(2);
@@ -328,7 +346,7 @@ test("standalone sessions are isolated by sessionId", async () => {
   await tool.handler(sessionArgs.parse({ action: "turn", sessionId: "a", prompt: "one", adapter: "sess" }));
   const other = await tool.handler(sessionArgs.parse({ action: "turn", sessionId: "b", prompt: "fresh", adapter: "sess" }));
   expect(structured(other)).toMatchObject({ sessionId: "b", turn: { index: 1 } });
-  const echo = JSON.parse(String((structured(other).turn as { summary: string }).summary)) as Record<string, unknown>;
+  const echo = echoOf(other);
   expect(echo.resumeSessionId).toBeNull();
 });
 
@@ -339,7 +357,7 @@ test("concurrent standalone turns on one session run single-flight", async () =>
     tool.handler(sessionArgs.parse({ action: "turn", sessionId: "s1", prompt: "one", adapter: "sess" })),
     tool.handler(sessionArgs.parse({ action: "turn", sessionId: "s1", prompt: "two", adapter: "sess" })),
   ]);
-  const indexes = [a, b].map((r) => (structured(r).turn as { index: number }).index).sort();
+  const indexes = [a, b].map(indexOf).sort();
   expect(indexes).toEqual([1, 2]);
 });
 
@@ -387,7 +405,7 @@ test("a partially up daemon (worker only) counts as stopped", async () => {
 
 // ── workflow ────────────────────────────────────────────────────────────────
 
-const STEPS = [
+const STEPS: RunWorkflowStep[] = [
   { key: "build", kind: "dispatch", prompt: "build it", adapter: "codex", effort: "high" },
   { key: "approve", kind: "wait_signal", signalName: "approve", timeoutMs: 60_000 },
   { key: "pause", kind: "sleep", ms: 10 },
@@ -400,7 +418,8 @@ test("workflow start submits steps to RunWorkflow under the given runId", async 
   const r = await tool.handler(workflowArgs.parse({ action: "start", runId: "run-1", steps: STEPS, cwd: "/repo", onQuota: "wait" }));
   expect(r.isError).toBeUndefined();
   expect(calls.runIds).toEqual(["run-1"]);
-  expect(calls.submits).toEqual([{ steps: STEPS, cwd: "/repo", onQuota: "wait" } as RunWorkflowInput]);
+  const expected: RunWorkflowInput = { steps: STEPS, cwd: "/repo", onQuota: "wait" };
+  expect(calls.submits).toEqual([expected]);
   expect(structured(r)).toEqual({ mode: "durable", runId: "run-1", invocationId: "inv_1" });
 });
 
@@ -431,6 +450,7 @@ test("workflow validates inputs before probing", async () => {
   expect(text(await tool.handler(workflowArgs.parse({ action: "start" })))).toContain("requires steps");
   expect(text(await tool.handler(workflowArgs.parse({ action: "status" })))).toContain("requires a runId");
   expect(text(await tool.handler(workflowArgs.parse({ action: "signal", runId: "r" })))).toContain("requires a signalName");
+  expect(text(await tool.handler(workflowArgs.parse({ action: "start", steps: [STEPS[2], STEPS[2]] })))).toContain('duplicate step key "pause"');
   expect(calls.probes).toBe(0);
   expect(workflowArgs.safeParse({ action: "start", steps: [{ key: "x", kind: "teleport" }] }).success).toBe(false);
   expect(workflowArgs.safeParse({ action: "start", steps: [] }).success).toBe(false);
@@ -470,4 +490,10 @@ test("the production DaemonClient satisfies the injectable DaemonPort", async ()
   const port: DaemonPort = createDaemonClient("http://127.0.0.1:1");
   expect(typeof port.session("s").turn).toBe("function");
   expect(typeof port.runWorkflow("r").workflowSubmit).toBe("function");
+});
+
+test("default daemon access reports a malformed env as a config error without touching the network", async () => {
+  const outcome = await probeDaemon(defaultDaemonAccess({ SDD_WORKER_PORT: "abc" }));
+  expect(outcome.healthy).toBe(false);
+  expect("configError" in outcome && outcome.configError).toContain("SDD_WORKER_PORT");
 });

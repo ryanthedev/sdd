@@ -31,7 +31,8 @@ export const description =
   "generated one; pass it back to continue — the same harness session is resumed). action=status/fork/close inspect, " +
   "branch or end a session. With the sdd daemon running, sessions are durable: one turn at a time per session, " +
   "onQuota:\"wait\" parks until the quota resets, and allowHandoff moves the conversation to another harness on a " +
-  "quota wall. Without the daemon, turn runs in-process (mode: \"standalone\", state lost on server restart) and " +
+  "quota wall. Without the daemon, turn runs in-process (mode: \"standalone\", state lost on server restart and not " +
+  "shared with daemon sessions) and " +
   "status/fork/close report that the daemon must be started (sdd daemon start). Blocks until the turn finishes.";
 
 export const inputShape = {
@@ -227,7 +228,10 @@ export function createSessionTool(rt: Runtime, opts: SessionToolOptions = {}): T
         return await offline(sessionId, args, offlineReason(probe));
       } catch (e) {
         const mode = probe.healthy ? "durable" : "standalone";
-        return err(`session ${args.action} failed (${mode}): ${friendlyMessage(e)}`, { code: "session_failed", mode, sessionId });
+        // A durable turn can outlive the ingress call (long harness run, quota park): say so, so a
+        // caller checks status instead of blindly re-sending the prompt into the mailbox.
+        const hint = probe.healthy && args.action === "turn" ? ` — the turn may still be running; check action=status before retrying` : "";
+        return err(`session ${args.action} failed (${mode}): ${friendlyMessage(e)}${hint}`, { code: "session_failed", mode, sessionId });
       }
     },
   };

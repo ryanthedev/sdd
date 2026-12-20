@@ -142,7 +142,14 @@ export function createWorkflowTool(rt: Runtime, opts: WorkflowToolOptions = {}):
       if (args.action !== "start" && args.runId === undefined) {
         return err(`workflow ${args.action} requires a runId`, { code: "invalid_input" });
       }
-      if (args.action === "start" && args.steps === undefined) return err("workflow start requires steps", { code: "invalid_input" });
+      if (args.action === "start") {
+        if (args.steps === undefined) return err("workflow start requires steps", { code: "invalid_input" });
+        const seen = new Set<string>();
+        for (const step of args.steps) {
+          if (seen.has(step.key)) return err(`workflow start: duplicate step key "${step.key}"`, { code: "invalid_input" });
+          seen.add(step.key);
+        }
+      }
       if (args.action === "signal" && args.signalName === undefined) {
         return err("workflow signal requires a signalName", { code: "invalid_input" });
       }
