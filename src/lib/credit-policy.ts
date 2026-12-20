@@ -30,6 +30,23 @@ import type { UsageSnapshot, UsageWindow } from "../types.ts";
 import type { CooldownEntry } from "./cooldown.ts";
 import type { SpendSummary } from "./ledger.ts";
 import { log } from "./log.ts";
+import {
+  applyExcludeFilter,
+  computeWeightedDeficitRank,
+  DEFAULT_ROUTING_MODE,
+  type EffortLevel,
+  getTaskProfile,
+  mergeTaskProfiles,
+  type ProfileTarget,
+  parseGlobalWeights,
+  parseRoutingMode,
+  type RankedTarget,
+  type ResolvedTargetOptions,
+  type RoutingMode,
+  resolveTargetOptions,
+  type TaskProfile,
+  targetKey,
+} from "./task-profiles.ts";
 
 export type BillingTier = "prepaid" | "metered" | "local";
 export type TaskKind = "default" | "review" | "code" | "spec";
@@ -67,6 +84,11 @@ export interface RouterConfig {
     shift: ShiftPolicyConfig;
   };
   routeOrder: Record<TaskKind, string[]>;
+  /** Named task profiles (built-ins merged with router.json `profiles` / legacy `routeOrder`). */
+  profiles: Record<string, TaskProfile>;
+  /** Global routing weights keyed by adapter or `adapter:model`. */
+  weights: Record<string, number>;
+  routingMode: RoutingMode;
 }
 
 export interface QuotaSample {
@@ -110,6 +132,17 @@ export interface CandidateEvaluation {
 }
 
 export interface GateDecision {
+  /** Resolved task profile name. */
+  profile?: string;
+  /** Dispatch-ready options for the selected/recommended target. */
+  target?: ResolvedTargetOptions;
+  recommendedModel?: string;
+  recommendedEffort?: EffortLevel;
+  /** Top-N distinct healthy targets when a panel was requested. */
+  panel?: ResolvedTargetOptions[];
+  effectiveWeight?: number;
+  targetShare?: number;
+  actualShare?: number;
   allow: boolean;
   decision: "RUN" | "STOP";
   adapter: string;
@@ -164,6 +197,9 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
     code: ["claude", "codex", "agy"],
     spec: ["claude", "codex", "agy"],
   },
+  profiles: mergeTaskProfiles(null),
+  weights: {},
+  routingMode: DEFAULT_ROUTING_MODE,
 };
 
 export function defaultRouterConfigPath(): string {
@@ -209,9 +245,17 @@ export function mergeRouterConfig(raw: unknown): RouterConfig {
       code: [...DEFAULT_ROUTER_CONFIG.routeOrder.code],
       spec: [...DEFAULT_ROUTER_CONFIG.routeOrder.spec],
     },
+    profiles: mergeTaskProfiles(null),
+    weights: {},
+    routingMode: DEFAULT_ROUTING_MODE,
   };
 
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
+  const warnings: string[] = [];
+  base.profiles = mergeTaskProfiles(raw, warnings);
+  base.weights = parseGlobalWeights(raw, warnings);
+  base.routingMode = parseRoutingMode(raw);
+  for (const w of warnings) log(`router: ${w}`);
   const obj = raw as Record<string, unknown>;
 
   const en = stringList(obj.enabled);
@@ -418,6 +462,112 @@ export function appendQuotaSample(snapshot: UsageSnapshot, samplesPath?: string)
   } catch {
     // Best-effort sample persistence: never breaks usage or gate.
   }
+}
+
+export interface RouteSelection {
+  /** Epoch seconds. */
+  t: number;
+  profile: string;
+  adapter: string;
+  model?: string;
+  kind?: string;
+  /** `targetKey` of the selected target (recent-count identity). */
+  key: string;
+}
+
+const ROUTE_HISTORY_RETENTION_SEC = 14 * 86_400;
+
+export function defaultRouteHistoryPath(): string {
+  const stateHome = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
+  return join(stateHome, "sdd", "route-history.jsonl");
+}
+
+function readRouteHistory(historyPath: string): RouteSelection[] {
+  let text: string;
+  try {
+    text = readFileSync(historyPath, "utf8");
+  } catch {
+    return [];
+  }
+  const out: RouteSelection[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const v: unknown = JSON.parse(line);
+      if (typeof v !== "object" || v === null) continue;
+      const r = v as Record<string, unknown>;
+      if (typeof r.t !== "number" || !Number.isFinite(r.t) || typeof r.adapter !== "string" || typeof r.key !== "string") continue;
+      const sel: RouteSelection = {
+        t: r.t,
+        profile: typeof r.profile === "string" ? r.profile : "default",
+        adapter: r.adapter,
+        key: r.key,
+      };
+      if (typeof r.model === "string") sel.model = r.model;
+      if (typeof r.kind === "string") sel.kind = r.kind;
+      out.push(sel);
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return out;
+}
+
+/**
+ * Record one committed route selection (append-only, 0600, lock-serialized
+ * compaction past 128 KiB). Best-effort: never throws.
+ */
+export function appendRouteSelection(
+  selection: { profile: string; target: ProfileTarget },
+  historyPath?: string,
+  nowMs: number = Date.now(),
+): void {
+  if (!historyPath) return;
+  const t = Math.floor(nowMs / 1000);
+  const entry: RouteSelection = {
+    t,
+    profile: selection.profile,
+    adapter: selection.target.adapter,
+    key: targetKey(selection.target),
+  };
+  if (selection.target.model !== undefined) entry.model = selection.target.model;
+  if (selection.target.kind !== undefined) entry.kind = selection.target.kind;
+  try {
+    mkdirSync(dirname(historyPath), { recursive: true, mode: 0o700 });
+    withSamplesLock(historyPath, () => {
+      appendFileSync(historyPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+      try {
+        if (statSync(historyPath).size >= SAMPLE_COMPACT_BYTES) {
+          const cutoff = t - ROUTE_HISTORY_RETENTION_SEC;
+          const kept = readRouteHistory(historyPath).filter((e) => e.t >= cutoff);
+          const tmp = `${historyPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+          writeFileSync(tmp, `${kept.map((e) => JSON.stringify(e)).join("\n")}\n`, { mode: 0o600 });
+          renameSync(tmp, historyPath);
+        }
+      } catch {
+        /* ignore compaction error */
+      }
+    });
+  } catch {
+    // Best-effort: route history never breaks gate or dispatch.
+  }
+}
+
+/** Count committed selections per `targetKey` within the rolling `windowSeconds`. Read-only. */
+export function readRecentAdapterCounts(
+  historyPath: string | undefined,
+  windowSeconds: number,
+  nowMs: number = Date.now(),
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  if (!historyPath) return counts;
+  const nowSec = Math.floor(nowMs / 1000);
+  const cutoff = nowSec - windowSeconds;
+  for (const e of readRouteHistory(historyPath)) {
+    if (e.t < cutoff || e.t > nowSec) continue;
+    counts[e.key] = (counts[e.key] ?? 0) + 1;
+  }
+  return counts;
 }
 
 const RESET_DROP_PTS = 10;
@@ -830,27 +980,35 @@ export function evaluateCandidate(
   };
 }
 
+/** A candidate evaluation bound to the profile target it was evaluated for. */
+interface TargetEval {
+  /** targetKey of the unbound profile target (ranking / recent-count identity). */
+  key: string;
+  target: ProfileTarget;
+  ev: CandidateEvaluation;
+}
+
+const tierRankOf = (t: BillingTier): number => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
+
 /**
  * Strictly transitive ranking over healthy eligible candidates:
  *   1. Billing tier: prepaid < local < metered (prepaid ALWAYS beats metered)
  *   2. Non-tight before tight (within the same billing tier)
  *   3. Verified/unmetered healthy before transient limits-probe failures
- *   4. Configured routeOrder (deterministic tiebreaker, zero cycles)
+ *   4. Weighted-deficit rank (weighted mode) or profile order — deterministic, zero cycles
  */
 function rankHealthyCandidates(
-  evals: readonly CandidateEvaluation[],
-  order: readonly string[],
+  evals: readonly TargetEval[],
+  order: ReadonlyMap<string, number>,
   allowMetered: boolean,
-): CandidateEvaluation[] {
-  const orderIdx = new Map(order.map((name, i) => [name, i]));
-  const eligible = evals.filter((e) => e.healthy && (allowMetered || e.tier !== "metered"));
-  const tierRank = (t: BillingTier) => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
-  const scoreKey = (e: CandidateEvaluation): [number, number, number, number, string] => [
-    tierRank(e.tier),
-    e.tight ? 1 : 0,
-    e.limitsUnavailable ? 1 : 0,
-    orderIdx.get(e.adapter) ?? 999,
-    e.adapter,
+): TargetEval[] {
+  const eligible = evals.filter((e) => e.ev.healthy && (allowMetered || e.ev.tier !== "metered"));
+  const scoreKey = (e: TargetEval): [number, number, number, number, string] => [
+    tierRankOf(e.ev.tier),
+    e.ev.tight ? 1 : 0,
+    e.ev.limitsUnavailable ? 1 : 0,
+    order.get(e.key) ?? 999,
+    e.key,
   ];
   return [...eligible].sort((a, b) => {
     const ka = scoreKey(a);
@@ -864,14 +1022,28 @@ function rankHealthyCandidates(
 
 export interface EvaluateGateInput {
   preferredAdapter?: string;
+  /** Task profile name (built-in or router.json). Wins over `task`. */
+  profile?: string;
+  /** Backward-compatible alias for `profile`. */
   task?: TaskKind;
+  /** Model override for the PREFERRED adapter only (never applied cross-adapter). */
   model?: string;
   kind?: string;
+  /** Targets to drop from routing: adapter, `adapter:model`, or full targetKey. */
+  exclude?: readonly string[];
+  /** Return the top-N distinct healthy targets as `panel`. */
+  panel?: number;
+  /** Recent committed selections keyed by targetKey (weighted-deficit input). */
+  recentCounts?: Readonly<Record<string, number>>;
   observations: readonly AdapterObservation[];
   samples: readonly QuotaSample[];
   config: RouterConfig;
   allowMetered?: boolean;
   nowMs?: number;
+}
+
+function isTaskKind(v: string): v is TaskKind {
+  return v === "default" || v === "review" || v === "code" || v === "spec";
 }
 
 /**
@@ -882,24 +1054,104 @@ export interface EvaluateGateInput {
  *   if tight and a healthier prepaid alternative exists), or `allow: false` when
  *   stopped/cooldown/missing/disabled (plus `recommendedAdapter` for fallback).
  * - Without `preferredAdapter` (or `"auto"`): picks the highest-ranked healthy
- *   adapter for `task`, honoring prepaid-first and `routeOrder`.
+ *   target of the profile, honoring prepaid-first, weight-0 exclusion and
+ *   (in weighted mode) the weighted-deficit order among equally healthy peers.
+ * - Unknown profile name: `allow: false` (never a silent fallback).
  */
 export function evaluateGate(input: EvaluateGateInput): GateDecision {
-  const task: TaskKind = input.task ?? "default";
+  const profileName = input.profile ?? input.task ?? "default";
+  const task: TaskKind = isTaskKind(profileName) ? profileName : (input.task ?? "default");
   const nowMs = input.nowMs ?? Date.now();
   const allowMetered = input.allowMetered === true;
-  const order = input.config.routeOrder[task] ?? input.config.routeOrder.default;
-  const enabledSet = input.config.enabled ? new Set(input.config.enabled) : null;
-
-  const evals = input.observations.map((obs) =>
-    evaluateCandidate(obs, input.samples, input.config, nowMs, { model: input.model, kind: input.kind }),
-  );
-  const poolForAuto = enabledSet ? evals.filter((e) => enabledSet.has(e.adapter)) : evals;
-  const ranked = rankHealthyCandidates(poolForAuto, order, allowMetered);
-
+  const config = input.config;
   const pref = input.preferredAdapter && input.preferredAdapter !== "auto" ? input.preferredAdapter : undefined;
+
+  const profile = getTaskProfile(config.profiles, profileName);
+  if (!profile) {
+    const known = Object.keys(config.profiles).sort().join(", ");
+    return {
+      allow: false,
+      decision: "STOP",
+      adapter: pref ?? "auto",
+      reason: `unknown profile "${profileName}" (known: ${known})`,
+      profile: profileName,
+      task,
+      tier: pref ? billingTierOf(pref, config) : "prepaid",
+      headroomPct: null,
+      candidates: [],
+    };
+  }
+
+  const obsByAdapter = new Map(input.observations.map((o) => [o.adapter, o]));
+  // Profile targets first, then any observed adapter the profile doesn't name (bare target).
+  const allTargets: ProfileTarget[] = profile.targets.map((t) => ({ ...t }));
+  for (const o of input.observations) {
+    if (!allTargets.some((t) => t.adapter === o.adapter)) allTargets.push({ adapter: o.adapter });
+  }
+  const targets = applyExcludeFilter(allTargets, input.exclude).filter((t) => obsByAdapter.has(t.adapter));
+
+  const evalTarget = (target: ProfileTarget, isPref: boolean): TargetEval => {
+    const obs = obsByAdapter.get(target.adapter);
+    const model = isPref ? (input.model ?? target.model) : target.model;
+    const kind = input.kind ?? target.kind ?? profile.kind;
+    const bound: ProfileTarget = { ...target };
+    if (model !== undefined) bound.model = model;
+    if (kind !== undefined) bound.kind = kind;
+    const ev = obs
+      ? evaluateCandidate(obs, input.samples, config, nowMs, { model, kind })
+      : evaluateCandidate({ adapter: target.adapter, binaryPresent: false }, input.samples, config, nowMs, { model, kind });
+    return { key: targetKey(target), target: bound, ev };
+  };
+
+  const evals = targets.map((t) => evalTarget(t, false));
+  const enabledSet = config.enabled ? new Set(config.enabled) : null;
+
+  const ranking: RankedTarget[] = computeWeightedDeficitRank({
+    targets,
+    recentCounts: input.recentCounts,
+    globalWeights: config.weights,
+    routingMode: config.routingMode,
+  });
+  const rankOrder = new Map<string, number>();
+  ranking.forEach((r, i) => {
+    const k = targetKey(r.target);
+    if (!rankOrder.has(k)) rankOrder.set(k, i);
+  });
+  const rankByKey = new Map(ranking.map((r) => [targetKey(r.target), r]));
+  // Weight-0 targets are absent from `ranking` and never auto-routed.
+  const poolForAuto = evals.filter((e) => rankByKey.has(e.key) && (!enabledSet || enabledSet.has(e.ev.adapter)));
+  const rankedKeyed = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered);
+
+  const candidates = evals.map((e) => e.ev);
+  const extras = (sel: TargetEval | undefined): Partial<GateDecision> => {
+    const out: Partial<GateDecision> = { profile: profile.name };
+    if (input.panel !== undefined && input.panel > 0) {
+      const seen = new Set<string>();
+      const panel: ResolvedTargetOptions[] = [];
+      for (const e of rankedKeyed) {
+        if (panel.length >= input.panel) break;
+        if (seen.has(e.target.adapter)) continue;
+        seen.add(e.target.adapter);
+        panel.push(resolveTargetOptions(e.target, {}, profile));
+      }
+      out.panel = panel;
+    }
+    if (!sel) return out;
+    const resolved = resolveTargetOptions(sel.target, {}, profile);
+    out.target = resolved;
+    if (resolved.model !== undefined) out.recommendedModel = resolved.model;
+    if (resolved.effort !== undefined) out.recommendedEffort = resolved.effort;
+    const r = rankByKey.get(sel.key);
+    if (r) {
+      out.effectiveWeight = r.weight;
+      out.targetShare = r.targetShare;
+      out.actualShare = r.actualShare;
+    }
+    return out;
+  };
+
   if (!pref) {
-    const best = ranked[0];
+    const best = rankedKeyed[0];
     if (!best) {
       return {
         allow: false,
@@ -909,42 +1161,54 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
         task,
         tier: "prepaid",
         headroomPct: 0,
-        candidates: evals,
+        candidates,
+        ...extras(undefined),
       };
     }
     return {
       allow: true,
       decision: "RUN",
-      adapter: best.adapter,
-      recommendedAdapter: best.adapter,
-      reason: `selected ${best.adapter} (${best.reason})`,
+      adapter: best.ev.adapter,
+      recommendedAdapter: best.ev.adapter,
+      reason: `selected ${best.ev.adapter} (${best.ev.reason})`,
       task,
-      tier: best.tier,
-      headroomPct: best.headroomPct,
-      candidates: evals,
+      tier: best.ev.tier,
+      headroomPct: best.ev.headroomPct,
+      candidates,
+      ...extras(best),
     };
   }
 
-  const target = evals.find((e) => e.adapter === pref);
-  if (!target) {
-    const fallback = ranked[0];
+  const prefObs = obsByAdapter.get(pref);
+  if (!prefObs) {
+    const fallback = rankedKeyed[0];
     return {
       allow: false,
       decision: "STOP",
       adapter: pref,
-      ...(fallback ? { recommendedAdapter: fallback.adapter } : {}),
+      ...(fallback ? { recommendedAdapter: fallback.ev.adapter } : {}),
       reason: `adapter "${pref}" not discovered`,
       task,
-      tier: billingTierOf(pref, input.config),
+      tier: billingTierOf(pref, config),
       headroomPct: null,
-      candidates: evals,
+      candidates,
+      ...extras(fallback),
     };
   }
 
-  const alt = ranked.find((e) => e.adapter !== pref && !e.tight && !e.limitsUnavailable);
+  const prefTarget = allTargets.find((t) => t.adapter === pref) ?? { adapter: pref };
+  const prefEval = evalTarget(prefTarget, true);
+  const target = prefEval.ev;
+  const prefIdx = evals.findIndex((e) => e.ev.adapter === pref);
+  if (prefIdx >= 0) candidates[prefIdx] = target;
+  else candidates.push(target);
+
+  const altEntry = rankedKeyed.find((e) => e.ev.adapter !== pref && !e.ev.tight && !e.ev.limitsUnavailable);
+  const alt = altEntry?.ev;
 
   if (!target.healthy) {
-    const anyAlt = alt ?? ranked.find((e) => e.adapter !== pref);
+    const anyAltEntry = altEntry ?? rankedKeyed.find((e) => e.ev.adapter !== pref);
+    const anyAlt = anyAltEntry?.ev;
     return {
       allow: false,
       decision: "STOP",
@@ -955,13 +1219,13 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       tier: target.tier,
       headroomPct: target.headroomPct,
       ...(anyAlt ? { shiftAdvisory: { on: true, reason: `${pref} stopped; ${anyAlt.adapter} available` } } : {}),
-      candidates: evals,
+      candidates,
+      ...extras(anyAltEntry),
     };
   }
 
   // Only recommend shifting away from a tight adapter to a non-tight alternative in the same or cheaper tier.
-  const tierRank = (t: BillingTier) => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
-  if (target.tight && alt && tierRank(alt.tier) <= tierRank(target.tier)) {
+  if (target.tight && alt && altEntry && tierRankOf(alt.tier) <= tierRankOf(target.tier)) {
     const shiftReason = `${target.reason}; ${alt.adapter} has headroom (${alt.reason})`;
     return {
       allow: true,
@@ -973,7 +1237,8 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       tier: target.tier,
       headroomPct: target.headroomPct,
       shiftAdvisory: { on: true, reason: shiftReason },
-      candidates: evals,
+      candidates,
+      ...extras(altEntry),
     };
   }
 
@@ -986,6 +1251,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     tier: target.tier,
     headroomPct: target.headroomPct,
     shiftAdvisory: { on: false, reason: target.tight ? "no healthier shift target available" : `${pref} has headroom` },
-    candidates: evals,
+    candidates,
+    ...extras(prefEval),
   };
 }

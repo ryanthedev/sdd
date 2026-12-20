@@ -34,6 +34,8 @@ export interface Runtime {
   quotaSamplesPath?: string;
   /** Router / credit-policy config path (`~/.config/sdd/router.json`). Undefined = defaults (tests). */
   routerConfigPath?: string;
+  /** Committed route-selection history (weighted routing). Undefined = none (tests). */
+  routeHistoryPath?: string;
 }
 
 export interface RuntimeOptions {
@@ -43,6 +45,7 @@ export interface RuntimeOptions {
   cooldownPath?: string;
   quotaSamplesPath?: string;
   routerConfigPath?: string;
+  routeHistoryPath?: string;
   /** Override for tests — a temp dir with fixture adapter files. */
   adaptersDir?: string;
   jobStoreOptions?: JobStoreOptions;
@@ -58,6 +61,7 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
     cooldownPath: opts.cooldownPath,
     quotaSamplesPath: opts.quotaSamplesPath,
     routerConfigPath: opts.routerConfigPath,
+    routeHistoryPath: opts.routeHistoryPath,
   };
 }
 

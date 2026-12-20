@@ -674,3 +674,158 @@ export function parseResult(s) { return { status: "done", summary: s.trim(), art
     expect(exitCode).toBe(parsed.allow ? 0 : 1);
   });
 });
+
+describe("task profiles, weights, exclude, panel, and route history in the gate", () => {
+  const nowMs = 1_700_200_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const fableObs = {
+    adapter: "claude",
+    binaryPresent: true,
+    snapshot: {
+      adapter: "claude",
+      fetchedAt: nowMs,
+      plan: "subscription" as const,
+      windows: [
+        { name: "weekly", usedPercent: 10, windowMinutes: 10080, resetsAt: nowSec + 3 * 86400 },
+        { name: "weekly-fable", usedPercent: 80, windowMinutes: 10080, resetsAt: nowSec + 3 * 86400 },
+      ],
+      credits: null,
+      limitReached: null,
+      individualLimit: null,
+      spendControlReached: null,
+      resetCredits: null,
+    },
+  };
+  const plain = (adapter: string) => ({
+    adapter,
+    binaryPresent: true,
+    ...(adapter === "claude" || adapter === "codex"
+      ? {
+          snapshot: {
+            adapter,
+            fetchedAt: nowMs,
+            plan: "subscription" as const,
+            windows: [{ name: "weekly", usedPercent: 5, windowMinutes: 10080, resetsAt: nowSec + 3 * 86400 }],
+            credits: null,
+            limitReached: null,
+            individualLimit: null,
+            spendControlReached: null,
+            resetCredits: null,
+          },
+        }
+      : {}),
+  });
+
+  test("unknown profile is refused with allow:false, never a silent fallback", () => {
+    const d = evaluateGate({ profile: "nope", observations: [plain("agy")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(d.allow).toBe(false);
+    expect(d.decision).toBe("STOP");
+    expect(d.reason).toContain('unknown profile "nope"');
+  });
+
+  test("task alias still selects the legacy route order; profile emits Floor additive fields without a shift key", () => {
+    const d = evaluateGate({ task: "review", observations: [plain("claude"), plain("codex"), plain("agy")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(d.recommendedAdapter).toBe("codex");
+    expect(d.profile).toBe("review");
+    expect(d.task).toBe("review");
+    expect(d.target).toEqual({ adapter: "codex", model: "gpt-6.3-astra", effort: "high", readOnly: true });
+    expect(d.recommendedModel).toBe("gpt-6.3-astra");
+    expect(d.recommendedEffort).toBe("high");
+    expect((d as unknown as Record<string, unknown>).shift).toBeUndefined();
+  });
+
+  test("Fable caps apply only to Fable targets, never cross-adapter", () => {
+    const cfg = mergeRouterConfig({ profiles: { fabled: { targets: [{ adapter: "claude", model: "fable" }, { adapter: "codex" }] } } });
+    const fab = evaluateGate({ profile: "fabled", observations: [fableObs, plain("codex")], samples: [], config: cfg, nowMs });
+    expect(fab.recommendedAdapter).toBe("codex");
+    // Default profile's claude target is sonnet → Fable window never blocks it.
+    const def = evaluateGate({ observations: [fableObs, plain("codex")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(def.recommendedAdapter).toBe("claude");
+    // Explicit model "fable" for codex as preferred must not hit Claude Fable caps.
+    const cx = evaluateGate({ preferredAdapter: "codex", model: "fable", observations: [fableObs, plain("codex")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(cx.allow).toBe(true);
+  });
+
+  test("weight-0 targets are skipped and exclude drops targets", () => {
+    const cfg = mergeRouterConfig({ weights: { claude: 0 } });
+    const obs = [plain("claude"), plain("codex"), plain("agy")];
+    expect(evaluateGate({ observations: obs, samples: [], config: cfg, nowMs }).recommendedAdapter).toBe("codex");
+    const ex = evaluateGate({ exclude: ["claude", "codex"], observations: obs, samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(ex.recommendedAdapter).toBe("agy");
+    expect(ex.candidates.map((c) => c.adapter)).toEqual(["agy"]);
+  });
+
+  test("weighted mode ranks equally healthy same-tier targets by deficit, deterministically", () => {
+    const cfg = mergeRouterConfig({ routingMode: "weighted", weights: { claude: 1, codex: 1, agy: 2 } });
+    const obs = [plain("claude"), plain("codex"), plain("agy")];
+    const fresh = evaluateGate({ observations: obs, samples: [], config: cfg, nowMs });
+    expect(fresh.recommendedAdapter).toBe("agy");
+    expect(fresh.effectiveWeight).toBe(2);
+    expect(fresh.targetShare).toBe(0.5);
+    expect(fresh.actualShare).toBe(0);
+    const recentCounts = { "agy:gemini-4-neon-medium": 4, "claude:sonnet": 0, "codex:gpt-6.3-astra": 1 };
+    const d1 = evaluateGate({ observations: obs, samples: [], config: cfg, nowMs, recentCounts });
+    const d2 = evaluateGate({ observations: [...obs].reverse(), samples: [], config: cfg, nowMs, recentCounts });
+    expect(d1.recommendedAdapter).toBe("claude");
+    expect(d2.recommendedAdapter).toBe("claude");
+    // Priority mode ignores deficits.
+    const pri = evaluateGate({ observations: obs, samples: [], config: mergeRouterConfig({ routingMode: "priority" }), nowMs, recentCounts });
+    expect(pri.recommendedAdapter).toBe("claude");
+    expect(pri.recommendedModel).toBe("sonnet");
+  });
+
+  test("weighted ranking never lets metered beat prepaid", () => {
+    const cfg = mergeRouterConfig({ routingMode: "weighted", profiles: { mix: { targets: [{ adapter: "claude", weight: 1 }, { adapter: "grok", weight: 100 }] } } });
+    const d = evaluateGate({ profile: "mix", allowMetered: true, observations: [plain("claude"), plain("grok")], samples: [], config: cfg, nowMs, recentCounts: { claude: 50 } });
+    expect(d.recommendedAdapter).toBe("claude");
+  });
+
+  test("panel returns top-N distinct healthy targets", () => {
+    const d = evaluateGate({ profile: "review", panel: 2, observations: [plain("claude"), plain("codex"), plain("agy")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
+    expect(d.panel?.map((p) => p.adapter)).toEqual(["codex", "claude"]);
+  });
+
+  test("route history: 0600 append, rolling-window counts, compaction keeps recent entries", async () => {
+    const { appendRouteSelection, readRecentAdapterCounts } = await import("../src/lib/credit-policy.ts");
+    const { statSync, readFileSync } = await import("node:fs");
+    const dir = freshDir();
+    const p = join(dir, "route-history.jsonl");
+    appendRouteSelection({ profile: "code", target: { adapter: "codex", model: "gpt-6.3-astra" } }, p, nowMs - 2 * 86_400_000);
+    appendRouteSelection({ profile: "code", target: { adapter: "codex", model: "gpt-6.3-astra" } }, p, nowMs);
+    appendRouteSelection({ profile: "code", target: { adapter: "claude" } }, p, nowMs);
+    expect(statSync(p).mode & 0o777).toBe(0o600);
+    expect(readRecentAdapterCounts(p, 86_400, nowMs)).toEqual({ "codex:gpt-6.3-astra": 1, claude: 1 });
+    expect(readRecentAdapterCounts(join(dir, "missing.jsonl"), 86_400, nowMs)).toEqual({});
+    const big = "x".repeat(200);
+    for (let i = 0; i < 700; i++) appendRouteSelection({ profile: big, target: { adapter: "agy" } }, p, nowMs - 30 * 86_400_000);
+    appendRouteSelection({ profile: "code", target: { adapter: "agy" } }, p, nowMs);
+    const lines = readFileSync(p, "utf8").trim().split("\n");
+    expect(lines.length).toBeLessThan(700);
+    expect(readRecentAdapterCounts(p, 86_400, nowMs)).toEqual({ "codex:gpt-6.3-astra": 1, claude: 1, agy: 1 });
+  });
+
+  test("gate MCP tool is read-only; runGate commit:true records; cachedOnly stays non-blocking", async () => {
+    const { runGate } = await import("../src/tools/gate.ts");
+    const { existsSync, readFileSync } = await import("node:fs");
+    const dir = freshDir();
+    const routeHistoryPath = join(dir, "route-history.jsonl");
+    const rt = createRuntime({ routeHistoryPath, cooldownPath: join(dir, "cd.json"), ledgerPath: join(dir, "ledger.jsonl"), budgetPath: join(dir, "budget.json") });
+    const tool = createGateTool(rt);
+    await tool.handler({ adapter: "auto", profile: "fast" } as never);
+    expect(existsSync(routeHistoryPath)).toBe(false);
+    const unknown = await runGate(rt, { profile: "nope", cachedOnly: true, commit: true });
+    expect(unknown.allow).toBe(false);
+    expect(existsSync(routeHistoryPath)).toBe(false);
+    const t0 = Date.now();
+    const d = await runGate(rt, { profile: "fast", cachedOnly: true, commit: true });
+    expect(Date.now() - t0).toBeLessThan(1000);
+    if (d.allow) {
+      const line = JSON.parse(readFileSync(routeHistoryPath, "utf8").trim());
+      expect(line.profile).toBe("fast");
+      expect(line.adapter).toBe(d.recommendedAdapter);
+    } else {
+      expect(existsSync(routeHistoryPath)).toBe(false);
+    }
+    expect(formatGateDecision(d)).toContain("profile fast");
+  });
+});

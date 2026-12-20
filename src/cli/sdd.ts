@@ -11,7 +11,7 @@
  *   sdd preflight
  */
 import { defaultCooldownPath } from "../lib/cooldown.ts";
-import { defaultQuotaSamplesPath, defaultRouterConfigPath, type TaskKind } from "../lib/credit-policy.ts";
+import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath, type TaskKind } from "../lib/credit-policy.ts";
 import { governorDir } from "../lib/governor.ts";
 import { appendLedger } from "../lib/ledger.ts";
 import { preflight } from "../lib/preflight.ts";
@@ -82,6 +82,7 @@ async function main(): Promise<void> {
     governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
+    routeHistoryPath: defaultRouteHistoryPath(),
     routerConfigPath: defaultRouterConfigPath(),
     jobStoreOptions: {
       ledger: (entry) => appendLedger(entry),

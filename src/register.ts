@@ -14,7 +14,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { z } from "zod";
 import { defaultCooldownPath } from "./lib/cooldown.ts";
-import { defaultQuotaSamplesPath, defaultRouterConfigPath } from "./lib/credit-policy.ts";
+import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "./lib/credit-policy.ts";
 import { defaultJobHistoryPath } from "./lib/job-history.ts";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
@@ -124,6 +124,7 @@ export async function startServer(): Promise<void> {
     governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
+    routeHistoryPath: defaultRouteHistoryPath(),
     routerConfigPath: defaultRouterConfigPath(),
     jobStoreOptions: {
       ledger: (entry) => appendLedger(entry),

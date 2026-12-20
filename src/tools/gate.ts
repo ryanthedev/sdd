@@ -17,12 +17,14 @@ import { activeCooldown } from "../lib/cooldown.ts";
 import {
   type AdapterObservation,
   appendQuotaSample,
+  appendRouteSelection,
   evaluateGate,
   type GateDecision,
   loadRouterConfig,
   readQuotaSamples,
-  type TaskKind,
+  readRecentAdapterCounts,
 } from "../lib/credit-policy.ts";
+import { applyExcludeFilter, getTaskProfile } from "../lib/task-profiles.ts";
 import { loadBudget, readLedgerChecked, summarizeSpend } from "../lib/ledger.ts";
 import { readAdapterLimits, readCachedAdapterLimits } from "../lib/limits.ts";
 import { listAdapters, type Runtime } from "./runtime.ts";
@@ -45,7 +47,23 @@ export const inputShape = {
   task: z
     .enum(["default", "review", "code", "spec"])
     .optional()
-    .describe('Task profile used for default route ordering when selecting or shifting adapters. Default "default".'),
+    .describe('Backward-compatible alias for `profile` (default|review|code|spec). Default "default".'),
+  profile: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Task profile name (built-in: default, fast, spec, code, review, deep, vision, image; or router.json `profiles`). Wins over `task`. Unknown names are refused.'),
+  exclude: z
+    .array(z.string().min(1))
+    .optional()
+    .describe('Targets to exclude from routing: adapter name, "adapter:model", or full target key.'),
+  panel: z
+    .number()
+    .int()
+    .min(1)
+    .max(10)
+    .optional()
+    .describe("Also return the top-N distinct healthy targets as `panel` (for multi-reviewer panels)."),
   model: z
     .string()
     .min(1)
@@ -78,15 +96,18 @@ export async function runGate(
     /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
     cachedOnly?: boolean;
     filterAdapter?: (adapter: Adapter) => boolean;
+    /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
+    commit?: boolean;
   } = {},
 ): Promise<GateDecision> {
   const probeStartMs = Date.now();
-  const task: TaskKind = args.task ?? "default";
+  const profileName = args.profile ?? args.task ?? "default";
   const config = loadRouterConfig(rt.routerConfigPath);
   const all = listAdapters(rt);
   const byName = new Map(all.map((a) => [a.name, a]));
 
-  const defaultOrder = config.routeOrder[task] ?? config.routeOrder.default;
+  const profile = getTaskProfile(config.profiles, profileName);
+  const defaultOrder = profile ? applyExcludeFilter(profile.targets, args.exclude).map((t) => t.adapter) : [];
   const candidateNames = new Set<string>(
     args.candidates && args.candidates.length > 0 ? args.candidates : defaultOrder,
   );
@@ -178,9 +199,13 @@ export async function runGate(
   });
 
   const samples = readQuotaSamples(rt.quotaSamplesPath);
-  return evaluateGate({
+  const recentCounts = readRecentAdapterCounts(rt.routeHistoryPath, config.pacing.windowSeconds, evalNowMs);
+  const decision = evaluateGate({
     preferredAdapter: args.adapter,
-    task,
+    profile: profileName,
+    exclude: args.exclude,
+    panel: args.panel,
+    recentCounts,
     model: args.model,
     kind: args.kind,
     observations,
@@ -189,6 +214,12 @@ export async function runGate(
     allowMetered: args.allowMetered,
     nowMs: evalNowMs,
   });
+  if (args.commit === true && decision.allow) {
+    const chosen = decision.recommendedAdapter ?? decision.adapter;
+    const target = decision.target && decision.target.adapter === chosen ? decision.target : { adapter: chosen };
+    appendRouteSelection({ profile: decision.profile ?? profileName, target }, rt.routeHistoryPath, evalNowMs);
+  }
+  return decision;
 }
 
 export function formatGateDecision(d: GateDecision): string {
@@ -197,6 +228,18 @@ export function formatGateDecision(d: GateDecision): string {
       ? ` -> recommend ${d.recommendedAdapter}`
       : "";
   const head = `${d.adapter}: ${d.decision}${shiftNote} (${d.reason})`;
+  const meta: string[] = [];
+  if (d.profile) meta.push(`profile ${d.profile}`);
+  if (d.target) {
+    const t = d.target;
+    meta.push(`target ${t.adapter}${t.model ? `:${t.model}` : ""}${t.effort ? ` effort ${t.effort}` : ""}${t.kind ? ` kind ${t.kind}` : ""}`);
+  }
+  if (typeof d.effectiveWeight === "number") {
+    const pct = (x: number | undefined) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "?");
+    meta.push(`weight ${d.effectiveWeight} (target ${pct(d.targetShare)}, actual ${pct(d.actualShare)})`);
+  }
+  if (d.panel) meta.push(`panel ${d.panel.map((p) => (p.model ? `${p.adapter}:${p.model}` : p.adapter)).join(", ")}`);
+  const metaLine = meta.length > 0 ? [`  ${meta.join(" · ")}`] : [];
   const rows = d.candidates.map((c) => {
     const hr = c.headroomPct !== null ? `${c.headroomPct}% headroom` : "unmeasured";
     const burst = typeof c.used24hPct === "number" ? `, 24h +${c.used24hPct}%` : "";
@@ -204,7 +247,7 @@ export function formatGateDecision(d: GateDecision): string {
     const statusLabel = c.status.toLowerCase();
     return `  ${c.adapter} [${c.tier}] ${statusLabel} (${hr}${burst}) — ${c.reason}`;
   });
-  return [head, ...rows].join("\n");
+  return [head, ...metaLine, ...rows].join("\n");
 }
 
 export function createGateTool(rt: Runtime): ToolModule<typeof inputShape> {
@@ -214,7 +257,8 @@ export function createGateTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: GateInput) => {
-      const decision = await runGate(rt, args);
+      // Read-only: the MCP tool never commits a route selection.
+      const decision = await runGate(rt, { ...args, commit: false });
       return ok(formatGateDecision(decision), decision as unknown as Record<string, unknown>);
     },
   };
