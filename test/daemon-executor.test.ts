@@ -57,7 +57,7 @@ export const supportsReadOnly = true;
 export const effortLevels = ["low", "high"];
 export function injectContract(prompt) { return prompt; }
 export function buildArgs(prompt, opts) {
-  const resume = opts.resumeSessionId ?? "none";
+  const resume = opts.resumeSessionId ?? (opts.sessionId ? "new:" + opts.sessionId : "none");
   return [${JSON.stringify(BUN)}, "-e", "process.stdout.write('DONE ' + process.argv[1] + ' resume=' + process.argv[2])", prompt, String(resume)];
 }
 export function parseResult(stdout) {
@@ -270,6 +270,12 @@ test("DaemonExecutor is satisfiable by a plain object literal (no spawn, no serv
 // ── runtime bridge ──────────────────────────────────────────────────────────
 
 describe("createRuntimeExecutor", () => {
+  test("executeHarness forwards the initial vendor session id", async () => {
+    const ex = createRuntimeExecutor(newRuntime({ "dx-ok.ts": OK_ADAPTER }));
+    const out = await ex.executeHarness({ adapter: "dx-ok", prompt: "start", stateful: true, sessionId: "initial" });
+    expect(out.summary).toBe("DONE start resume=new:initial");
+  });
+
   test("executeHarness runs to terminal and returns a JSON-safe outcome", async () => {
     const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER });
     const ex = createRuntimeExecutor(rt);

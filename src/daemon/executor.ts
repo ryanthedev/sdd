@@ -197,6 +197,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
         ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
         ...(input.stateful !== undefined ? { stateful: input.stateful } : {}),
+        ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
         ...(input.resumeSessionId !== undefined ? { resumeSessionId: input.resumeSessionId } : {}),
       };
 
