@@ -8,8 +8,10 @@ description: >-
   preflight, session, workflow). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
   poll-vs-block waits, harness
-  gotchas, auth health checks, and recipes: quota-first routing, parallel
-  writers in git worktrees, and multi-vendor ensemble reviews ranked by agreement.
+  gotchas, auth health checks, durable multi-turn sessions and workflows on the
+  optional Restate-backed sdd daemon, and recipes: quota-first routing, parallel
+  writers in git worktrees, multi-vendor ensemble reviews ranked by agreement,
+  and durable sessions/workflows with human-in-the-loop signals.
   Use when delegating a task to a CLI
   harness, getting a second opinion or ensemble review, generating an image,
   fanning out or racing implementations, or checking
@@ -22,8 +24,10 @@ when_to_use: >-
   all the models review this", "ensemble review", "generate an image",
   "delegate this to a subagent", "fan this out", "have codex and agy both try
   it", "run these in parallel", "audit this whole repo",
-  "how much codex quota is left", "is the harness logged in". Use before
-  calling any sdd MCP tool.
+  "how much codex quota is left", "how much agy quota is left", "is the harness
+  logged in", "keep a conversation going with codex", "wait for the quota to
+  reset and continue", "run this pipeline and wait for my approval", "start the
+  sdd daemon". Use before calling any sdd MCP tool.
 ---
 
 # Subagent-driven development
@@ -131,7 +135,9 @@ For the common cases there are two plugin subagents that run the codex procedure
 | Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"`/`"persistent"` (`gpt-6.3-astra` default) or `claude` with `model:"opus"` (`claude-opus-5-5`) / `model:"fable"` (`claude-fable-5-2`), `effort:"high"` |
 | Fast/cheap spot-check | `dispatch(adapter:"auto", profile:"fast")` (claude `haiku`, codex `gpt-6-luna`, agy `gemini-helium-low`), or `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |
 | What models & effort levels exist right now? | `list_models` — live catalog, no tokens, no work unit |
-| Am I about to hit a quota wall? | `usage` or `gate` — live Claude & Codex meters, cooldowns, and shift recommendations |
+| Am I about to hit a quota wall? | `usage` or `gate` — live Claude, Codex & agy meters (agy: `gemini-5h`/`gemini-weekly`/`third-party-5h`/`third-party-weekly`), cooldowns, and shift recommendations |
+| Multi-turn conversation with one harness | `session(action:"turn", ...)` — see [§7](#7-durable-sessions-and-workflows-the-sdd-daemon) |
+| Multi-step run that sleeps, waits out a quota wall, or waits for a human | `workflow(action:"start", steps)` on the sdd daemon — see [§7](#7-durable-sessions-and-workflows-the-sdd-daemon) |
 | Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
@@ -194,7 +200,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, signalName?, payload?)` (daemon-backed; see the reference). Fifteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, cwd?, onQuota?, signalName?, payload?)` (daemon-backed; see §7 and the reference). Fifteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 
@@ -202,9 +208,39 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 | Recipe | One line |
 |---|---|
-| **Quota-first routing** | Call `usage("codex")` before a fan-out; spend prepaid quota that resets anyway before metered keys. Let `profile` + `adapter:"auto"` pick the healthy target, and weight targets in router.json to spread load. On `agy: QUOTA_EXHAUSTED`, move Claude-model work to the `claude` adapter until the reset |
+| **Quota-first routing** | Call `usage("codex")` and `usage("agy")` before a fan-out; spend prepaid quota that resets anyway before metered keys. Let `profile` + `adapter:"auto"` pick the healthy target, and weight targets in router.json to spread load. On `agy: QUOTA_EXHAUSTED`, move Claude-model work to the `claude` adapter until the reset |
 | **Parallel writers in worktrees** | One `git worktree` per writer, so implementations run in parallel or race each other; Claude reviews and merges |
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
-| **Repo-scale targeting** | `gemini` ranks every routine by likely defect (unmeasured); reviewers read the top 20–30%. Never for pruning a PR review |
+| **Durable sessions and workflows** | `sdd daemon start`, then `session` for multi-turn work that resumes the same harness (and waits out or hands off on a quota wall), or `workflow` for a multi-step run that sleeps, parks on quota, or waits for a human `signal` |
 
 Two decision-model rules hold everywhere: **rank by its probabilities, never threshold them** (calibration is unmeasured), and **never use it to judge whether a finding is true** (untested; the reviewer's own severity and agreement outrank it).
+
+## 7. Durable sessions and workflows: the sdd daemon
+
+Everything above runs inside the MCP server: a job dies with it, and nothing waits longer than one `wait`. The optional **sdd daemon** (Restate `restate-server` plus a Bun worker, both on `127.0.0.1`) adds work that outlives the server. Start it once with `bun run sdd daemon start` (needs `restate-server` on `PATH`), or `sdd daemon install` for LaunchAgents that survive reboot (use one or the other; `start` refuses while the LaunchAgents are serving). `sdd daemon status` shows health; `sdd daemon stop` / `uninstall` reverse them. Inspect live invocations, journals, and session state in the Restate Admin UI at `http://127.0.0.1:9070`. Architecture, ports, files, and env overrides: [`docs/reference.md`](../../docs/reference.md#durable-daemon-restate).
+
+| Want | Use |
+|---|---|
+| One bounded task, result now | `dispatch` + `wait` (no daemon needed) |
+| A conversation: follow-ups that need the harness to remember earlier turns | `session(action:"turn", sessionId?, prompt, adapter\|profile, ...)`; pass the returned `sessionId` back on each turn |
+| A pipeline: implement → review → wait for approval → land, or a job that must sit out a quota reset | `workflow(action:"start", runId?, steps)`, then `workflow(action:"status")` / `workflow(action:"signal")` |
+
+**Sessions.**
+- The first turn pins the harness and `cwd`; later turns resume that harness's own session.
+- Turns run one at a time per session (single-flight). Never send two turns of one session in parallel; use `fork` for a branch.
+- `onQuota` decides what a walled turn does:
+  - `"fail"` (default) returns the failure.
+  - `"wait"` parks the session durably until the reset, then retries once. A reset more than 6 h out is refused. Daemon only.
+  - `"fallback"` (or `allowHandoff: true`) moves to another harness with a transcript of the earlier turns. The result says `handoff: true`.
+- Without the daemon, `turn` still works (`mode: "standalone"`), but its state dies with the server, and `onQuota:"wait"`, `status`, `fork`, and `close` are refused with `daemon_unavailable`. Run `sdd daemon start`; don't retry the call elsewhere.
+- A failed durable turn may still have run. Check `session(action:"status")` before you resend it.
+
+**Workflows.**
+- Steps are `dispatch`, `session_turn`, `sleep`, and `wait_signal`. Each has a unique `key`.
+- Later prompts can use `{{steps.<key>.summary}}` and `{{signals.<name>}}`.
+- A failed step stops the run unless it sets `continueOnError: true`.
+- `start` returns at once. Poll `status` (`running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`) rather than blocking.
+- Resume a `wait_signal` step with `workflow(action:"signal", runId, signalName, payload)` or `sdd signal <runId> <signalName> '<json>'`.
+- There is no fallback without the daemon: every action returns `daemon_unavailable`.
+
+**Concurrency still applies.** The daemon serializes turns *within* one session, nothing else. Two sessions, two workflows, or a workflow and a `dispatch` writing the same `cwd` still collide (§1). Give writers separate worktrees. Worked examples are in [recipe 4](references/recipes.md#4-durable-sessions-and-workflows).

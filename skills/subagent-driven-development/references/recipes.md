@@ -1,6 +1,6 @@
 # Recipes: running sdd at full strength
 
-Three recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
+Four recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
 
 ## Contents
 
@@ -9,12 +9,13 @@ Three recipes that combine the sdd tools into bigger moves. Each one stays hones
 | [1. Quota-first routing](#1-quota-first-routing) | Before any fan-out of three or more jobs | Spend prepaid quota (`claude`, `codex`, `agy`) before metered keys |
 | [2. Parallel writers in worktrees](#2-parallel-writers-in-worktrees) | Two or more implementation jobs, or a bake-off | One `git worktree` (or `isolation: "worktree"`) per writer, Claude merges |
 | [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
+| [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work, a quota wall worth waiting out, or a human approval gate | `session` / `workflow` on the Restate-backed sdd daemon |
 
 ## 1. Quota-first routing
 
 claude, codex, and agy run on accounts you already pay for, and their quota windows reset whether you used them or not. grok, kimi, qwen, and mistral bill per token. So the cheapest job is the one that spends surplus you have already bought.
 
-1. **Read the meter once:** `usage(adapter:"codex")` before a fan-out. It costs no tokens and is cached about 60 s, so one call covers the whole batch.
+1. **Read the meters once:** `usage(adapter:"codex")` and `usage(adapter:"agy")` before a fan-out. Neither costs tokens and both are cached about 60 s, so one call each covers the whole batch. With the sdd daemon running, `gate` reads the warm `QuotaPool` snapshots it polls every 3 min instead of probing.
 2. **Route by what it says:**
 
 | `usage` shows | Do |
@@ -23,7 +24,7 @@ claude, codex, and agy run on accounts you already pay for, and their quota wind
 | Window nearly used up | Keep codex for the job that most needs it (the hard implementation, the `effort:"high"` review) and send breadth to the metered roster |
 | `limitReached` set | Don't dispatch codex. Route to agy or the metered roster. readOnly agy cannot run `git diff`, so paste the diff into the prompt |
 
-3. **agy has no meter, but its wall is legible.** agy exports no limits reading, so `usage` can't see it ahead of time; never read a missing agy reading as "plenty left". When agy is out, the job fails within a few seconds with a summary that starts `agy: QUOTA_EXHAUSTED scope=<third-party|individual> resets_in=<time>` (same token for `agy-image` and `agy-vision`). Then:
+3. **agy has a live meter and a legible wall.** `usage(adapter:"agy")` runs `agy usage` (no model call, zero tokens; verified agy 1.6.1, 2026-12-19) and reports four windows: `gemini-5h` and `gemini-weekly` for Gemini models, `third-party-5h` and `third-party-weekly` for agy's Claude and GPT models. Read the pool that matches the model you plan to send: a full third-party window does not stop Gemini work. A failed or unparsed `agy usage` reports an error, never `0%`; don't read a missing reading as "plenty left". The meter can lag, so the wall stays the backstop: when agy is out, the job fails within a few seconds with a summary that starts `agy: QUOTA_EXHAUSTED scope=<third-party|individual> resets_in=<time>` (same token for `kind:"image"` and `kind:"vision"`). Then:
 
 | `scope` | What's out | Re-dispatch the same prompt on |
 |---|---|---|
@@ -102,3 +103,57 @@ Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every dist
 2. **Reviewer severity, high to low** (the highest severity any reviewer gave).
 
 **Step 4: verify.** Read the code for the top clusters and mark each one confirmed or rejected.
+
+## 4. Durable sessions and workflows
+
+`dispatch` jobs live and die with the MCP server. When the work is a conversation, a run that must sit out a quota reset, or a pipeline that waits for a human, put it on the sdd daemon instead: Restate journals every step, so a crash or restart resumes the run without re-running finished harnesses.
+
+**Start the daemon once.**
+
+```bash
+bun run sdd daemon start      # restate-server (8080 ingress, 9070 admin) + Bun worker (9080), all on 127.0.0.1
+bun run sdd daemon status     # health, pids, URLs, served services
+# or, to survive reboot:  bun run sdd daemon install   (LaunchAgents; don't also run start)
+```
+
+`restate-server` must be on `PATH`. The Restate Admin UI at `http://127.0.0.1:9070` shows every invocation, its journal, and `Session` / `QuotaPool` state. Use it to see why a run is parked.
+
+**A session that survives a quota wall.** Iterating on one change with the same harness:
+
+```
+session(action:"turn", prompt:"Review src/lib/jobs.ts for races; list findings", profile:"review", readOnly:true, onQuota:"wait")
+  → { sessionId: "…", turn: {...} }
+session(action:"turn", sessionId:"…", prompt:"Write a failing test for finding 1")
+session(action:"status", sessionId:"…")    # turns, current adapter, waiting_quota?
+session(action:"close", sessionId:"…")
+```
+
+- **`onQuota:"wait"`** parks the session until the harness's reset, then retries the turn once. It is the right call when only this harness will do, like a long codex conversation. A reset more than 6 h out is refused.
+- **`allowHandoff:true`** moves to another harness instead and sends it a transcript of the earlier turns. Use it when continuity matters more than the vendor.
+- **Fork, don't fan out.** Turns of one session run one at a time. To try two directions, `fork` the session and continue each seed separately.
+- **From a script:** `sdd session turn <id> "<prompt>" --profile review --read-only --on-quota wait`, then `sdd session status <id>` and `sdd session close <id>`.
+
+**A workflow with an approval gate.** Implement, review, wait for a human, then finish:
+
+```
+workflow(action:"start", runId:"release-7", cwd:"/path/to/worktree", onQuota:"wait", steps:[
+  { key:"impl",    kind:"dispatch", profile:"code", prompt:"Implement the change described in TASK.md; commit it" },
+  { key:"review",  kind:"dispatch", profile:"review", readOnly:true,
+    prompt:"Review the last commit. Implementer said: {{steps.impl.summary}}" },
+  { key:"approve", kind:"wait_signal", signalName:"approve", timeoutMs:86400000 },
+  { key:"notes",   kind:"dispatch", profile:"fast",
+    prompt:"Write release notes. Review: {{steps.review.summary}}. Approver note: {{signals.approve}}" }
+])
+workflow(action:"status", runId:"release-7")    # waiting_signal, waitingFor: "approve"
+workflow(action:"signal", runId:"release-7", signalName:"approve", payload:{ ok:true, note:"ship it" })
+```
+
+From a terminal, `sdd workflow status release-7` and `sdd signal release-7 approve '{"ok":true,"note":"ship it"}'` do the same. Starting a workflow is MCP-only.
+
+Gotchas:
+
+- **Every step key must be unique.** Duplicates are refused up front. A failed step stops the run unless it sets `continueOnError: true`.
+- **Poll, don't block.** `start` returns at once. Check `status` between other work. `waiting_quota` and `sleeping` are healthy states, not hangs.
+- **readOnly agy still can't list files.** A `review` step routed to agy needs the diff in its prompt. Paste the diff, or pin that step's `adapter` to `codex` or `claude` (workflow steps take no `exclude`).
+- **One writer per tree.** The daemon doesn't serialize workflows or sessions that share a `cwd`. Give each writing workflow its own worktree (recipe 2).
+- **No daemon, no workflow.** With the daemon stopped, `workflow` returns `daemon_unavailable`, and `session` keeps only standalone `turn`. Start the daemon; don't rebuild the pipeline from bare `dispatch` calls.

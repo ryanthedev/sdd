@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 15 MCP tools, 11 adapters, billing tiers, video pipeline setup, helper subagents, and CLI entrypoints.
+Detailed reference for `sdd`'s 15 MCP tools, 11 adapters, billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
 
 ## Why not a shell one-liner?
 
@@ -223,6 +223,104 @@ Spending prepaid plan quota that resets tonight is a very different choice from 
 
 Per-CLI flags, capabilities, and gotchas live in [`skills/subagent-driven-development/references/harnesses.md`](../skills/subagent-driven-development/references/harnesses.md), while orchestration rules and recipes live in [`skills/subagent-driven-development/SKILL.md`](../skills/subagent-driven-development/SKILL.md).
 
+## Durable daemon (Restate)
+
+`dispatch`, `ensemble`, `wait`, and the rest of the job tools run in the MCP server process: a job lives as long as that process does. The optional **sdd daemon** adds work that must outlive it: multi-turn sessions, multi-step workflows that sleep or wait for a human, and quota waits that last hours. It is built on [Restate](https://restate.dev) durable execution and lives in `src/daemon/`.
+
+### Architecture
+
+Two local processes, both bound to loopback (`127.0.0.1`) by default:
+
+| Process | Port | Role |
+|---|---|---|
+| `restate-server` | `8080` ingress, `9070` admin + Admin UI | Durable execution engine. Journals every step, timer, and state write under `~/.local/state/sdd/restate/`, and replays them after a crash or restart |
+| sdd Bun worker (`bun run src/daemon/worker.ts`) | `9080` | The Restate service endpoint. Serves the four services below plus a fast `GET /healthz` (`{ok, version, services}`) |
+
+The worker serves four Restate services:
+
+| Service | Restate type | What it holds |
+|---|---|---|
+| `QuotaPool` | Virtual object, keyed by adapter | Warm account-limits snapshot, cooldown, and 24 h route commits for one harness. A self-scheduling poll loop re-probes every 3 min (backoff on probe failures). `sdd daemon start` bootstraps polling for `claude`, `codex`, and `agy` |
+| `Session` | Virtual object, keyed by session id | One multi-turn conversation: turns, current adapter, vendor session id, cwd, profile. Single-flight: one turn at a time per session |
+| `RunWorkflow` | Workflow, keyed by run id | One ordered multi-step run (`dispatch`, `session_turn`, `sleep`, `wait_signal`) with live status and named signals |
+| `HarnessService` | Stateless service | Durable one-shot `dispatch` (with `onQuota` recovery), concurrent `ensemble`, and `route`, which reads every candidate's warm `QuotaPool` state through its shared (non-blocking) handler |
+
+Every side effect inside a service (spawning a harness, probing limits, recording a cooldown or route commit) runs in a journaled `ctx.run` step, so a replay never re-runs a finished harness. Time comes from the journaled clock; durable waits use `ctx.sleep` and durable promises, so a quota park or a `wait_signal` survives a daemon restart. The harness itself still runs through the same `JobStore` as `dispatch`, with the same argv barricade, env allowlist, contract-marker check, and ledger line.
+
+**Restate Admin UI:** open `http://127.0.0.1:9070` to inspect invocations, journals, `Session` and `QuotaPool` state, and running workflows. It is loopback-only, like every daemon address.
+
+### Running the daemon
+
+Prerequisite: `restate-server` on `PATH` (see Restate's install docs). The worker runs from this checkout with `bun`; the Restate SDK comes from `bun install`.
+
+| Command | Effect |
+|---|---|
+| `sdd daemon start` | Spawn `restate-server`, wait for ingress and admin health, spawn the worker, wait for `/healthz`, register the worker deployment with the admin, then start `QuotaPool` polling. Prints the ingress, Admin UI, and worker URLs. Already healthy: reports `already running`. Exits `1` if the daemon is unhealthy or any poll bootstrap failed |
+| `sdd daemon stop` | `SIGTERM` the worker, then restate, escalating to `SIGKILL` after a grace. Only pids recorded in the private pid file whose command line still matches are signalled |
+| `sdd daemon status` | Health of restate and the worker, pids, URLs, worker version, and served services. Exits `0` only when healthy |
+| `sdd daemon install` | Write the restate config and two LaunchAgents (`dev.ryanthedev.sdd.restate`, `dev.ryanthedev.sdd.worker`) to `~/Library/LaunchAgents` and bootstrap them into `gui/<uid>` with `RunAtLoad` + `KeepAlive`, so the daemon survives logout and reboot. Replaces loaded agents. launchd needs absolute paths, so `restate-server` and `bun` must resolve on `PATH`; the worker plist bakes in the current `PATH` so it can find harness CLIs |
+| `sdd daemon uninstall` | Boot out both LaunchAgents and remove their plists |
+
+Every subcommand takes `--json`. `start` and `install` are alternatives: with the LaunchAgents loaded, `start` refuses (`endpoints are already served by another process`). A per-state-dir lock serializes concurrent `start`/`stop`/`install`/`uninstall` calls.
+
+Files under `${XDG_STATE_HOME:-~/.local/state}/sdd/`: `restate.toml` (generated; binds ingress and admin to the daemon host), `restate/` (Restate's durable store), `daemon-pids.json` (`0600`), `daemon.lock`, and `logs/restate.log` / `logs/worker.log`.
+
+Addresses can be overridden through the environment, and nothing widens the host implicitly (`0.0.0.0` only when you set it):
+
+| Variable | Default |
+|---|---|
+| `SDD_DAEMON_HOST` | `127.0.0.1` (worker bind address) |
+| `SDD_WORKER_PORT` | `9080` |
+| `SDD_RESTATE_URL` | `http://127.0.0.1:8080` (ingress) |
+| `SDD_RESTATE_ADMIN_URL` | `http://127.0.0.1:9070` (admin) |
+
+### Stateful sessions (`session` tool and CLI)
+
+A session is a multi-turn conversation with one harness. The first `turn` routes (by `adapter`, or `profile` with `adapter` omitted or `"auto"`) and pins the winning harness and `cwd`; later turns resume that harness's own vendor session, so the model keeps its context. A later turn with a different `cwd` is refused.
+
+- **`onQuota`** decides what a turn does on a quota or rate-limit wall: `"fail"` (default) returns the failed turn; `"wait"` parks the session durably (`status: "waiting_quota"`) until the reported reset (or one 3 min poll interval when none is reported), then retries once; a reset more than 6 h out is refused; `"fallback"` routes to another harness that excludes the walled one.
+- **Handoff.** `allowHandoff: true` (or `onQuota: "fallback"`) moves the conversation to another harness on a wall. A vendor session cannot cross harnesses, so the new harness gets a transcript of the earlier turns plus the new prompt; the turn reports `handoff: true` and `quotaShifts`.
+- **`fork`** returns a seed (turns, cwd, profile, adapter) for a new session; **`close`** ends one, and later turns are refused.
+
+With the daemon running, `session` is backed by the `Session` object (`mode: "durable"`). A failed daemon call is reported, never retried in-process, because the daemon may already have run the turn. With the daemon stopped, only `turn` works: it runs in the MCP server through the same turn logic (`mode: "standalone"`), keeps state only for that server process, and refuses `onQuota: "wait"`; `status`, `fork`, and `close` return `daemon_unavailable`.
+
+The CLI always needs the daemon (it exits with `sdd daemon is offline ... run 'sdd daemon start'` otherwise):
+
+```bash
+bun run sdd session turn review-42 "Review src/lib/jobs.ts for races" --profile review --read-only --on-quota wait
+bun run sdd session turn review-42 "Now propose a fix for the top finding"
+bun run sdd session status review-42 --json
+bun run sdd session close review-42
+```
+
+`session turn` flags: `--adapter auto|claude|codex|agy`, `--profile`, `--cwd`, `--model`, `--effort`, `--read-only`, `--on-quota fail|wait|fallback`, `--handoff`, `--json`. `fork` is MCP-only.
+
+### Durable workflows and signals (`workflow` tool and `sdd signal`)
+
+A workflow is an ordered list of steps that runs on `RunWorkflow` and survives restarts. `workflow(action:"start", runId?, steps, cwd?, onQuota?)` returns at once (a `runId` is generated if omitted; starting the same `runId` again is idempotent). Each step needs a unique `key`:
+
+| Step `kind` | Fields | Does |
+|---|---|---|
+| `dispatch` | `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `serviceTier`, `timeoutMs`, `onQuota`, `fallback`, `maxQuotaWaitMs` | One durable harness run. `onQuota: "wait"` sleeps until the reported reset (else 3 min) and retries, for at most `maxQuotaWaitMs` (default 6 h) in total |
+| `session_turn` | `sessionId`, `prompt`, plus the `session` turn fields | One turn on a durable `Session` |
+| `sleep` | `ms` | Durable timer |
+| `wait_signal` | `signalName`, `timeoutMs` | Park (`status: "waiting_signal"`) until a caller sends that signal |
+
+Prompts may reference `{{steps.<key>.summary}}` (an earlier step's summary) and `{{signals.<name>}}` (a signal payload). A failed step stops the run unless it sets `continueOnError: true`. `workflow(action:"status", runId)` returns `status` (`pending`, `running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`), `currentStep`, `completedSteps`, `waitingFor`, per-step `outputs`, and `error`. `workflow(action:"signal", runId, signalName, payload)` resolves a waiting step.
+
+There is no in-process fallback: with the daemon stopped, every `workflow` action returns `daemon_unavailable`. A workflow exists to survive restarts, and an in-memory one would not.
+
+```bash
+bun run sdd workflow status release-7 --json
+bun run sdd signal release-7 approve '{"ok":true,"note":"ship it"}'
+```
+
+`sdd signal <runId> <signalName> [jsonPayload]` sends a signal from the CLI (payload is JSON; omit it for a bare signal). Workflows are started through the MCP `workflow` tool; the CLI only reads status and signals.
+
+### How the daemon feeds quota routing
+
+When the daemon is up, the `gate` tool (and `sdd gate`/`sdd route`) reads each adapter's warm `QuotaPool` snapshot before probing itself. `dispatch(adapter:"auto")` and `ensemble(profile)` route from cached limits only and do not read the daemon. The read is bounded to 200 ms and doubles as the health check; a snapshot counts only if it is error-free, has valid windows, and is no older than the pool's poll interval. A daemon cooldown longer than the local one wins. Anything else (daemon down, stale or unreadable pool, `refresh: true`, cached-only reads, non-default state paths without `SDD_RESTATE_URL`) falls back to the normal local probe, so the daemon is never required for `gate`. `agy` is polled like `claude` and `codex`: its pool carries the live `gemini-5h`, `gemini-weekly`, `third-party-5h`, and `third-party-weekly` windows from `agy usage`.
+
 ## Skills and helper subagents
 
 Three skills ship under `skills/`. `subagent-driven-development` carries the orchestration doctrine, concurrency rules, CLI gotchas, and recipes (quota-first routing, parallel worktree writers, ranked ensemble reviews). `video-ingest` wires `yt-dlp`, `whisper`, `ffmpeg-frames`, optional `shazam`, and `agy` vision fusion behind a preflight gate. And `commander` turns your agent into a proxy lead that charters 3 to 5 disjoint tracks across interactive panes (`herdr-core` `hc` or Omni Loops `omni`), host subagents, and `sdd` jobs, then verifies and merges the result.
@@ -252,7 +350,13 @@ bun run sdd profiles --json
 bun run sdd route --profile fast --exclude agy --commit
 bun run sdd gate --profile review --panel 3 --json
 bun run sdd preflight
+bun run sdd daemon start          # or: daemon stop | status | install | uninstall
+bun run sdd session turn <sessionId> "<prompt>" --profile review --on-quota wait
+bun run sdd workflow status <runId>
+bun run sdd signal <runId> <signalName> '{"ok":true}'
 ```
+
+The daemon, session, workflow, and signal commands are covered in [Durable daemon (Restate)](#durable-daemon-restate).
 
 Profile and routing flags on `sdd gate` and `sdd route`:
 
