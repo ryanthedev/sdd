@@ -72,7 +72,7 @@ export type DecisionQuestion = BooleanDecisionQuestion | ChoiceDecisionQuestion 
 // ── Parts and items ─────────────────────────────────────────────────────────
 
 export type DecisionMediaType = "image" | "audio" | "video" | "pdf";
-export type DecisionPartType = "text" | DecisionMediaType;
+export type DecisionPartType = "text" | "json" | DecisionMediaType;
 
 /** Image resolution hint (Gemini `media_resolution`); only image parts carry it. */
 export type DecisionImageResolution = "low" | "medium" | "high" | "ultra_high";
@@ -120,7 +120,12 @@ export interface PdfDecisionPart {
 }
 
 export type DecisionMediaPart = ImageDecisionPart | AudioDecisionPart | VideoDecisionPart | PdfDecisionPart;
-export type DecisionPart = TextDecisionPart | DecisionMediaPart;
+export interface JsonDecisionPart {
+  type: "json";
+  data: Record<string, unknown> | Record<string, unknown>[];
+}
+
+export type DecisionPart = TextDecisionPart | JsonDecisionPart | DecisionMediaPart;
 
 export interface DecisionItem {
   /** Unique item id within the request. */
@@ -184,6 +189,8 @@ export interface DecisionUsage {
   calls: number;
   /** null when any call's usage was unknown — never a guessed 0. */
   inputTokens: number | null;
+  cachedInputTokens?: number | null;
+  uncachedInputTokens?: number | null;
   outputTokens: number | null;
   /** List price × tokens plus the fail-closed charge per unknown-cost call. */
   costUsd: number | null;
@@ -220,6 +227,7 @@ export interface DecisionResponse {
 
 /** Input modalities a provider accepts or a request requires. Text is always accepted. */
 export interface DecisionModalities {
+  json?: boolean;
   image?: boolean;
   audio?: boolean;
   video?: boolean;

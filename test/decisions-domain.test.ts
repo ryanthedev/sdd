@@ -48,7 +48,7 @@ function parse(raw: unknown, cwd: string = fresh()): DecisionRequest {
 }
 
 function sourceOf(p: DecisionPart | undefined): unknown {
-  return p !== undefined && p.type !== "text" ? p.source : undefined;
+  return p !== undefined && "source" in p ? p.source : undefined;
 }
 
 // ── types.ts ────────────────────────────────────────────────────────────────
