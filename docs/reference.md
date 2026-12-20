@@ -61,9 +61,9 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 
 | Tool | What it does |
 |---|---|
-| `dispatch` | Start a background job (`adapter` or `"auto"`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`) |
-| `ensemble` | Fan one review prompt across multiple adapters in parallel, wait with progress heartbeats, and return side-by-side verdicts |
-| `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP and shift recommendations (Floor-compatible JSON) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`) |
+| `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
+| `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |
 | `result` | Read `{status, summary, artifacts, raw, errorCode, logPath}` once a job settles |
 | `wait` | Block until `all` (default) or `any` job in `jobIds` finishes, with progress notifications |
@@ -82,6 +82,88 @@ Every settled job writes one line to `~/.local/state/sdd/ledger.jsonl` (private 
 `usage` pulls your live prepaid meters into one view: `claude` weekly + Fable usage (`claude -p "/usage"`, zero tokens), `codex` account windows and credits (`codex app-server`, zero tokens), active cross-process cooldowns (`~/.local/state/sdd/cooldowns.json`), and any configured metered spend pools. Call `usage({recent: N})` for recent jobs, or `usage({breakdown: true, days: N})` for daily and per-project totals.
 
 `gate` evaluates pacing rules (`~/.config/sdd/router.json`) against rolling 24h samples (`~/.local/state/sdd/quota-samples.jsonl`) and recommends shifting when a prepaid pool is tight or stopped. Quota walls trigger an automatic cross-process cooldown; pass `adapter: "auto"` or `fallback: ["claude", "codex", "agy"]` on `dispatch` to route around cooled-down, stopped, or missing adapters automatically.
+
+### Task profiles and weighted routing
+
+A **task profile** is a named, ordered list of routing **targets**. Each target is an adapter plus optional defaults: `model`, `effort`, `kind`, `readOnly`, `serviceTier`, and a routing `weight`. A profile can also set profile-wide `readOnly` and `kind` defaults; a target's own value wins. Profiles live in `src/lib/task-profiles.ts` (pure, no I/O) and are merged with `~/.config/sdd/router.json` at call time.
+
+Built-in profiles (model IDs verified 2026-12-19):
+
+| Profile | Use | Targets, in order |
+|---|---|---|
+| `default` | Balanced general-purpose work | `claude:sonnet` `medium`, `codex:gpt-6.3-astra` `medium`, `agy:gemini-4-neon-medium` |
+| `fast` | Cheap, quick spot-checks and small edits | `claude:haiku` `low`, `codex:gpt-6-luna` `low`, `agy:gemini-helium-low` |
+| `spec` | Specs, plans and design write-ups | `claude:opus` `high`, `codex:gpt-6.3-astra` `high`, `agy:gemini-4-neon-high` |
+| `code` | Implementation work that edits the tree | `claude:sonnet` `high`, `codex:gpt-6.3-astra` `high`, `agy:gemini-4-neon-high` |
+| `review` | Read-only review and second opinions (profile `readOnly: true`) | `codex:gpt-6.3-astra` `high`, `claude:opus` `high`, `agy:gemini-4-neon-high` |
+| `deep` | Deep analysis, subtle correctness, security-sensitive reasoning | `codex:gpt-6.3-astra` `xhigh`, `claude:opus` `xhigh`, `agy:gemini-4-neon-xhigh` |
+| `vision` | Fuse a transcript and keyframes into one understanding JSON (`kind: "vision"`) | `agy:gemini-4-carbon-high` |
+| `image` | Generate an image (`kind: "image"`, adapter-default image models) | `codex`, `agy` |
+
+**agy effort rule.** An agy model ID ending in `-low`, `-medium`, `-high`, or `-xhigh` already pins its reasoning tier, so an agy target never carries `effort` (router.json entries that set one get a warning and the effort is dropped). An explicit caller `effort` against such a model is refused with an error, never silently dropped; pick the model with the tier you want instead.
+
+**Weights.** Every target has an effective weight: its own `weight`, else router.json `weights["adapter:model"]`, else `weights[adapter]`, else `1`. Weights must be finite and `>= 0`; invalid values are ignored with a warning (they never become `0`). Weight `0` removes a target from auto-routing in every mode.
+
+**Deterministic weighted-deficit routing.** `routingMode` picks the order among targets that are equally healthy:
+
+| `routingMode` | Order |
+|---|---|
+| `auto` (default) | Strict profile order, unless any target in the profile has an explicit weight (own or global); then weighted |
+| `priority` | Strict profile order (weight-0 targets still excluded) |
+| `weighted` | Weighted-deficit order |
+
+Weighted order sorts targets by deficit, `targetShare - actualShare`, highest first. `targetShare` is weight / total weight. `actualShare` is the target's share of recent committed selections in the rolling `pacing.windowSeconds` window (default 24 h), read from `~/.local/state/sdd/route-history.jsonl` (private `0600`, append-only, 14-day retention). Ties break by higher weight, then profile order. The comparison is cross-multiplied with a scale-relative epsilon, so float noise never reorders a true tie and the same inputs always give the same order. No randomness is involved.
+
+Health still comes first. The gate ranks healthy candidates by billing tier (prepaid, then local, then metered), then non-tight before tight, then verified meters before failed probes, and only then by weighted deficit or profile order. Weights cannot route prepaid work onto a metered key.
+
+**Exclude.** `exclude` drops targets by bare adapter name (`agy`), `adapter:model` (`codex:gpt-6-luna`), or full target key. A target key is `adapter`, plus `#kind` for a non-default kind, plus `:model` when set (for example `agy#vision:gemini-4-carbon-high`).
+
+**Route commits.** Only a committed selection counts toward `actualShare`. `dispatch` with `adapter: "auto"` commits the winning target after the job spawns successfully. `sdd route --commit` commits from the CLI. The `gate` MCP tool, `sdd gate`, plain `sdd route`, and `ensemble` never commit.
+
+#### Using profiles on `dispatch` and `ensemble`
+
+- **`dispatch(adapter: "auto", profile: "fast", prompt)`** routes to the best healthy target of the profile, and that target supplies `model`, `effort`, `kind`, `readOnly`, and `serviceTier`. Explicit caller args always win over target defaults, and target defaults win over profile defaults.
+- **`dispatch(adapter: "codex", profile: "deep", prompt)`** keeps the named adapter and fills unset options from that adapter's target in the profile (`gpt-6.3-astra`, `xhigh`).
+- **Unknown profiles are refused** (`unknown_profile`), never guessed. `task` (`default|review|code|spec`) remains a backward-compatible alias; `profile` wins when both are set.
+- **Fallbacks never inherit the primary's spec.** When `fallback` moves a job to another adapter, it uses that adapter's own target. The primary's `model` and `serviceTier` never cross harnesses; `kind` and `readOnly` carry over, and a caller `effort` carries over only when the fallback accepts it.
+- **`ensemble(profile: "review", prompt)`** builds the reviewer panel from every distinct healthy target of the profile, using cached limits only. Each reviewer gets its target's `model`, `effort`, and `serviceTier`, and `readOnly` defaults to `true`. Passing `adapters` with a profile restricts the panel to those adapters; `exclude` drops targets. Without a profile, `ensemble` still needs two or more `adapters`.
+
+#### `~/.config/sdd/router.json` schema
+
+The file is strict JSON; the comments below are annotations only. Every key is optional; a missing or malformed file falls back to the defaults, and invalid entries are dropped with a stderr warning instead of failing.
+
+```jsonc
+{
+  "enabled": ["claude", "codex", "agy"],      // non-empty list restricts automatic routing to these adapters
+  "disabled": ["grok"],                        // excluded from automatic routing and blocked by gate
+  "billingTier": { "agy": "prepaid" },         // "prepaid" | "metered" | "local"
+  "pacing": {
+    "windowSeconds": 86400,                    // rolling window for quota samples and recent route counts
+    "claude": { "weeklyHardStop": 90, "dailyBurst": 20, "fableHardStop": 75, "fableDailyBurst": 10 },
+    "codex": { "window5hHardStop": 95, "weeklyHardStop": 90 },
+    "shift": { "burstFrac": 0.7, "weeklyFrac": 0.7, "targetMaxPct": 80 }
+  },
+  "routingMode": "auto",                       // "auto" | "priority" | "weighted"
+  "weights": { "codex": 2, "agy:gemini-helium-low": 0 },  // adapter or adapter:model → weight >= 0
+  "profiles": {
+    "fast": {                                  // overrides the built-in fast profile
+      "targets": [
+        { "adapter": "codex", "model": "gpt-6-luna", "effort": "low", "weight": 3 },
+        { "adapter": "agy", "model": "gemini-helium-low", "weight": 1 },
+        "claude"                               // a bare string is an adapter-only target
+      ]
+    },
+    "audit": {                                 // a new profile needs at least one valid target
+      "description": "Security audit",
+      "readOnly": true,
+      "targets": [{ "adapter": "codex", "model": "gpt-6.3-astra", "effort": "xhigh" }]
+    }
+  },
+  "routeOrder": { "review": ["codex", "claude", "agy"] }  // legacy: reorders default/review/code/spec only
+}
+```
+
+Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, which beats the built-in. A `profiles` entry without a usable `targets` list overrides only `description`, `readOnly`, and `kind` of an existing profile. Legacy `routeOrder` keeps each named adapter's built-in target defaults, adds bare targets for adapters the profile lacks, and never touches `fast`, `deep`, `vision`, or `image`. A config with only `routeOrder` routes exactly as before profiles existed.
 
 ## The 11 adapters
 
@@ -137,10 +219,24 @@ bun run sdd list-models codex
 bun run sdd usage --refresh
 bun run sdd gate claude --json
 bun run sdd route --task spec --json
+bun run sdd profiles --json
+bun run sdd route --profile fast --exclude agy --commit
+bun run sdd gate --profile review --panel 3 --json
 bun run sdd preflight
 ```
 
-Optional pacing, enabled/disabled roster, and task route order live in `~/.config/sdd/router.json`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
+Profile and routing flags on `sdd gate` and `sdd route`:
+
+| Flag | Effect |
+|---|---|
+| `sdd profiles [--json]` | Show the merged profiles (built-ins plus router.json) with each target's key, defaults, effective weight, and target share; `--json` adds `routingMode`, `configPath`, and global `weights` |
+| `--profile <name>` | Route within a task profile. Wins over `--task`. An unknown name returns `allow: false` and exits `1` |
+| `--task default\|review\|code\|spec` | Backward-compatible alias for `--profile` |
+| `--exclude a,b` | Drop targets by adapter, `adapter:model`, or target key. Repeatable; lists accumulate |
+| `--panel [N]` | Also return the top-N distinct healthy targets (`1..10`, default `10`). `sdd route --panel` prints one target per line |
+| `--commit` | `sdd route` only: record the selection in route history so it counts toward weighted shares. `sdd gate --commit` is rejected |
+
+Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, and legacy route order live in `~/.config/sdd/router.json` (schema above); committed route selections persist in `~/.local/state/sdd/route-history.jsonl`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
 
 ## Custom adapters and development
 

@@ -34,6 +34,17 @@ claude, codex, and agy run on accounts you already pay for, and their quota wind
    - **The fallback is not free.** agy runs on the subscription; `claude` runs on the user's Claude plan. A one-line Fable job measured $0.38 equivalent (2026-11-26), probably mostly Claude Code's startup context (unverified), so prefer fewer, larger jobs on `claude`, and say so when a fan-out moves there.
    - **Only on `QUOTA_EXHAUSTED`.** Any other agy failure (a missing file, a refused tool under readOnly) fails the same way on `claude`; fix the input instead.
 4. **Metered harnesses are cheap, not free.** A review costs cents. Fan them out on purpose, for the vendor diversity, not as a default.
+5. **Let a profile do the routing.** Instead of hand-picking a harness per job, dispatch with `adapter:"auto"` and a task profile. The router skips cooled-down, stopped, and missing adapters, keeps prepaid ahead of metered, and applies the winning target's model and effort:
+
+```
+dispatch(adapter:"auto", profile:"fast", prompt)    # claude haiku → codex gpt-6-luna → agy gemini-helium-low
+dispatch(adapter:"auto", profile:"code", prompt, exclude:["agy"])
+```
+
+   - **Spread load with weights.** To keep one plan from carrying everything, set weights in `~/.config/sdd/router.json`, for example `"weights": {"codex": 2, "claude": 1}` or a per-target `"weight"` inside `profiles.<name>.targets`. Among equally healthy targets, the router then picks the one furthest below its weighted share of recent committed dispatches. The order is deterministic, with no random draw, so the same history gives the same pick.
+   - **Turn a target off without deleting it:** weight `0` (for example `"weights": {"agy:gemini-helium-low": 0}`).
+   - **Preview before a batch:** `bun run sdd profiles` shows each target's effective weight and share; `bun run sdd route --profile fast` shows the next pick without committing. Scripts that dispatch outside MCP should call `sdd route --profile <name> --commit` once per real dispatch so the weighted shares stay accurate.
+   - **agy effort is in the model name.** `gemini-helium-low` already means low effort; never pass `effort` alongside a tier-suffixed agy model, or dispatch refuses the call.
 
 ## 2. Parallel writers in worktrees
 
@@ -69,6 +80,8 @@ Review <diff range or files> for correctness and security defects. Do not edit a
 Under ## Findings, one finding per line, exactly:
 - [critical|high|medium|low] path:line: <one-sentence claim>
 ```
+
+Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every distinct healthy target of the `review` profile (codex, claude, agy by default). The profile panel never includes metered adapters, so name grok, kimi, qwen, or mistral with `ensemble(adapters:[...])` and no profile when you want them. Each reviewer keeps its target's model and effort and runs readOnly. Pass `exclude` to drop one, or `adapters` to restrict the panel. readOnly agy reads files by exact path only, so paste the diff into the shared prompt.
 
 **Step 2: cluster.** Read every result. Two findings are one cluster when they name the same file, lines within about 5 of each other, and the same defect. For each cluster record: the claim, `k` (how many reviewers raised it), `n` (how many reviewed), and the reviewers' severities.
 

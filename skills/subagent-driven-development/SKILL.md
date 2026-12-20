@@ -129,14 +129,36 @@ For the common cases there are two plugin subagents that run the codex procedure
 |---|---|
 | Code review, second opinion | `claude`, `codex`, or the review roster (`grok`, `kimi`, `qwen`, `mistral`); pass `readOnly:true` on harnesses that support it |
 | Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"`/`"persistent"` (`gpt-6.3-astra` default) or `claude` with `model:"opus"` (`claude-opus-5-5`) / `model:"fable"` (`claude-fable-5-2`), `effort:"high"` |
-| Fast/cheap spot-check | `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |
+| Fast/cheap spot-check | `dispatch(adapter:"auto", profile:"fast")` (claude `haiku`, codex `gpt-6-luna`, agy `gemini-helium-low`), or `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |
 | What models & effort levels exist right now? | `list_models` — live catalog, no tokens, no work unit |
 | Am I about to hit a quota wall? | `usage` or `gate` — live Claude & Codex meters, cooldowns, and shift recommendations |
-| Ensemble review (multi-model, parallel) | `ensemble` or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
+| Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
 | Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
+
+### Task profiles: name the job shape, let the router pick the target
+
+A **profile** is a named, ordered list of targets (adapter + `model` + `effort` + `kind` + `readOnly` + `serviceTier` + `weight`). Pass `profile` instead of hand-picking a model, and `sdd` routes to the best healthy target and applies its defaults. Built-ins: `default`, `fast`, `spec`, `code`, `review` (readOnly), `deep`, `vision`, `image`. Run `sdd profiles` (or `bun run sdd profiles --json`) to see the merged roster, effective weights, and target shares before relying on one.
+
+| Want | Call |
+|---|---|
+| Best healthy target for a job shape | `dispatch(adapter:"auto", profile:"fast"\|"code"\|"deep"\|..., prompt)`; the winner's model/effort/kind/readOnly/serviceTier apply |
+| A specific harness, profile-calibrated | `dispatch(adapter:"codex", profile:"deep", prompt)`; codex's target in `deep` fills unset options (`gpt-6.3-astra`, `xhigh`) |
+| Route around a harness | add `exclude:["agy"]` (or `"adapter:model"`, or a full target key) |
+| Multi-vendor review panel | `ensemble(profile:"review", prompt)`; every distinct healthy target reviews, readOnly by default |
+| Check routing without spending | `gate(profile:"review", panel:3)` or `sdd route --profile review --panel 3`; neither commits |
+
+Rules that keep routing honest:
+
+- **Explicit args win.** Caller `model`/`effort`/`kind`/`readOnly`/`serviceTier` beat the target's defaults, which beat the profile's. An unknown profile name is refused (`unknown_profile`), never replaced with `default`. `task` is a legacy alias; `profile` wins.
+- **Health beats weight.** The gate ranks by billing tier (prepaid first), then non-tight, then probe health, and only then by weight. Weights cannot move prepaid work onto a metered key.
+- **Weighted-deficit routing is deterministic.** With `routingMode: "weighted"` (or `"auto"` plus any explicit weight), equally healthy targets are ordered by `targetShare - actualShare`, where `actualShare` comes from recent *committed* selections. Only `dispatch(adapter:"auto")` (after a successful spawn) and `sdd route --commit` commit; `gate` and `ensemble` never do. Weight `0` takes a target out of auto-routing.
+- **agy tier-suffixed models pin effort.** `gemini-helium-low`, `gemini-4-neon-high`, and other agy models ending `-low|-medium|-high|-xhigh` carry no `effort`. Passing `effort` against one is an error; choose the model with the tier you want.
+- **Fallbacks use their own target.** When `fallback` moves a job, the primary's `model` and `serviceTier` never cross harnesses.
+
+Weights, profiles, and `routingMode` live in `~/.config/sdd/router.json`; schema and CLI flags (`sdd profiles`, `--profile`, `--exclude`, `--panel`, `--commit`) are in [`docs/reference.md`](../../docs/reference.md#task-profiles-and-weighted-routing).
 
 The review roster (`codex`, `grok`, `kimi`, `qwen`, `mistral`) are interchangeable second-opinion harnesses sharing one output contract (`VERDICT:` + `## Findings`) — fan them out in parallel for an ensemble review. They are *scoped* to reviewing by their prompt, not sandboxed to it: each still runs permissively and could touch the tree, so don't overlap them with an implementation job in the same `cwd`. Full per-harness capability + auth detail: [`references/harnesses.md`](references/harnesses.md).
 
@@ -158,7 +180,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters, prompt, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, task?, candidates?, allowMetered?, refresh?)`, `preflight()`. Thirteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`. Thirteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 
@@ -166,7 +188,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 | Recipe | One line |
 |---|---|
-| **Quota-first routing** | Call `usage("codex")` before a fan-out; spend prepaid quota that resets anyway before metered keys. On `agy: QUOTA_EXHAUSTED`, move Claude-model work to the `claude` adapter until the reset |
+| **Quota-first routing** | Call `usage("codex")` before a fan-out; spend prepaid quota that resets anyway before metered keys. Let `profile` + `adapter:"auto"` pick the healthy target, and weight targets in router.json to spread load. On `agy: QUOTA_EXHAUSTED`, move Claude-model work to the `claude` adapter until the reset |
 | **Parallel writers in worktrees** | One `git worktree` per writer, so implementations run in parallel or race each other; Claude reviews and merges |
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
 | **Repo-scale targeting** | `gemini` ranks every routine by likely defect (unmeasured); reviewers read the top 20–30%. Never for pruning a PR review |
