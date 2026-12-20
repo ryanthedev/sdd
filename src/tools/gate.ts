@@ -52,7 +52,7 @@ export const inputShape = {
     .string()
     .min(1)
     .optional()
-    .describe('Task profile name (built-in: default, fast, spec, code, review, deep, vision, image; or router.json `profiles`). Wins over `task`. Unknown names are refused.'),
+    .describe('Task profile name (built-in: default, fast, spec, code, review, deep, vision, image, visual, audio, video, transcribe; or router.json `profiles`). Wins over `task`. Unknown names are refused.'),
   exclude: z
     .array(z.string().min(1))
     .optional()

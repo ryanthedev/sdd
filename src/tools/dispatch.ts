@@ -6,7 +6,7 @@
  * etc. are caught from the JobStore call) into a clean MCP result.
  */
 import { z } from "zod";
-import type { DispatchOpts } from "../types.ts";
+import type { AdapterModalities, DispatchOpts } from "../types.ts";
 import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
 import { appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
@@ -20,7 +20,7 @@ import {
   type TaskProfile,
 } from "../lib/task-profiles.ts";
 import { runGate } from "./gate.ts";
-import { findAdapter, type Runtime } from "./runtime.ts";
+import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
 
 export const name = "dispatch";
@@ -147,6 +147,27 @@ export const inputShape = {
       "Adapter-specific: --sleep-requests throttle (integer >= 1) for fetch adapters, to avoid platform rate-limits. " +
         "Ignored by adapters that don't read it.",
     ),
+  images: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      "Input image file paths (absolute or cwd-relative) attached to the prompt. Only adapters whose list_adapters " +
+        "modalities include image accept them; auto/fallback routing skips the rest, an explicit adapter without image support is refused.",
+    ),
+  audio: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      "Input audio file paths (absolute or cwd-relative) attached to the prompt. Only adapters whose modalities include " +
+        "audio accept them; auto/fallback routing skips the rest, an explicit adapter without audio support is refused.",
+    ),
+  video: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      "Input video file paths (absolute or cwd-relative) attached to the prompt. Only adapters whose modalities include " +
+        "video accept them; auto/fallback routing skips the rest, an explicit adapter without video support is refused.",
+    ),
   isolation: z
     .enum(["worktree"])
     .optional()
@@ -168,7 +189,7 @@ export const inputShape = {
     .min(1)
     .optional()
     .describe(
-      'Task profile name (built-in: default, fast, spec, code, review, deep, vision, image; or router.json `profiles`). Wins over `task`. ' +
+      'Task profile name (built-in: default, fast, spec, code, review, deep, vision, image, visual, audio, video, transcribe; or router.json `profiles`). Wins over `task`. ' +
         'With adapter "auto" the winning target supplies model/effort/kind/readOnly/serviceTier defaults; with an explicit adapter, ' +
         "that adapter's target in the profile fills unset options. Explicit args always win for the primary choice. Unknown names are refused.",
     ),
@@ -190,6 +211,23 @@ export const inputShape = {
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
+type MediaModality = "image" | "audio" | "video";
+
+/** Media modalities the caller attached (non-empty `images`/`audio`/`video`), in a stable order. */
+function requestedModalities(args: Pick<Input, "images" | "audio" | "video">): MediaModality[] {
+  const out: MediaModality[] = [];
+  if (args.images !== undefined && args.images.length > 0) out.push("image");
+  if (args.audio !== undefined && args.audio.length > 0) out.push("audio");
+  if (args.video !== undefined && args.video.length > 0) out.push("video");
+  return out;
+}
+
+/** Requested modalities the adapter does NOT declare. Absent flag = unsupported. */
+function missingModalities(adapter: Adapter, wanted: readonly MediaModality[]): MediaModality[] {
+  const declared: AdapterModalities = adapter.modalities ?? {};
+  return wanted.filter((m) => declared[m] !== true);
+}
+
 export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
   return {
     name,
@@ -197,8 +235,10 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
+      const wantedModalities = requestedModalities(args);
       const compatible = (candidate: Adapter): boolean => {
         if ("error" in resolveWorkUnit(candidate, args.kind)) return false;
+        if (missingModalities(candidate, wantedModalities).length > 0) return false;
         if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
         if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
           return false;
@@ -289,6 +329,17 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
             code: "unknown_adapter",
           });
         }
+        const missing = missingModalities(adapter, wantedModalities);
+        if (missing.length > 0) {
+          const supporting = listAdapters(rt)
+            .filter((a) => missingModalities(a, wantedModalities).length === 0)
+            .map((a) => a.name);
+          return err(
+            `adapter "${adapter.name}" does not accept ${missing.join(", ")} input — adapters supporting ` +
+              `${wantedModalities.join(" + ")}: ${supporting.length > 0 ? supporting.join(", ") : "none"}.`,
+            { code: "unsupported_modality", adapter: adapter.name, missing, supporting },
+          );
+        }
         if (explicitProfile !== undefined) {
           const own = targetFor(chosenName);
           if (own) {
@@ -367,6 +418,9 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         ...(args.sleepRequests !== undefined ? { sleepRequests: args.sleepRequests } : {}),
         ...(args.isolation !== undefined ? { isolation: args.isolation } : {}),
         ...(args.outputSchema !== undefined ? { outputSchema: args.outputSchema } : {}),
+        ...(args.images !== undefined ? { images: args.images } : {}),
+        ...(args.audio !== undefined ? { audio: args.audio } : {}),
+        ...(args.video !== undefined ? { video: args.video } : {}),
       };
 
       // Capability resolution happens HERE and nowhere else: the JobStore

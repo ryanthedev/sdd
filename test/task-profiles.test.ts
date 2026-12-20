@@ -51,7 +51,7 @@ describe("purity", () => {
 describe("DEFAULT_TASK_PROFILES", () => {
   test("defines exactly the built-in profile names", () => {
     expect(Object.keys(DEFAULT_TASK_PROFILES).sort()).toEqual(
-      ["code", "deep", "default", "fast", "image", "review", "spec", "vision"].sort(),
+      ["audio", "code", "deep", "default", "fast", "image", "review", "spec", "transcribe", "video", "vision", "visual"].sort(),
     );
     for (const [k, p] of Object.entries(DEFAULT_TASK_PROFILES)) {
       expect(p.name).toBe(k);

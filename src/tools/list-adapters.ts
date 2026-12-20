@@ -9,6 +9,7 @@
  * `binary` field for exactly this name≠binary case.
  */
 import { z } from "zod";
+import type { AdapterModalities } from "../types.ts";
 import { hasModelDiscovery } from "../lib/models.ts";
 import { listAdapters, type Runtime } from "./runtime.ts";
 import { ok, type ToolModule } from "./shared.ts";
@@ -17,10 +18,12 @@ export const name = "list_adapters";
 export const title = "List discovered adapters";
 export const description =
   "Lists every adapter discovered under the adapters directory with binaryPresent (whether the CLI is on PATH), " +
-  "kinds (when a harness supports more than one), supported effortLevels, supportsReadOnly, and supportsModels " +
-  "(call list_models to see live model ids). Call this before dispatch to see what's available.";
+  "kinds (when a harness supports more than one), supported effortLevels, supportsReadOnly, supportsModels " +
+  "(call list_models to see live model ids), and input modalities (image/pdf/audio/video) when declared. Call this before dispatch to see what's available.";
 
 export const inputShape = {};
+
+const MODALITY_KEYS: readonly (keyof AdapterModalities)[] = ["image", "pdf", "audio", "video"];
 
 export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShape> {
   return {
@@ -37,6 +40,7 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         ...(a.supportsReadOnly !== undefined ? { supportsReadOnly: a.supportsReadOnly } : {}),
         ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
         supportsModels: hasModelDiscovery(a),
+        ...(a.modalities !== undefined ? { modalities: { ...a.modalities } } : {}),
       }));
       // Only mention extras that are non-trivial so single-purpose adapters stay
       // concise. Keep the `<name> — binary <present|MISSING> on PATH` prefix intact.
@@ -46,6 +50,8 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         if (a.effortLevels && a.effortLevels.length > 0) extras.push(`effort: ${a.effortLevels.join("|")}`);
         if (a.supportsReadOnly === true) extras.push(a.readOnlyNote ? `readOnly (${a.readOnlyNote})` : "readOnly");
         if (a.supportsModels) extras.push("models");
+        const media = MODALITY_KEYS.filter((m) => a.modalities?.[m] === true);
+        if (media.length > 0) extras.push(`modalities: ${media.join(", ")}`);
         const suffix = extras.length > 0 ? ` — ${extras.join(" · ")}` : "";
         return `${a.name} — binary ${a.binaryPresent ? "present" : "MISSING"} on PATH${suffix}`;
       });

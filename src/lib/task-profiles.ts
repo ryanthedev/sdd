@@ -185,6 +185,33 @@ export const DEFAULT_TASK_PROFILES: Readonly<Record<string, TaskProfile>> = {
       { adapter: "agy", kind: "image" },
     ],
   }),
+  visual: profile({
+    name: "visual",
+    description: "Read-only understanding of attached images (pass `images`).",
+    readOnly: true,
+    targets: [
+      { adapter: "claude", model: "sonnet", effort: "medium" },
+      { adapter: "codex", model: "gpt-6.3-astra", effort: "medium" },
+      { adapter: "agy", model: "gemini-4-neon-medium" },
+    ],
+  }),
+  audio: profile({
+    name: "audio",
+    description: "Read-only understanding of attached audio (pass `audio`).",
+    readOnly: true,
+    targets: [{ adapter: "agy", model: "gemini-4-carbon-high" }],
+  }),
+  video: profile({
+    name: "video",
+    description: "Read-only understanding of attached video (pass `video`).",
+    readOnly: true,
+    targets: [{ adapter: "agy", model: "gemini-4-carbon-high" }],
+  }),
+  transcribe: profile({
+    name: "transcribe",
+    description: "Local speech-to-text transcription of an audio file.",
+    targets: [{ adapter: "whisper" }],
+  }),
 };
 
 function cloneProfile(p: TaskProfile): TaskProfile {

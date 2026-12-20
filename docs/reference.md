@@ -61,14 +61,14 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 
 | Tool | What it does |
 |---|---|
-| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — routing skips adapters lacking the modality, an explicit one is refused with `unsupported_modality`) |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |
 | `result` | Read `{status, summary, artifacts, raw, errorCode, logPath}` once a job settles |
 | `wait` | Block until `all` (default) or `any` job in `jobIds` finishes, with progress notifications |
 | `cancel` | Send `SIGTERM` to the job's process group, then escalate to `SIGKILL` after grace |
-| `list_adapters` | List discovered built-in and external adapters, kinds, capabilities, and `PATH` presence |
+| `list_adapters` | List discovered built-in and external adapters, kinds, capabilities, input `modalities`, and `PATH` presence |
 | `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/jobs.jsonl` |
 | `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`) |
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
@@ -99,6 +99,10 @@ Built-in profiles (model IDs verified 2026-12-19):
 | `deep` | Deep analysis, subtle correctness, security-sensitive reasoning | `codex:gpt-6.3-astra` `xhigh`, `claude:opus` `xhigh`, `agy:gemini-4-neon-xhigh` |
 | `vision` | Fuse a transcript and keyframes into one understanding JSON (`kind: "vision"`) | `agy:gemini-4-carbon-high` |
 | `image` | Generate an image (`kind: "image"`, adapter-default image models) | `codex`, `agy` |
+| `visual` | Read-only understanding of attached images (`images`, profile `readOnly: true`) | `claude:sonnet` `medium`, `codex:gpt-6.3-astra` `medium`, `agy:gemini-4-neon-medium` |
+| `audio` | Read-only understanding of attached audio (`audio`, profile `readOnly: true`) | `agy:gemini-4-carbon-high` |
+| `video` | Read-only understanding of attached video (`video`, profile `readOnly: true`) | `agy:gemini-4-carbon-high` |
+| `transcribe` | Local speech-to-text transcription of an audio file | `whisper` |
 
 **agy effort rule.** An agy model ID ending in `-low`, `-medium`, `-high`, or `-xhigh` already pins its reasoning tier, so an agy target never carries `effort` (router.json entries that set one get a warning and the effort is dropped). An explicit caller `effort` against such a model is refused with an error, never silently dropped; pick the model with the tier you want instead.
 

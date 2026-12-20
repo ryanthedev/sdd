@@ -104,7 +104,7 @@ describe("sdd profiles CLI", () => {
     expect(parsed.routingMode).toBe("auto");
     expect(parsed.configPath).toBe(join(ctx.configHome, "sdd", "router.json"));
     const names = parsed.profiles.map((p) => p.name);
-    expect(names).toEqual(["default", "fast", "spec", "code", "review", "deep", "vision", "image"]);
+    expect(names).toEqual(["default", "fast", "spec", "code", "review", "deep", "vision", "image", "visual", "audio", "video", "transcribe"]);
 
     const review = parsed.profiles.find((p) => p.name === "review")!;
     expect(review.readOnly).toBe(true);
