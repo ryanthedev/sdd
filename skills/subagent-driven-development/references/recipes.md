@@ -41,6 +41,17 @@ dispatch(adapter:"auto", profile:"fast", prompt)    # claude haiku → codex gpt
 dispatch(adapter:"auto", profile:"code", prompt, exclude:["agy"])
 ```
 
+   - **Route media by modality, not by name.** Attach files with `images[]`, `audio[]`, or `video[]` and pick the matching profile. The router keeps only targets whose resolved kind declares that modality (`AdapterModalities`; `list_adapters` shows `modalities: image, pdf, audio, video`):
+
+```
+dispatch(adapter:"auto", profile:"visual", prompt, images:["ui/before.png", "ui/after.png"])  # claude sonnet → codex → agy
+dispatch(adapter:"auto", profile:"audio", prompt, audio:["standup.m4a"])                       # agy default kind
+dispatch(adapter:"auto", profile:"video", prompt, video:["bug-repro.mp4"])                     # agy default kind
+dispatch(adapter:"auto", profile:"transcribe", prompt:"transcribe", audio:["standup.m4a"], outputDir)  # whisper, local and free
+```
+
+   - **A refusal tells you where to go.** Naming an adapter or kind that can't read the media (`grok`, `agy#image`, `agy#vision`, or `codex` with `audio`) fails with `unsupported_modality`. Its `supporting` list names the capabilities that can (`adapter` or `adapter#kind`), so re-dispatch there; the media is never silently dropped. `whisper`, `shazam`, and `ffmpeg-frames` take exactly one file per job.
+
    - **Spread load with weights.** To keep one plan from carrying everything, set weights in `~/.config/sdd/router.json`, for example `"weights": {"codex": 2, "claude": 1}` or a per-target `"weight"` inside `profiles.<name>.targets`. Among equally healthy targets, the router then picks the one furthest below its weighted share of recent committed dispatches. The order is deterministic, with no random draw, so the same history gives the same pick.
    - **Turn a target off without deleting it:** weight `0` (for example `"weights": {"agy:gemini-helium-low": 0}`).
    - **Preview before a batch:** `bun run sdd profiles` shows each target's effective weight and share; `bun run sdd route --profile fast` shows the next pick without committing. Scripts that dispatch outside MCP should call `sdd route --profile <name> --commit` once per real dispatch so the weighted shares stay accurate.

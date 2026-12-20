@@ -158,6 +158,20 @@ Rules that keep routing honest:
 - **agy tier-suffixed models pin effort.** `gemini-helium-low`, `gemini-4-neon-high`, and other agy models ending `-low|-medium|-high|-xhigh` carry no `effort`. Passing `effort` against one is an error; choose the model with the tier you want.
 - **Fallbacks use their own target.** When `fallback` moves a job, the primary's `model` and `serviceTier` never cross harnesses.
 
+### Media inputs: `images` / `audio` / `video`
+
+`dispatch` takes `images[]`, `audio[]`, and `video[]`: arrays of file paths inside `cwd`. Each capability declares the media it reads as `modalities` (an `AdapterModalities` record: `image`, `pdf`, `audio`, `video`), and `list_adapters` shows them (`modalities: image, pdf, audio, video`).
+
+| Want | Call |
+|---|---|
+| Describe or check screenshots | `dispatch(adapter:"auto", profile:"visual", prompt, images:["shot.png"])`; claude, codex, or agy |
+| Understand a recording | `dispatch(adapter:"auto", profile:"audio", prompt, audio:["call.m4a"])`; agy default kind |
+| Understand a clip | `dispatch(adapter:"auto", profile:"video", prompt, video:["demo.mp4"])`; agy default kind |
+| Transcribe locally | `dispatch(adapter:"auto", profile:"transcribe", prompt:"transcribe", audio:["call.m4a"], outputDir)`; whisper, one file per job |
+
+- **Modalities are checked per kind.** agy's `default` kind reads all three; `agy#image`, `agy#vision`, and grok read none. Routing skips a target that can't read the media; naming one explicitly fails with `unsupported_modality`, and its `supporting` list says where to send it instead.
+- **Media is never silently dropped.** Don't retry an `unsupported_modality` refusal on the same adapter without the media; pick one from `supporting`.
+
 Weights, profiles, and `routingMode` live in `~/.config/sdd/router.json`; schema and CLI flags (`sdd profiles`, `--profile`, `--exclude`, `--panel`, `--commit`) are in [`docs/reference.md`](../../docs/reference.md#task-profiles-and-weighted-routing).
 
 The review roster (`codex`, `grok`, `kimi`, `qwen`, `mistral`) are interchangeable second-opinion harnesses sharing one output contract (`VERDICT:` + `## Findings`) — fan them out in parallel for an ensemble review. They are *scoped* to reviewing by their prompt, not sandboxed to it: each still runs permissively and could touch the tree, so don't overlap them with an implementation job in the same `cwd`. Full per-harness capability + auth detail: [`references/harnesses.md`](references/harnesses.md).
@@ -180,7 +194,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`. Thirteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`. Thirteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 
