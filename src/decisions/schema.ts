@@ -22,8 +22,11 @@
  * Every LOCAL media path goes through the shared path barricade
  * (`resolveContainedPath`: no option injection, no control characters, no
  * credential directories) and then a realpath containment check against the
- * job cwd (and the request file's directory, when given). `allowOutsidePaths`
- * lifts containment only; credential-directory refusal is unconditional.
+ * job cwd (and the request file's directory, when given). Containment is
+ * never controllable from the (untrusted) request JSON: a legacy
+ * `"allowOutsidePaths": true` field is refused. Only a trusted caller option
+ * (`ParseDecisionRequestOpts.allowOutsidePaths`) lifts containment, and
+ * credential-directory refusal is unconditional either way.
  */
 import { statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
@@ -57,7 +60,7 @@ export const MAX_QUESTIONS = 1000;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const RESOLUTIONS: ReadonlySet<string> = new Set(["low", "medium", "high", "ultra_high"]);
 const BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
-const YOUTUBE_RE = /(^|\.)youtube\.com\/|youtu\.be\//;
+const YOUTUBE_HOST_RES: readonly RegExp[] = [/(^|\.)youtube\.com$/, /^(www\.)?youtu\.be$/];
 
 /** Media part types, canonical plus the legacy `document` spelling of `pdf`. */
 const MEDIA_TYPE_ALIASES: Readonly<Record<string, DecisionMediaType>> = {
@@ -271,7 +274,7 @@ function resolveMediaPath(raw: unknown, policy: PathPolicy, label: string): stri
   }
   const real = realpathOrNearest(resolved);
   if (!policy.allowOutside && !policy.roots.some((r) => within(real, r))) {
-    fail(`${label} resolves to ${real}, outside the job cwd${policy.roots.length > 1 ? " and the request directory" : ""}; set "allowOutsidePaths": true to allow it`);
+    fail(`${label} resolves to ${real}, outside the job cwd${policy.roots.length > 1 ? " and the request directory" : ""}; move or copy it inside`);
   }
   return real;
 }
@@ -292,7 +295,8 @@ function parseSource(b: Record<string, unknown>, policy: PathPolicy, label: stri
     if (parsed.protocol !== "https:") {
       fail(`${label}.uri must use https:// (local files go in "path", where the path barricade applies), got: ${parsed.protocol}`);
     }
-    if (YOUTUBE_RE.test(uri)) fail(`${label}.uri: YouTube URLs are not accepted; download the video first (yt-dlp adapter) and pass its path`);
+    // URL lowercases the hostname, so apex/uppercase spellings can't slip past.
+    if (YOUTUBE_HOST_RES.some((re) => re.test(parsed.hostname))) fail(`${label}.uri: YouTube URLs are not accepted; download the video first (yt-dlp adapter) and pass its path`);
     return { kind: "uri", uri };
   }
   const data = b.data;
@@ -352,17 +356,25 @@ export interface ParseDecisionRequestOpts {
   baseDir?: string;
   /** Overrides `request.model`. */
   model?: string;
+  /**
+   * TRUSTED caller opt-in that lifts realpath containment (never read from the
+   * request JSON). Credential-directory refusal still applies.
+   */
+  allowOutsidePaths?: boolean;
 }
 
 export function parseDecisionRequest(raw: unknown, opts: ParseDecisionRequestOpts): DecisionRequest {
   if (!isRecord(raw)) fail("must be a JSON object");
   const questions = parseQuestions(raw.questions);
 
-  if (raw.allowOutsidePaths !== undefined && typeof raw.allowOutsidePaths !== "boolean") fail("allowOutsidePaths must be a boolean");
+  // Untrusted request JSON must never lift containment (legacy gemini-decide allowed it).
+  if (raw.allowOutsidePaths !== undefined && raw.allowOutsidePaths !== false) {
+    fail("allowOutsidePaths is not accepted in request JSON: media paths must stay inside the job cwd (or the request directory)");
+  }
   const cwd = resolve(opts.cwd);
   const baseDir = opts.baseDir !== undefined ? resolve(cwd, opts.baseDir) : cwd;
   const roots = [...new Set([realpathOrNearest(cwd), realpathOrNearest(baseDir)])];
-  const policy: PathPolicy = { baseDir, roots, allowOutside: raw.allowOutsidePaths === true };
+  const policy: PathPolicy = { baseDir, roots, allowOutside: opts.allowOutsidePaths === true };
 
   if (raw.resolution !== undefined && !isResolution(raw.resolution)) fail("resolution must be one of low, medium, high, ultra_high");
   const defaultResolution: DecisionImageResolution | undefined = isResolution(raw.resolution) ? raw.resolution : undefined;
@@ -468,7 +480,11 @@ function sourceBytes(source: DecisionMediaSource, sizeOf: (p: string) => number)
 function partTokens(p: DecisionPart, sizeOf: (path: string) => number): number {
   const r = ESTIMATE_RULES;
   if (p.type === "text") return Math.ceil(p.text.length / r.charsPerToken);
-  if (p.type === "image") return r.imageTokens;
+  // Images are a flat token charge, but a local file must still exist to be sent.
+  if (p.type === "image") {
+    if (p.source.kind === "path") sizeOf(p.source.path);
+    return r.imageTokens;
+  }
   const bytes = sourceBytes(p.source, sizeOf);
   if (bytes === null) throw new Error(`cannot size remote ${p.type} ${p.source.kind === "uri" ? p.source.uri : ""} for an estimate`);
   if (p.type === "video") return Math.ceil(bytes / r.videoBytesPerToken);

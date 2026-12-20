@@ -5,7 +5,7 @@
  * in a realpath'd temp dir; nothing touches the real ~/.config or ledger.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -156,6 +156,12 @@ describe("parseDecisionRequest — canonical", () => {
     [{ questions: Q, items: textItem, maxCostUsd: 0 }, /maxCostUsd/],
     [{ questions: Q, items: textItem, dryRun: "yes" }, /dryRun/],
     [{ questions: Q, items: textItem, allowOutsidePaths: 1 }, /allowOutsidePaths/],
+    [{ questions: Q, items: textItem, allowOutsidePaths: true }, /allowOutsidePaths is not accepted in request JSON/],
+    [{ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri: "https://youtube.com/watch?v=1" }] }] }, /YouTube/],
+    [{ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri: "https://WWW.YOUTUBE.COM/watch?v=1" }] }] }, /YouTube/],
+    [{ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri: "https://m.youtube.com/watch?v=1" }] }] }, /YouTube/],
+    [{ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri: "https://YouTu.be/abc" }] }] }, /YouTube/],
+    [{ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri: "https://www.youtu.be/abc" }] }] }, /YouTube/],
     [{ questions: Q, items: [{ id: "a", parts: [{ type: "text", text: "x" }] }, { id: "b", parts: "y" }], maxItems: 1 }, /over the cap/],
   ])("rejects %j", (raw, re) => {
     expect(() => parse(raw)).toThrow(re);
@@ -164,6 +170,13 @@ describe("parseDecisionRequest — canonical", () => {
 
   test("not an object", () => {
     expect(() => parse([])).toThrow(/JSON object/);
+  });
+
+  test("YouTube match is by hostname only: look-alike hosts and paths are accepted", () => {
+    for (const uri of ["https://notyoutube.com/v.mp4", "https://example.com/youtube.com/v.mp4", "https://youtube.com.example.org/v.mp4"]) {
+      const req = parse({ questions: Q, items: [{ id: "a", parts: [{ type: "video", uri }] }] });
+      expect(sourceOf(req.items[0]?.parts[0])).toEqual({ kind: "uri", uri });
+    }
   });
 });
 
@@ -277,12 +290,16 @@ describe("parseDecisionRequest — path barricade on every media path", () => {
     expect(() => parse(imageReq("../outside.png"), cwd)).toThrow(/escapes the job cwd/);
   });
 
-  test("absolute path outside cwd is refused, allowed with allowOutsidePaths", () => {
+  test("absolute path outside cwd is refused; request JSON can never lift containment", () => {
     const cwd = fresh();
     const other = fresh();
     writeFileSync(join(other, "o.png"), "x");
     expect(() => parse(imageReq(join(other, "o.png")), cwd)).toThrow(/outside the job cwd/);
-    const req = parse(imageReq(join(other, "o.png"), { allowOutsidePaths: true }), cwd);
+    // Regression: untrusted request JSON setting allowOutsidePaths must not bypass containment.
+    expect(() => parse(imageReq(join(other, "o.png"), { allowOutsidePaths: true }), cwd)).toThrow(/allowOutsidePaths is not accepted/);
+    expect(() => parse(imageReq(join(other, "o.png"), { allowOutsidePaths: false }), cwd)).toThrow(/outside the job cwd/);
+    // Only the trusted caller option lifts it.
+    const req = parseDecisionRequest(imageReq(join(other, "o.png")), { cwd, allowOutsidePaths: true });
     expect(sourceOf(req.items[0]?.parts[1])).toEqual({ kind: "path", path: join(other, "o.png") });
   });
 
@@ -308,12 +325,14 @@ describe("parseDecisionRequest — path barricade on every media path", () => {
     expect(() => parse(imageReq(""))).toThrow(/non-empty string/);
   });
 
-  test("credential directory is refused even with allowOutsidePaths", () => {
+  test("credential directory is refused even with the trusted allowOutsidePaths opt", () => {
     const cfg = fresh();
     process.env.XDG_CONFIG_HOME = cfg;
     mkdirSync(join(cfg, "sdd"));
     writeFileSync(join(cfg, "sdd", "key.png"), "x");
-    expect(() => parse(imageReq(join(cfg, "sdd", "key.png"), { allowOutsidePaths: true }))).toThrow(/protected credential directory/);
+    expect(() => parseDecisionRequest(imageReq(join(cfg, "sdd", "key.png")), { cwd: fresh(), allowOutsidePaths: true })).toThrow(
+      /protected credential directory/,
+    );
     // Also when the credential dir sits inside the cwd.
     expect(() => parse(imageReq("sdd/key.png"), cfg)).toThrow(/protected credential directory/);
   });
@@ -410,6 +429,22 @@ describe("estimateDecisionRequest", () => {
     expect(est.problems[0]?.error).toMatch(/ENOENT|no such file/);
     expect(est.problems[1]?.error).toMatch(/remote audio/);
   });
+
+  test("a missing local image file is reported as a problem (regression)", () => {
+    const cwd = fresh();
+    writeFileSync(join(cwd, "here.png"), "x");
+    const req = parse(
+      { questions: Q, items: [{ id: "a", parts: [{ type: "image", path: "gone.png" }] }, { id: "b", parts: [{ type: "image", path: "here.png" }] }] },
+      cwd,
+    );
+    const est = estimateDecisionRequest(req, { model: "m-1", pricing, maxQuestionsPerRequest: 10 });
+    expect(est.problems).toHaveLength(1);
+    expect(est.problems[0]?.id).toBe("a");
+    expect(est.problems[0]?.error).toMatch(/ENOENT|no such file/);
+    // Inline/remote images need no file and are not problems.
+    const inline = parse({ questions: Q, items: [{ id: "c", parts: [{ type: "image", data: "AAAA" }, { type: "image", uri: "https://x/y.png" }] }] });
+    expect(estimateDecisionRequest(inline, { model: "m-1", pricing, maxQuestionsPerRequest: 10 }).problems).toEqual([]);
+  });
 });
 
 // ── budget.ts ───────────────────────────────────────────────────────────────
@@ -455,6 +490,24 @@ describe("readBudgetFile", () => {
     writeFileSync(join(d, "ok.json"), JSON.stringify({ gemini: { dailyUsd: 2 } }));
     expect(readBudgetFile(join(d, "ok.json"))).toEqual({ ok: true, path: join(d, "ok.json"), data: { gemini: { dailyUsd: 2 } } });
   });
+
+  test("only ENOENT means missing: a broken symlink, a directory, or EACCES fails closed (regression)", () => {
+    const d = fresh();
+    symlinkSync(join(d, "nowhere.json"), join(d, "dangling.json"));
+    expect(readBudgetFile(join(d, "dangling.json"))).toMatchObject({ ok: false, error: expect.stringMatching(/ENOENT/) });
+    mkdirSync(join(d, "dir.json"));
+    expect(readBudgetFile(join(d, "dir.json"))).toMatchObject({ ok: false, error: expect.stringMatching(/EISDIR/) });
+    writeFileSync(join(d, "locked.json"), JSON.stringify({ gemini: { dailyUsd: 2 } }));
+    chmodSync(join(d, "locked.json"), 0o000);
+    try {
+      // root bypasses mode bits; only assert the refusal where EACCES can actually occur.
+      if (process.getuid?.() !== 0) {
+        expect(readBudgetFile(join(d, "locked.json"))).toMatchObject({ ok: false, error: expect.stringMatching(/EACCES/) });
+      }
+    } finally {
+      chmodSync(join(d, "locked.json"), 0o600);
+    }
+  });
 });
 
 describe("resolveProviderBudget", () => {
@@ -472,13 +525,43 @@ describe("resolveProviderBudget", () => {
     expect(r.ok && r.budget.source).toEqual({ dailyUsd: "gemini.dailyUsd", monthlyUsd: "default gemini-decisions.monthlyUsd" });
   });
 
-  test("own block beats inherited; invalid values fall back a layer", () => {
+  test("own block beats inherited", () => {
     const r = resolveProviderBudget("gemini-decisions", {
       gemini: { dailyUsd: 8, monthlyUsd: 80 },
-      "gemini-decisions": { dailyUsd: 2, monthlyUsd: -1, allowUnpricedModels: false },
+      "gemini-decisions": { dailyUsd: 2, allowUnpricedModels: false },
     });
     expect(r.ok && r.budget.limits).toEqual({ dailyUsd: 2, monthlyUsd: 80 });
     expect(r.ok && r.budget.allowUnpricedModels).toBe(false);
+    // 0 is a valid explicit limit (disables paid calls), not malformed.
+    const zero = resolveProviderBudget("openai-decisions", { "openai-decisions": { dailyUsd: 0, monthlyUsd: 0 } });
+    expect(zero.ok && zero.budget.limits).toEqual({ dailyUsd: 0, monthlyUsd: 0 });
+  });
+
+  test.each([["0"], [-1], [Number.NaN], [Number.POSITIVE_INFINITY], ["5"], [null], [true]])(
+    "explicit malformed limit %p is refused, never a fall-through to inherited/default (regression)",
+    (bad) => {
+      const own = resolveProviderBudget("gemini-decisions", { gemini: { dailyUsd: 8, monthlyUsd: 80 }, "gemini-decisions": { dailyUsd: 2, monthlyUsd: bad } });
+      expect(own).toMatchObject({ ok: false, reason: expect.stringMatching(/malformed: gemini-decisions\.monthlyUsd/) });
+      const inherited = resolveProviderBudget("gemini-decisions", { gemini: { dailyUsd: bad } });
+      expect(inherited).toMatchObject({ ok: false, reason: expect.stringMatching(/malformed: gemini\.dailyUsd/) });
+      const openai = resolveProviderBudget("openai-decisions", { "openai-decisions": { dailyUsd: bad } });
+      expect(openai).toMatchObject({ ok: false, reason: expect.stringMatching(/malformed/) });
+      const check = checkDecisionBudget({
+        provider: "openai-decisions",
+        budgetFile: file({ "openai-decisions": { dailyUsd: bad } }),
+        ledger: noLedger,
+        now: NOW,
+        requestedCapUsd: 1,
+        estimateUsd: 0.01,
+      });
+      expect(check.allowed).toBe(false);
+      expect(check.reason).toMatch(/malformed/);
+    },
+  );
+
+  test("a provider block that is not an object is refused", () => {
+    expect(resolveProviderBudget("openai-decisions", { "openai-decisions": 5 })).toMatchObject({ ok: false, reason: expect.stringMatching(/not an object/) });
+    expect(resolveProviderBudget("gemini-decisions", { gemini: "x" })).toMatchObject({ ok: false, reason: expect.stringMatching(/"gemini" block is not an object/) });
   });
 
   test("openai-decisions does not inherit the gemini block", () => {
@@ -546,6 +629,20 @@ describe("checkDecisionBudget", () => {
       ledger: { entries: [entry("openai-decisions", 3, { ts: NOW - 2 * 86_400_000 })], error: null },
     });
     expect(r.reason).toMatch(/this month of \$3 monthly/);
+  });
+
+  test.each([[-0.01], [Number.NaN], [Number.POSITIVE_INFINITY], [Number.NEGATIVE_INFINITY]])(
+    "a negative or non-finite estimate %p is refused before the cap comparison (regression)",
+    (est) => {
+      const r = checkDecisionBudget({ ...base, provider: "openai-decisions", budgetFile: file(null), ledger: noLedger, estimateUsd: est });
+      expect(r.allowed).toBe(false);
+      expect(r.reason).toMatch(/not a finite non-negative number/);
+      expect(r.capUsd).toBe(0);
+    },
+  );
+
+  test("a zero estimate is allowed", () => {
+    expect(checkDecisionBudget({ ...base, provider: "openai-decisions", budgetFile: file(null), ledger: noLedger, estimateUsd: 0 }).allowed).toBe(true);
   });
 
   test("unreadable budget file or ledger → refuse", () => {

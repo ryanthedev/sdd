@@ -26,7 +26,7 @@
  * Spend uses the ledger's own counting rule (`summarizeSpend`): an unknown-cost
  * job is charged UNKNOWN_COST_CHARGE_USD, a `calls: 0` job is free.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { budgetPath, summarizeSpend, type LedgerEntry, type Pool } from "../lib/ledger.ts";
 
 export interface DecisionBudgetLimits {
@@ -58,12 +58,28 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Read the budget file. Missing = `data: null` (defaults apply). Never throws. */
+function errnoCode(e: unknown): string | undefined {
+  if (typeof e !== "object" || e === null || !("code" in e)) return undefined;
+  return typeof e.code === "string" ? e.code : undefined;
+}
+
+/**
+ * Read the budget file. ONLY a missing file (ENOENT) = `data: null` (defaults
+ * apply); any other read error (EACCES, a broken symlink's target, EISDIR …)
+ * or a parse error is reported so the check fails closed. Never throws.
+ */
 export function readBudgetFile(path: string = budgetPath()): BudgetFileRead {
-  if (!existsSync(path)) return { ok: true, path, data: null };
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    // A dangling symlink also reads as ENOENT; a configured-but-broken link must not mean "defaults".
+    if (errnoCode(e) === "ENOENT" && !isSymlink(path)) return { ok: true, path, data: null };
+    return { ok: false, path, error: e instanceof Error ? e.message : String(e) };
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(text);
   } catch (e) {
     return { ok: false, path, error: e instanceof Error ? e.message : String(e) };
   }
@@ -71,7 +87,15 @@ export function readBudgetFile(path: string = budgetPath()): BudgetFileRead {
   return { ok: true, path, data: parsed };
 }
 
-const limitOf = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+function isSymlink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+const isLimit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
 export interface ResolvedProviderBudget {
   limits: DecisionBudgetLimits;
@@ -83,28 +107,53 @@ export interface ResolvedProviderBudget {
 /**
  * The limits for one provider: per field, its own block, else its inherited
  * legacy block's top level, else the built-in default. A field with none of
- * those → refusal (fail closed). Invalid values (negative, non-finite, wrong
- * type) are ignored for that layer, as the legacy loader did.
+ * those → refusal (fail closed). An explicitly configured but malformed value
+ * (negative, non-finite, wrong type such as the string "0") in the provider's
+ * own block or its inherited block → refusal, never a silent fall-through to
+ * a looser layer.
  */
 export function resolveProviderBudget(
   provider: string,
   data: Record<string, unknown> | null,
 ): { ok: true; budget: ResolvedProviderBudget } | { ok: false; reason: string } {
-  const own = data !== null && isRecord(data[provider]) ? data[provider] : undefined;
+  const blockOf = (name: string): { block: Record<string, unknown> | undefined; bad: boolean } => {
+    const v = data !== null && Object.hasOwn(data, name) ? data[name] : undefined;
+    if (v === undefined) return { block: undefined, bad: false };
+    return isRecord(v) ? { block: v, bad: false } : { block: undefined, bad: true };
+  };
+  const ownRead = blockOf(provider);
+  const own = ownRead.block;
   const inheritName = Object.hasOwn(INHERITED_BUDGET_BLOCK, provider) ? INHERITED_BUDGET_BLOCK[provider] : undefined;
-  const inherited = inheritName !== undefined && data !== null && isRecord(data[inheritName]) ? data[inheritName] : undefined;
+  const inheritedRead = inheritName !== undefined ? blockOf(inheritName) : { block: undefined, bad: false };
+  const inherited = inheritedRead.block;
   const defaults = Object.hasOwn(DEFAULT_DECISION_BUDGETS, provider) ? DEFAULT_DECISION_BUDGETS[provider] : undefined;
 
+  const malformed: string[] = [];
+  if (ownRead.bad) malformed.push(`"${provider}" block is not an object`);
+  if (inheritedRead.bad && inheritName !== undefined) malformed.push(`"${inheritName}" block is not an object`);
+  const layer = (block: Record<string, unknown> | undefined, name: string, field: keyof DecisionBudgetLimits): number | undefined => {
+    if (block === undefined || block[field] === undefined) return undefined;
+    const v = block[field];
+    if (isLimit(v)) return v;
+    malformed.push(`${name}.${field} = ${JSON.stringify(v) ?? String(v)}`);
+    return undefined;
+  };
   const pick = (field: keyof DecisionBudgetLimits): { value: number; source: string } | null => {
-    const o = isRecord(own) ? limitOf(own[field]) : undefined;
+    const o = layer(own, provider, field);
+    const i = inheritName !== undefined ? layer(inherited, inheritName, field) : undefined;
     if (o !== undefined) return { value: o, source: `${provider}.${field}` };
-    const i = isRecord(inherited) ? limitOf(inherited[field]) : undefined;
     if (i !== undefined && inheritName !== undefined) return { value: i, source: `${inheritName}.${field}` };
     if (defaults !== undefined) return { value: defaults[field], source: `default ${provider}.${field}` };
     return null;
   };
   const daily = pick("dailyUsd");
   const monthly = pick("monthlyUsd");
+  if (malformed.length > 0) {
+    return {
+      ok: false,
+      reason: `${provider} budget malformed: ${malformed.join(", ")} (limits must be finite numbers >= 0); refusing paid calls`,
+    };
+  }
   if (daily === null || monthly === null) {
     const missing = [daily === null ? "dailyUsd" : null, monthly === null ? "monthlyUsd" : null].filter((x) => x !== null).join(" and ");
     return {
@@ -187,6 +236,9 @@ export function checkDecisionBudget(input: DecisionBudgetCheckInput): DecisionBu
   }
   if (!input.budgetFile.ok) {
     return refuse(`${provider} budget unknown: ${input.budgetFile.path} could not be read (${input.budgetFile.error}); refusing paid calls`);
+  }
+  if (input.estimateUsd !== undefined && input.estimateUsd !== null && (!Number.isFinite(input.estimateUsd) || input.estimateUsd < 0)) {
+    return refuse(`${provider} budget: estimated cost ${String(input.estimateUsd)} is not a finite non-negative number; refusing paid calls`);
   }
   const resolved = resolveProviderBudget(provider, input.budgetFile.data);
   if (!resolved.ok) return refuse(resolved.reason);
