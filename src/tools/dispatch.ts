@@ -7,7 +7,7 @@
  */
 import { z } from "zod";
 import type { AdapterModalities, DispatchOpts } from "../types.ts";
-import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
+import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
 import { appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
 import {
@@ -222,10 +222,30 @@ function requestedModalities(args: Pick<Input, "images" | "audio" | "video">): M
   return out;
 }
 
-/** Requested modalities the adapter does NOT declare. Absent flag = unsupported. */
-function missingModalities(adapter: Adapter, wanted: readonly MediaModality[]): MediaModality[] {
-  const declared: AdapterModalities = adapter.modalities ?? {};
+/**
+ * Requested modalities the RESOLVED capability does NOT consume. Checked per
+ * kind, not per harness: agy's default kind reads attachments but its `image`
+ * kind ignores them, so an adapter-wide check would let a dispatch succeed
+ * without ever processing the media. Absent flag = unsupported.
+ */
+function missingModalities(unit: WorkUnit, wanted: readonly MediaModality[]): MediaModality[] {
+  const declared: AdapterModalities = unit.modalities ?? {};
   return wanted.filter((m) => declared[m] !== true);
+}
+
+/** `adapter` or `adapter#kind` for every capability that consumes all of `wanted`. */
+function supportingTargets(adapters: readonly Adapter[], wanted: readonly MediaModality[]): string[] {
+  const out: string[] = [];
+  for (const a of adapters) {
+    const defaultUnit = resolveWorkUnit(a);
+    const defaultKind = "error" in defaultUnit ? undefined : defaultUnit.kind;
+    for (const kind of Object.keys(a.capabilities)) {
+      const unit = resolveWorkUnit(a, kind);
+      if ("error" in unit || missingModalities(unit, wanted).length > 0) continue;
+      out.push(kind === defaultKind ? a.name : `${a.name}#${kind}`);
+    }
+  }
+  return out;
 }
 
 export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
@@ -236,16 +256,21 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
     inputShape,
     handler: async (args: Input) => {
       const wantedModalities = requestedModalities(args);
-      const compatible = (candidate: Adapter): boolean => {
-        if ("error" in resolveWorkUnit(candidate, args.kind)) return false;
-        if (missingModalities(candidate, wantedModalities).length > 0) return false;
-        if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
-        if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
-          return false;
-        }
-        return true;
+      const refuseModality = (unit: WorkUnit, missing: readonly MediaModality[]) => {
+        const supporting = supportingTargets(listAdapters(rt), wantedModalities);
+        const kindNote = unit.kind !== undefined && unit.kind !== DEFAULT_KIND ? ` kind "${unit.kind}"` : "";
+        return err(
+          `adapter "${unit.name}"${kindNote} does not accept ${missing.join(", ")} input — adapters supporting ` +
+            `${wantedModalities.join(" + ")}: ${supporting.length > 0 ? supporting.join(", ") : "none"}.`,
+          {
+            code: "unsupported_modality",
+            adapter: unit.name,
+            ...(unit.kind !== undefined ? { kind: unit.kind } : {}),
+            missing,
+            supporting,
+          },
+        );
       };
-
       // Profile resolution: `profile` wins over the legacy `task` alias. An
       // explicitly named profile that doesn't exist is refused, never guessed.
       const explicitProfile = args.profile ?? args.task;
@@ -261,6 +286,21 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         profile && explicitProfile !== undefined
           ? applyExcludeFilter(profile.targets, args.exclude).find((t) => t.adapter === adapterName)
           : undefined;
+      // The kind a candidate would actually run — same precedence as
+      // resolveTargetOptions (caller > target > profile) — so the modality
+      // filter judges the capability that will really receive the media.
+      const kindFor = (adapterName: string): string | undefined =>
+        args.kind ?? (explicitProfile !== undefined ? (targetFor(adapterName)?.kind ?? profile?.kind) : undefined);
+      const compatible = (candidate: Adapter): boolean => {
+        const unit = resolveWorkUnit(candidate, kindFor(candidate.name));
+        if ("error" in unit) return false;
+        if (missingModalities(unit, wantedModalities).length > 0) return false;
+        if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
+        if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
+          return false;
+        }
+        return true;
+      };
 
       const callerOverrides = {
         ...(args.model !== undefined ? { model: args.model } : {}),
@@ -329,23 +369,19 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
             code: "unknown_adapter",
           });
         }
-        const missing = missingModalities(adapter, wantedModalities);
-        if (missing.length > 0) {
-          const supporting = listAdapters(rt)
-            .filter((a) => missingModalities(a, wantedModalities).length === 0)
-            .map((a) => a.name);
-          return err(
-            `adapter "${adapter.name}" does not accept ${missing.join(", ")} input — adapters supporting ` +
-              `${wantedModalities.join(" + ")}: ${supporting.length > 0 ? supporting.join(", ") : "none"}.`,
-            { code: "unsupported_modality", adapter: adapter.name, missing, supporting },
-          );
-        }
         if (explicitProfile !== undefined) {
           const own = targetFor(chosenName);
           if (own) {
             const bad = applyTarget(own);
             if (bad) return err(`profile target invalid: ${bad}`, { code: "invalid_target" });
           }
+        }
+        // Explicit adapter: refuse up front (before any fallback) when the kind
+        // it would run cannot take the attached media.
+        const explicitUnit = resolveWorkUnit(adapter, resolved.kind);
+        if (!("error" in explicitUnit)) {
+          const missing = missingModalities(explicitUnit, wantedModalities);
+          if (missing.length > 0) return refuseModality(explicitUnit, missing);
         }
       }
 
@@ -429,6 +465,10 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
       // was before capabilities existed.
       const unit = resolveWorkUnit(adapter, resolved.kind);
       if ("error" in unit) return err(unit.error, { code: "unknown_kind" });
+      // Backstop on the unit that will actually run: no route may hand media to
+      // a capability that would drop it.
+      const unitMissing = missingModalities(unit, wantedModalities);
+      if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 
       try {
         const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);

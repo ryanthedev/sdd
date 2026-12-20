@@ -136,7 +136,12 @@ export const defaultKind = DEFAULT_KIND;
 
 export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
 
-/** Input media grok accepts alongside its prompt. */
+/**
+ * Input media grok accepts alongside its prompt — harness-level advertisement
+ * only. NOT declared on any capability: neither kind forwards `opts.images`
+ * (grok 1.0.77 `--help` has no image/attach flag), so dispatch refuses images
+ * sent to grok rather than succeeding without them.
+ */
 export const modalities: AdapterModalities = { image: true };
 
 const _check: MultiAdapterModule = {

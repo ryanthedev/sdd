@@ -103,7 +103,7 @@ import { lstatSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
 import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
-import { assertNotSensitivePath, resolveContainedPath } from "../lib/path-barricade.ts";
+import { assertNotSensitivePath, resolveContainedPath, resolveSingleMediaInput } from "../lib/path-barricade.ts";
 
 export const name = "ffmpeg-frames";
 export const binary = "ffmpeg";
@@ -129,7 +129,10 @@ const OUTPUT_LINE_RE = /^Output #0,\s*[^,]+,\s*to\s+'([^']+)':/m;
 const PTS_TIME_RE = /pts_time:(\d+(?:\.\d+)?)/g;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const inputPath = validateInputPath(prompt);
+  // `opts.video` (one file) wins over the legacy prompt-is-the-path contract;
+  // with it, the prompt is an instruction this CLI has no input for, so it never
+  // reaches argv (passing it as the filename was the bug this guards against).
+  const inputPath = resolveSingleMediaInput(name, opts, "video") ?? validateInputPath(prompt);
   const outDir = resolveOutputDir(opts);
   const frameCount = validateOptionalFrameCount(opts) ?? DEFAULT_FRAME_COUNT;
   const sceneThreshold = validateOptionalSceneThreshold(opts) ?? DEFAULT_SCENE_THRESHOLD;

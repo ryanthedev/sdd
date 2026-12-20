@@ -181,6 +181,46 @@ export function resolveMediaPaths(
   return out;
 }
 
+const MEDIA_KEYS = { image: "images", audio: "audio", video: "video" } as const;
+type MediaKind = keyof typeof MEDIA_KEYS;
+
+/**
+ * Resolve the ONE media file a single-input CLI harness (whisper, shazam,
+ * ffmpeg-frames) runs on when the caller attached it via `opts.audio` /
+ * `opts.video` instead of passing it as the prompt.
+ *
+ * - The accepted list absent or empty → `undefined`; the caller falls back to
+ *   the legacy prompt-is-the-path contract.
+ * - More than one entry → TypeError: the harness takes one file per job, and
+ *   silently running only the first would drop the rest.
+ * - Any non-empty list of a modality the harness does not take → TypeError,
+ *   never ignored.
+ * - The single entry goes through `resolveMediaPaths` (containment, no leading
+ *   `-`, no control chars, no sensitive dirs) and comes back resolved.
+ */
+export function resolveSingleMediaInput(
+  adapter: string,
+  opts: DispatchOpts,
+  accepted: MediaKind,
+): string | undefined {
+  for (const kind of Object.keys(MEDIA_KEYS) as MediaKind[]) {
+    if (kind === accepted) continue;
+    const key = MEDIA_KEYS[kind];
+    const raw = opts[key];
+    if (raw === undefined || (Array.isArray(raw) && raw.length === 0)) continue;
+    throw new TypeError(`${adapter}: opts.${key} is not supported — this harness only takes opts.${MEDIA_KEYS[accepted]}`);
+  }
+  const key = MEDIA_KEYS[accepted];
+  const paths = resolveMediaPaths(adapter, opts[key], opts.cwd, key);
+  if (paths === undefined || paths.length === 0) return undefined;
+  if (paths.length > 1) {
+    throw new TypeError(
+      `${adapter}: opts.${key} must hold exactly one file (got ${paths.length}) — dispatch one job per file`,
+    );
+  }
+  return paths[0];
+}
+
 export function resolveOptionalAddDir(adapterName: string, opts: DispatchOpts): string | undefined {
   const raw = opts.addDir;
   if (raw === undefined) return undefined;

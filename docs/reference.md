@@ -61,7 +61,7 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 
 | Tool | What it does |
 |---|---|
-| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — routing skips adapters lacking the modality, an explicit one is refused with `unsupported_modality`) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; grok forwards none): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |

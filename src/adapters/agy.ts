@@ -360,7 +360,11 @@ export function parseModels(raw: unknown): ModelInfo[] {
  * splitting the NAMES was.
  */
 export const capabilities: Record<string, Capability> = {
-  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
+  // Only the default kind reads `opts.images`/`audio`/`video` (formatMediaNote).
+  // `image` generates a picture and `vision` fuses its own frame set; neither
+  // consumes attachments, so neither declares modalities and dispatch refuses
+  // media sent to them instead of letting them silently drop it.
+  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, modalities },
   image: { buildArgs: agyImage.buildArgs, injectContract: agyImage.injectContract, parseResult: agyImage.parseResult },
   vision: {
     buildArgs: agyVision.buildArgs,

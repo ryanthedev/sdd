@@ -556,8 +556,10 @@ function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
 }
 
 export const capabilities: Record<string, Capability> = {
-  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
+  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, modalities: { image: true } },
+  // The image kind shares toArgvConfig, so input images still attach via `-i`.
   image: {
+    modalities: { image: true },
     buildArgs: buildImageArgs,
     injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
     parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>

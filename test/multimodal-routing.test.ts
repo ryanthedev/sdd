@@ -11,7 +11,7 @@ import { resolveTargetOptions } from "../src/lib/task-profiles.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAdapters } from "../src/adapters/discover.ts";
-import { resolveWorkUnit } from "../src/adapters/types.ts";
+import { resolveWorkUnit, type WorkUnit } from "../src/adapters/types.ts";
 import * as realAgy from "../src/adapters/agy.ts";
 import * as realClaude from "../src/adapters/claude.ts";
 import * as realCodex from "../src/adapters/codex.ts";
@@ -370,5 +370,257 @@ describe("profile specs are dispatchable on the REAL adapters", () => {
         expect(argv.length, `${profileName}/${target.adapter}`).toBeGreaterThan(0);
       }
     }
+  });
+});
+
+/**
+ * Dispatch over the REAL adapters dir, capturing the resolved WorkUnit instead
+ * of spawning, so the test then builds the argv the JobStore would run. This is
+ * what catches a capability that accepts the dispatch but drops the media.
+ */
+function realSetup(config: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "sdd-mm-realdispatch-"));
+  tempDirs.push(dir);
+  for (const file of ["shot.png", "clip.wav", "other.wav", "clip.mp4"]) writeFileSync(join(dir, file), "x");
+  const cfgPath = join(dir, "router.json");
+  writeFileSync(cfgPath, JSON.stringify(config));
+  const rt = createRuntime({
+    adaptersDir: join(import.meta.dir, "..", "src", "adapters"),
+    routerConfigPath: cfgPath,
+    routeHistoryPath: join(dir, "route-history.jsonl"),
+    cooldownPath: join(dir, "cooldowns.json"),
+    jobStoreOptions: { logDir: join(dir, "logs") },
+  });
+  const units: { unit: WorkUnit; prompt: string; opts: DispatchOpts }[] = [];
+  rt.jobStore.dispatch = (unit, prompt, o = {}) => {
+    units.push({ unit, prompt, opts: o });
+    return `job_${units.length}`;
+  };
+  const argvOf = (i: number): string[] => {
+    const u = units[i];
+    if (!u) throw new Error(`no dispatch #${i}`);
+    return u.unit.buildArgs(u.unit.injectContract(u.prompt), { ...u.opts, cwd: dir });
+  };
+  return { rt, dir, units, argvOf };
+}
+
+describe("modality checks follow the RESOLVED capability, not the harness", () => {
+  test("explicit whisper transcribes the attached audio, not the instruction prompt", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "whisper",
+      prompt: "transcribe this",
+      cwd: f.dir,
+      outputDir: join(f.dir, "out"),
+      audio: ["clip.wav"],
+    });
+    expect(r.isError).toBeUndefined();
+    const argv = f.argvOf(0);
+    expect(argv).toContain(join(f.dir, "clip.wav"));
+    expect(argv).not.toContain("transcribe this");
+  });
+
+  test("whisper: an attachment wins over a prompt naming a different file", async () => {
+    const f = realSetup();
+    await createDispatchTool(f.rt).handler({
+      adapter: "whisper",
+      prompt: "other.wav",
+      cwd: f.dir,
+      outputDir: join(f.dir, "out"),
+      audio: ["clip.wav"],
+    });
+    const argv = f.argvOf(0);
+    expect(argv).toContain(join(f.dir, "clip.wav"));
+    expect(argv.some((a) => a.endsWith("other.wav"))).toBe(false);
+  });
+
+  test("whisper legacy prompt-as-path dispatch still builds", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "whisper",
+      prompt: "clip.wav",
+      cwd: f.dir,
+      outputDir: join(f.dir, "out"),
+    });
+    expect(r.isError).toBeUndefined();
+    expect(f.argvOf(0)).toContain("clip.wav");
+  });
+
+  test("whisper with two audio attachments: dispatch accepted but argv build refuses (never truncates)", async () => {
+    const f = realSetup();
+    await createDispatchTool(f.rt).handler({
+      adapter: "whisper",
+      prompt: "p",
+      cwd: f.dir,
+      outputDir: join(f.dir, "out"),
+      audio: ["clip.wav", "other.wav"],
+    });
+    expect(() => f.argvOf(0)).toThrow(/exactly one file/);
+  });
+
+  test("agy kind image + audio[] is refused with unsupported_modality naming the kind", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "agy",
+      kind: "image",
+      prompt: "p",
+      cwd: f.dir,
+      outputPath: join(f.dir, "o.png"),
+      audio: ["clip.wav"],
+    });
+    expect(r.isError).toBe(true);
+    const p = payload(r);
+    expect(p.code).toBe("unsupported_modality");
+    expect(p.adapter).toBe("agy");
+    expect(p.kind).toBe("image");
+    expect(p.missing).toEqual(["audio"]);
+    expect(p.supporting).toContain("agy");
+    expect(p.supporting).toContain("whisper");
+    expect(p.supporting).not.toContain("agy#image");
+    expect(text(r)).toContain('kind "image"');
+    expect(f.units).toHaveLength(0);
+  });
+
+  test("agy kind vision + video[] is refused (vision ignores the media arrays)", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "agy",
+      kind: "vision",
+      prompt: "p",
+      cwd: f.dir,
+      video: ["clip.mp4"],
+    });
+    expect(payload(r).code).toBe("unsupported_modality");
+    expect(payload(r).kind).toBe("vision");
+    expect(f.units).toHaveLength(0);
+  });
+
+  test("the vision PROFILE (kind from profile, not caller) with video[] is refused too", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "agy",
+      profile: "vision",
+      prompt: "p",
+      cwd: f.dir,
+      video: ["clip.mp4"],
+    });
+    expect(payload(r).code).toBe("unsupported_modality");
+    expect(payload(r).kind).toBe("vision");
+    expect(f.units).toHaveLength(0);
+  });
+
+  test("legacy vision calls without media arrays still dispatch", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({ adapter: "agy", kind: "vision", prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(f.units[0]?.unit.kind).toBe("vision");
+    const viaProfile = await createDispatchTool(f.rt).handler({ adapter: "agy", profile: "vision", prompt: "p", cwd: f.dir });
+    expect(viaProfile.isError).toBeUndefined();
+    expect(f.units[1]?.unit.kind).toBe("vision");
+  });
+
+  test("agy default kind with audio[] dispatches and the argv names the attachment", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({ adapter: "agy", prompt: "p", cwd: f.dir, audio: ["clip.wav"] });
+    expect(r.isError).toBeUndefined();
+    expect(f.argvOf(0).join("\n")).toContain(join(f.dir, "clip.wav"));
+  });
+
+  test("codex kind image accepts reference images (shares the -i attachment path)", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "codex",
+      kind: "image",
+      prompt: "p",
+      cwd: f.dir,
+      outputPath: join(f.dir, "o.png"),
+      images: ["shot.png"],
+    });
+    expect(r.isError).toBeUndefined();
+    const argv = f.argvOf(0);
+    expect(argv[argv.indexOf("-i") + 1]).toBe(join(f.dir, "shot.png"));
+  });
+
+  test("grok + images[] is refused: no grok kind forwards images", async () => {
+    const f = realSetup();
+    const r = await createDispatchTool(f.rt).handler({ adapter: "grok", prompt: "p", cwd: f.dir, images: ["shot.png"] });
+    expect(payload(r).code).toBe("unsupported_modality");
+    expect(payload(r).supporting).not.toContain("grok");
+  });
+});
+
+describe("auto/fallback routing filters by the kind each candidate would run", () => {
+  const MULTI_SRC = (name: string) => `export const name = ${JSON.stringify(name)};
+export const binary = ${JSON.stringify(process.execPath)};
+export const supportsReadOnly = true;
+export const modalities = { image: true, audio: true, video: true };
+const fns = {
+  buildArgs: () => [${JSON.stringify(process.execPath)}, "-e", "console.log('OK')"],
+  injectContract: (p) => p,
+  parseResult: (s) => ({ status: "done", summary: s.trim(), artifacts: [], raw: s }),
+};
+export const capabilities = { default: { ...fns, modalities }, gen: { ...fns } };
+export const defaultKind = "default";
+`;
+
+  test("auto with a profile whose target pins a media-blind kind skips it", async () => {
+    const f = setup({
+      billingTier: { multi: "prepaid", agy: "prepaid", claude: "prepaid", codex: "prepaid", whisper: "local" },
+      profiles: { gen: { targets: [{ adapter: "multi", kind: "gen" }, { adapter: "agy" }] } },
+    });
+    writeFileSync(join(f.dir, "adapters", "multi.ts"), MULTI_SRC("multi"));
+    const r = await createDispatchTool(f.rt).handler({ adapter: "auto", profile: "gen", prompt: "p", cwd: f.dir, audio: ["a.wav"] });
+    expect(r.isError).toBeUndefined();
+    expect(payload(r).adapter).toBe("agy");
+    // Control: same profile without media picks the gen-kind target.
+    const ctl = await createDispatchTool(f.rt).handler({ adapter: "auto", profile: "gen", prompt: "p", cwd: f.dir, exclude: ["agy"] });
+    expect(payload(ctl).adapter).toBe("multi");
+    expect(payload(ctl).kind).toBe("gen");
+  });
+
+  test("auto with a caller kind that drops media has no compatible candidate", async () => {
+    const f = setup({ billingTier: { multi: "prepaid" } });
+    writeFileSync(join(f.dir, "adapters", "multi.ts"), MULTI_SRC("multi"));
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "auto",
+      kind: "gen",
+      fallback: ["multi"],
+      prompt: "p",
+      cwd: f.dir,
+      audio: ["a.wav"],
+    });
+    expect(r.isError).toBe(true);
+    expect(f.calls).toHaveLength(0);
+  });
+
+  test("fallback skips a candidate whose profile-pinned kind drops the media", async () => {
+    const f = setup({
+      disabled: ["agy"],
+      profiles: { gen: { targets: [{ adapter: "multi", kind: "gen" }, { adapter: "whisper" }] } },
+    });
+    writeFileSync(join(f.dir, "adapters", "multi.ts"), MULTI_SRC("multi"));
+    const r = await createDispatchTool(f.rt).handler({
+      adapter: "agy",
+      profile: "gen",
+      fallback: ["multi", "whisper"],
+      prompt: "p",
+      cwd: f.dir,
+      audio: ["a.wav"],
+    });
+    expect(r.isError).toBeUndefined();
+    expect(payload(r).adapter).toBe("whisper");
+    expect(payload(r).routedFrom).toBe("agy");
+  });
+
+  test("explicit kind that drops media is refused; supporting lists only consuming kinds", async () => {
+    const f = setup();
+    writeFileSync(join(f.dir, "adapters", "multi.ts"), MULTI_SRC("multi"));
+    const r = await createDispatchTool(f.rt).handler({ adapter: "multi", prompt: "p", cwd: f.dir, audio: ["a.wav"] });
+    // The default kind consumes audio, so the harness default is fine.
+    expect(r.isError).toBeUndefined();
+    const refused = await createDispatchTool(f.rt).handler({ adapter: "multi", kind: "gen", prompt: "p", cwd: f.dir, audio: ["a.wav"] });
+    expect(payload(refused).code).toBe("unsupported_modality");
+    expect(payload(refused).supporting).toContain("multi");
+    expect(payload(refused).supporting).not.toContain("multi#gen");
   });
 });

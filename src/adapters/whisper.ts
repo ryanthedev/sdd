@@ -82,7 +82,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
 import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
-import { resolveContainedPath } from "../lib/path-barricade.ts";
+import { resolveContainedPath, resolveSingleMediaInput } from "../lib/path-barricade.ts";
 
 export const name = "whisper";
 /** CLI binary is `mlx_whisper` (underscore) — differs from the dispatch key. */
@@ -104,7 +104,10 @@ const OUTPUT_NAME = "transcript";
 const ARGS_OUTPUT_DIR_RE = /output_dir':\s*'([^']*)'/g;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const audioPath = validateAudioPath(prompt);
+  // `opts.audio` (one file) wins over the legacy prompt-is-the-path contract;
+  // with it, the prompt is an instruction this CLI has no input for, so it never
+  // reaches argv (passing it as the filename was the bug this guards against).
+  const audioPath = resolveSingleMediaInput(name, opts, "audio") ?? validateAudioPath(prompt);
   const outDir = resolveOutputDir(opts);
 
   return [

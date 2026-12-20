@@ -69,7 +69,7 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FlatAdapterModule } from "./types.ts";
 import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
-import { resolveContainedPath } from "../lib/path-barricade.ts";
+import { resolveContainedPath, resolveSingleMediaInput } from "../lib/path-barricade.ts";
 
 export const name = "shazam";
 /** CLI binary is `uv` — it provisions and runs the bundled script. */
@@ -86,7 +86,10 @@ const ARTIST_MARKER_RE = /^SDD_SHAZAM_ARTIST:(.*?)\r?$/gim;
 const NOMATCH_MARKER_RE = /^SDD_SHAZAM_NOMATCH:1\r?$/im;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const audioPath = validateAudioPath(prompt);
+  // `opts.audio` (one file) wins over the legacy prompt-is-the-path contract;
+  // with it, the prompt is an instruction this CLI has no input for, so it never
+  // reaches argv (passing it as the filename was the bug this guards against).
+  const audioPath = resolveSingleMediaInput(name, opts, "audio") ?? validateAudioPath(prompt);
   const outPath = resolveOutputPath(opts);
 
   return [

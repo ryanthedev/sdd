@@ -127,6 +127,18 @@ export interface Capability {
    * the JobStore treats a throw as null.
    */
   parseUsage?(stdout: string, stderr: string): UsageRecord | null;
+
+  /**
+   * OPTIONAL input media this capability actually consumes (`opts.images` /
+   * `audio` / `video`). Absent flag = unsupported. Declared per capability, not
+   * just per harness, because kinds of one harness differ: agy's default kind
+   * reads attached media, its `image` kind generates a picture and ignores
+   * attachments. `dispatch` validates requested media against the RESOLVED
+   * capability, so a kind that would drop an attachment is refused instead of
+   * succeeding without processing it. A flat adapter's module-level
+   * `modalities` is threaded onto its single default capability by discovery.
+   */
+  modalities?: AdapterModalities;
 }
 
 /**
@@ -244,7 +256,11 @@ export interface Adapter {
   /** Pure normalizer for the raw output of `readModels` into `ModelInfo[]`. */
   parseModels?(raw: unknown): ModelInfo[];
 
-  /** Input media kinds this harness accepts (`opts.images`/`audio`/`video`). Absent flag = unsupported. */
+  /**
+   * Input media kinds this harness accepts across its capabilities, surfaced by
+   * `list_adapters`. Advisory only: `dispatch` checks the resolved capability's
+   * own `modalities`. Absent flag = unsupported.
+   */
   modalities?: AdapterModalities;
 }
 
