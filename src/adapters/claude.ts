@@ -7,7 +7,7 @@
  *     never hang waiting on a TTY permission prompt.
  *   - `opts.readOnly: true`: `--permission-mode plan` (structurally non-writing;
  *     `--dangerously-skip-permissions` is NOT emitted).
- *   - Always emits `--no-session-persistence` so one-shot sdd jobs do not
+ *   - Stateless calls emit `--no-session-persistence` so one-shot sdd jobs do not
  *     clutter the user's `/resume` session list.
  *
  * Effort allowlist (verified against Claude Code 2.1.330):
@@ -38,6 +38,7 @@ export const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
 export const supportsReadOnly = true;
+export const supportsSessions = true;
 export const modalities = { image: true, pdf: true } as const;
 
 /**
@@ -69,7 +70,26 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   } else {
     argv.push("--dangerously-skip-permissions");
   }
-  argv.push("--no-session-persistence");
+  const { stateful, sessionId, resumeSessionId, forkSession } = opts;
+  if (stateful === true || sessionId !== undefined || resumeSessionId !== undefined) {
+    for (const key of ["sessionId", "resumeSessionId"] as const) {
+      const id = opts[key];
+      if (id !== undefined && (typeof id !== "string" || !id.trim() || /^-|\p{Cc}/u.test(id))) {
+        throw new TypeError(`claude: opts.${key} must be a non-empty string without a leading '-' or control characters`);
+      }
+    }
+    if (resumeSessionId !== undefined) {
+      if (sessionId !== undefined && forkSession !== true) {
+        throw new TypeError("claude: setting both sessionId and resumeSessionId requires forkSession");
+      }
+      argv.push("--resume", resumeSessionId);
+      if (forkSession === true) argv.push("--fork-session");
+    }
+    if (sessionId !== undefined) argv.push("--session-id", sessionId);
+    argv.push("--output-format", "json");
+  } else {
+    argv.push("--no-session-persistence");
+  }
 
   const { model, effort } = opts;
   if (model !== undefined) {
@@ -103,6 +123,28 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 export const injectContract = injectReviewContract;
 
 export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  if (stdout.trimStart().startsWith("{")) {
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(stdout);
+    } catch {
+      // Plain-text reviews may start with a JSON example.
+      return parseReviewResult(name, stdout, exitCode, stderr);
+    }
+    if (
+      envelope !== null && typeof envelope === "object" &&
+      "session_id" in envelope && typeof envelope.session_id === "string" &&
+      "result" in envelope && typeof envelope.result === "string" &&
+      "is_error" in envelope && typeof envelope.is_error === "boolean"
+    ) {
+      const review = parseReviewResult(name, envelope.result, exitCode, stderr);
+      if (envelope.is_error && exitCode === 0) {
+        review.status = "failed";
+        review.summary = envelope.result.trim() || "claude reported an error";
+      }
+      return { ...review, raw: stdout, vendorSessionId: envelope.session_id };
+    }
+  }
   return parseReviewResult(name, stdout, exitCode, stderr);
 }
 
@@ -271,6 +313,7 @@ const _check: FlatAdapterModule = {
   name,
   effortLevels,
   supportsReadOnly,
+  supportsSessions,
   modalities,
   models,
   readLimits,
