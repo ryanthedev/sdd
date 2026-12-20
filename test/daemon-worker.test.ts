@@ -11,7 +11,14 @@ import {
 } from "../src/daemon/client.ts";
 import type { DaemonExecutor } from "../src/daemon/executor.ts";
 import * as daemon from "../src/daemon/index.ts";
-import { bootstrapQuotaPolling, createWorkerFetch, registerDeployment, startWorker } from "../src/daemon/worker.ts";
+import {
+  bootstrapQuotaPolling,
+  createWorkerFetch,
+  isLoopbackAddress,
+  registerDeployment,
+  startWorker,
+  type RequestPeer,
+} from "../src/daemon/worker.ts";
 import type { DecisionProvider } from "../src/decisions/types.ts";
 import { clearCooldowns } from "../src/lib/cooldown.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
@@ -35,7 +42,7 @@ function unreachableExecutor(): DaemonExecutor {
 
 type Served = ReturnType<typeof Bun.serve>;
 
-function serveLocal(fetch: (req: Request) => Response | Promise<Response>): Served {
+function serveLocal(fetch: (req: Request, peer: RequestPeer) => Response | Promise<Response>): Served {
   return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
 }
 
@@ -340,6 +347,81 @@ describe("worker /v1 HTTP API (live loopback)", () => {
       await post.body?.cancel();
     } finally {
       await server.stop(true);
+    }
+  });
+});
+
+/** A peer source that reports a fixed address (or none), standing in for a remote socket. */
+function fixedPeer(address: string | null): RequestPeer {
+  return { requestIP: () => (address === null ? null : { address }) };
+}
+
+describe("worker /v1 HTTP API loopback-only guard", () => {
+  test("isLoopbackAddress accepts only loopback peers", () => {
+    for (const a of ["127.0.0.1", "127.8.9.10", "::1", "[::1]", "::ffff:127.0.0.1", "0:0:0:0:0:0:0:1"]) {
+      expect(isLoopbackAddress(a)).toBe(true);
+    }
+    for (const a of ["0.0.0.0", "192.168.1.5", "10.0.0.1", "::", "::ffff:10.0.0.1", "fe80::1", "127.0.0", "127.0.0.256", "localhost", ""]) {
+      expect(isLoopbackAddress(a)).toBe(false);
+    }
+  });
+
+  test("a remote or unknown peer gets 403 on /v1/* while /healthz and /discover are unchanged", async () => {
+    const env = apiEnv();
+    const handler = createWorkerFetch({ exec: unreachableExecutor(), api: { runtime: env.runtime } }, "1.0.0");
+    for (const peer of [fixedPeer("192.168.1.5"), fixedPeer("::ffff:10.0.0.7"), fixedPeer(null)]) {
+      for (const req of [
+        new Request("http://w/v1/health"),
+        new Request("http://w/v1/decide", { method: "POST", body: "{}" }),
+        new Request("http://w/v1/dispatch", { method: "POST", body: "{}" }),
+      ]) {
+        const res = await handler(req, peer);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toEqual({
+          ok: false,
+          code: "forbidden_remote_client",
+          error: "the sdd /v1 HTTP API is unauthenticated and only answers loopback clients",
+        });
+      }
+      const hz = await handler(new Request("http://w/healthz"), peer);
+      expect(await hz.json()).toEqual({ ok: true, version: "1.0.0", services: [...DAEMON_SERVICE_NAMES] });
+      const disc = await handler(new Request("http://w/discover", { headers: { accept: MANIFEST_ACCEPT } }), peer);
+      expect(disc.status).toBe(200);
+      expect(asRecord(await disc.json()).protocolMode).toBe("REQUEST_RESPONSE");
+    }
+    // The same handler answers a loopback peer.
+    const ok = await handler(new Request("http://w/v1/health"), fixedPeer("127.0.0.1"));
+    expect(ok.status).toBe(200);
+    expect(asRecord(await ok.json()).ok).toBe(true);
+  });
+
+  test("without opts.api a remote /v1 request still reaches Restate (no new refusal)", async () => {
+    const handler = createWorkerFetch({ exec: unreachableExecutor() }, "1.0.0");
+    const res = await handler(new Request("http://w/v1/health"), fixedPeer("192.168.1.5"));
+    expect(res.status).not.toBe(403);
+    expect(res.headers.get("x-restate-server")).toContain("restate-sdk");
+    expect(await res.text()).not.toContain("forbidden_remote_client");
+  });
+
+  test("a worker bound to 0.0.0.0 keeps that bind and still serves loopback /v1 clients", async () => {
+    const env = apiEnv();
+    const worker = await startWorker({
+      exec: unreachableExecutor(),
+      port: 0,
+      version: "x",
+      config: { host: "0.0.0.0" },
+      api: { runtime: env.runtime },
+    });
+    try {
+      expect(worker.hostname).toBe("0.0.0.0");
+      const res = await fetch(`http://127.0.0.1:${worker.port}/v1/health`);
+      expect(res.status).toBe(200);
+      expect(asRecord(await res.json()).ok).toBe(true);
+      const disc = await fetch(`http://127.0.0.1:${worker.port}/discover`, { headers: { accept: MANIFEST_ACCEPT } });
+      expect(disc.status).toBe(200);
+      await disc.body?.cancel();
+    } finally {
+      await worker.stop();
     }
   });
 });

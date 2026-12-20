@@ -9,6 +9,10 @@
  * `WorkerOptions.api` is given, the local `/v1/*` HTTP/JSON API
  * (`http-api.ts`) is mounted right after `/healthz` and before Restate; it
  * claims only `/v1/` pathnames, so `/discover` and `/invoke/*` are untouched.
+ * The API is unauthenticated, so it answers only loopback peers (127.0.0.0/8,
+ * `::1`, IPv4-mapped loopback): when `SDD_DAEMON_HOST` widens the bind, a
+ * remote `/v1/*` request gets a 403 `forbidden_remote_client` while Restate's
+ * routes keep their existing binding behavior.
  *
  * `registerDeployment` tells a Restate admin where the worker lives;
  * `bootstrapQuotaPolling` starts each adapter's QuotaPool poll loop through the
@@ -29,7 +33,7 @@ import { createRuntime } from "../tools/runtime.ts";
 import { DAEMON_SERVICE_NAMES, createDaemonClient, defaultDaemonConfig, hostUrl, trimBase } from "./client.ts";
 import { createRuntimeExecutor, type DaemonExecutor } from "./executor.ts";
 import { createHarnessService, type HarnessServiceOptions } from "./harness-service.ts";
-import { createHttpApiHandler, type HttpApiDeps } from "./http-api.ts";
+import { createHttpApiHandler, HTTP_API_PREFIX, type HttpApiDeps, type HttpApiErrorBody } from "./http-api.ts";
 import { createQuotaPoolObject } from "./quota-pool.ts";
 import { createRunWorkflow, type RunWorkflowOptions } from "./run-workflow.ts";
 import { createSessionObject } from "./session.ts";
@@ -61,8 +65,40 @@ export interface HealthzBody {
   services: string[];
 }
 
-/** The worker's request handler: `/healthz` first, then `/v1/*` (when mounted), everything else to Restate. */
-export type WorkerFetch = (request: Request) => Promise<Response>;
+/** Where the worker learns a request's peer address. `Bun.Server` satisfies it as-is. */
+export interface RequestPeer {
+  requestIP(request: Request): { address: string } | null;
+}
+
+/**
+ * The worker's request handler: `/healthz` first, then `/v1/*` (when mounted,
+ * loopback peers only), everything else to Restate.
+ */
+export type WorkerFetch = (request: Request, peer: RequestPeer) => Promise<Response>;
+
+/** True for a loopback peer address: IPv4 127.0.0.0/8, IPv6 `::1`, or IPv4-mapped loopback. */
+export function isLoopbackAddress(address: string): boolean {
+  const a = address.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (a === "::1" || a === "0:0:0:0:0:0:0:1") return true;
+  const v4 = a.startsWith("::ffff:") ? a.slice("::ffff:".length) : a;
+  const parts = v4.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
+const REMOTE_API_REFUSED: HttpApiErrorBody = {
+  ok: false,
+  code: "forbidden_remote_client",
+  error: "the sdd /v1 HTTP API is unauthenticated and only answers loopback clients",
+};
+
+function isApiPath(request: Request): boolean {
+  try {
+    return new URL(request.url).pathname.startsWith(HTTP_API_PREFIX);
+  } catch {
+    return false;
+  }
+}
 
 /** Build the fetch handler serving all four daemon services, `/healthz`, and (with `opts.api`) `/v1/*`. */
 export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerFetch {
@@ -75,11 +111,16 @@ export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerF
   const health: HealthzBody = { ok: true, version, services: [...DAEMON_SERVICE_NAMES] };
   const httpApi = opts.api ? createHttpApiHandler({ version, services: DAEMON_SERVICE_NAMES, ...opts.api }) : null;
 
-  return async (request) => {
+  return async (request, peer) => {
     if (request.method === "GET" && new URL(request.url).pathname === "/healthz") {
       return Response.json(health);
     }
-    if (httpApi) {
+    if (httpApi && isApiPath(request)) {
+      // Fail closed: an unknown peer (no socket address) is treated as remote.
+      const address = peer.requestIP(request)?.address;
+      if (address === undefined || !isLoopbackAddress(address)) {
+        return Response.json(REMOTE_API_REFUSED, { status: 403, headers: { "cache-control": "no-store" } });
+      }
       const apiResponse = await httpApi.handle(request);
       if (apiResponse !== null) return apiResponse;
     }
@@ -220,6 +261,9 @@ async function main(): Promise<void> {
   const exec = createRuntimeExecutor(runtime);
   const worker = await startWorker({ exec, config: cfg, api: { runtime, daemon: createDaemonClient(cfg.ingressUrl) } });
   log(`sdd daemon worker listening on ${worker.url} (services: ${DAEMON_SERVICE_NAMES.join(", ")}; HTTP API ${worker.url}/v1/)`);
+  if (!isLoopbackAddress(worker.hostname)) {
+    log(`worker bound to non-loopback ${worker.hostname}: the /v1 HTTP API still answers loopback clients only (403 otherwise)`);
+  }
 
   let shuttingDown = false;
   const shutdown = (reason: string, exitCode = 0): void => {
