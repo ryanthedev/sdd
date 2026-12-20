@@ -38,14 +38,14 @@
  * (shared with `_agy-image.ts` and `_agy-vision.ts`) so the flag-order and marker-collision fixes
  * exist exactly once.
  */
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import * as agyImage from "./_agy-image.ts";
 import * as agyVision from "./_agy-vision.ts";
 import { AGY_EFFORT_LEVELS, agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag, pushAgyOptionalStringFlag } from "./_agy-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
-import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveContainedPath, resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "agy";
 
@@ -110,13 +110,49 @@ function formatMediaNote(mediaPaths: readonly string[]): string {
   );
 }
 
+interface ValidatedMediaEntry {
+  readonly path: string;
+  readonly parentDir: string;
+}
+
+/**
+ * Validate media file paths via `resolveMediaPaths` and independently validate
+ * each derived parent directory against the same containment and credential
+ * restrictions before granting it via `--add-dir`.
+ */
+function resolveMediaEntries(
+  raw: readonly string[] | undefined,
+  cwd: string | undefined,
+  key: "images" | "audio" | "video",
+): ValidatedMediaEntry[] {
+  const resolved = resolveMediaPaths(name, raw, cwd, key);
+  if (!resolved || resolved.length === 0 || !raw) return [];
+  const base = typeof cwd === "string" && cwd.length > 0 ? resolve(cwd) : process.cwd();
+  return resolved.map((mediaPath, i) => {
+    const rawItem = raw[i];
+    const rawParent = dirname(mediaPath);
+    let parentInput: string;
+    if (rawItem !== undefined && isAbsolute(rawItem)) {
+      parentInput = rawParent;
+    } else {
+      const rel = relative(base, rawParent);
+      if (rel.length === 0) parentInput = ".";
+      else parentInput = rel.startsWith("-") ? `.${sep}${rel}` : rel;
+    }
+    const parentDir = resolveContainedPath(name, parentInput, cwd, `opts.${key}[${i}] parent directory`);
+    return { path: mediaPath, parentDir };
+  });
+}
+
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
-  const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
-  const audio = resolveMediaPaths(name, opts.audio, opts.cwd, "audio") ?? [];
-  const video = resolveMediaPaths(name, opts.video, opts.cwd, "video") ?? [];
-  const mediaPaths = [...images, ...audio, ...video];
+  const mediaEntries = [
+    ...resolveMediaEntries(opts.images, opts.cwd, "images"),
+    ...resolveMediaEntries(opts.audio, opts.cwd, "audio"),
+    ...resolveMediaEntries(opts.video, opts.cwd, "video"),
+  ];
+  const mediaPaths = mediaEntries.map((entry) => entry.path);
 
   const flags: string[] = [];
   pushAgyOptionalStringFlag(flags, opts, "model", "--model");
@@ -127,8 +163,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     flags.push("--add-dir", addDir);
     grantedDirs.add(resolve(addDir));
   }
-  for (const mediaPath of mediaPaths) {
-    const parentDir = dirname(mediaPath);
+  for (const { parentDir } of mediaEntries) {
     const key = resolve(parentDir);
     if (!grantedDirs.has(key)) {
       grantedDirs.add(key);

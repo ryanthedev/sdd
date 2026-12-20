@@ -7,8 +7,8 @@
  * (exit-0 misparse backstop), and DW-4.4 (directory-scan discovery).
  */
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_KIND } from "../src/adapters/types.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
@@ -501,11 +501,50 @@ test("buildArgs supports media inputs together with readOnly: true", () => {
   expect(finalPrompt).toContain("/abs/vids/demo.mp4");
 });
 
+function callBuildArgs(prompt: string, opts: Record<string, unknown>): unknown {
+  return Reflect.apply(agy.buildArgs, undefined, [prompt, opts]);
+}
+
 test("buildArgs validates opts.images, opts.audio, and opts.video via resolveMediaPaths", () => {
-  expect(() => agy.buildArgs("p", { images: "not-an-array" as unknown as string[] })).toThrow(TypeError);
-  expect(() => agy.buildArgs("p", { audio: 123 as unknown as string[] })).toThrow(TypeError);
-  expect(() => agy.buildArgs("p", { video: null as unknown as string[] })).toThrow(TypeError);
+  expect(() => callBuildArgs("p", { images: "not-an-array" })).toThrow(TypeError);
+  expect(() => callBuildArgs("p", { audio: 123 })).toThrow(TypeError);
+  expect(() => callBuildArgs("p", { video: null })).toThrow(TypeError);
   expect(() => agy.buildArgs("p", { cwd: "/tmp/work", images: ["../escape.png"] })).toThrow(TypeError);
   expect(() => agy.buildArgs("p", { audio: ["-flag.mp3"] })).toThrow(TypeError);
   expect(() => agy.buildArgs("p", { video: [join(homedir(), ".ssh", "id_rsa")] })).toThrow(TypeError);
+});
+
+test("buildArgs rejects derived media parent directories that escape cwd", () => {
+  expect(() => agy.buildArgs("p", { cwd: "/work/repo", images: ["."] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { cwd: "/work/repo", audio: ["./"] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { cwd: "/work/repo", video: ["sub/.."] })).toThrow(TypeError);
+
+  // A relative file directly inside cwd has parent === cwd, which stays contained.
+  const ok = agy.buildArgs("p", { cwd: "/work/repo", images: ["a.png"] });
+  expect(addDirsIn(ok)).toEqual(["/work/repo"]);
+});
+
+test("buildArgs rejects symlink inside credential dir pointing to ordinary media file", () => {
+  const root = mkdtempSync(join(tmpdir(), "sdd-agy-media-cred-"));
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  try {
+    const xdg = join(root, "xdg");
+    const credDir = join(xdg, "sdd");
+    const safeDir = join(root, "safe");
+    mkdirSync(credDir, { recursive: true });
+    mkdirSync(safeDir, { recursive: true });
+
+    const realMedia = join(safeDir, "photo.png");
+    writeFileSync(realMedia, "png-bytes");
+    const linkInCredDir = join(credDir, "photo.png");
+    symlinkSync(realMedia, linkInCredDir);
+
+    process.env.XDG_CONFIG_HOME = xdg;
+    expect(() => agy.buildArgs("inspect", { images: [linkInCredDir] })).toThrow(TypeError);
+    expect(() => agy.buildArgs("inspect", { images: [linkInCredDir] })).toThrow(/protected credential directory/);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
