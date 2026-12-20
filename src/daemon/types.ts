@@ -150,8 +150,8 @@ export interface RouteRequest {
   model?: string;
   kind?: string;
   allowMetered?: boolean;
-  /** Also return up to N distinct healthy targets. */
-  panel?: number;
+  /** Also return up to N distinct healthy targets (`true` = every distinct healthy target). */
+  panel?: number | true;
   refresh?: boolean;
 }
 
@@ -297,10 +297,23 @@ export interface EnsembleMemberResult {
   output: HarnessDispatchOutput;
   /** Last `VERDICT:` line, when the reviewer emitted one. */
   verdict?: string;
+  /** Adapters this member left behind on quota (fallback), in order. */
+  quotaShifts?: string[];
+  /** Total ms this member durably waited on quota. */
+  quotaWaitedMs?: number;
+}
+
+/** A member that never produced a harness outcome (refused or failed to spawn). */
+export interface EnsembleDispatchError {
+  adapter: string;
+  model?: string;
+  error: string;
 }
 
 export interface EnsembleOutput {
   members: EnsembleMemberResult[];
+  /** Members that could not run at all; the rest of the ensemble still completes. */
+  dispatchErrors: EnsembleDispatchError[];
   /** One line per member: `adapter — status — verdict`. */
   summary: string;
 }

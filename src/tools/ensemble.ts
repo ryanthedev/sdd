@@ -56,7 +56,7 @@ type Input = z.output<z.ZodObject<typeof inputShape>>;
 const DEFAULT_ENSEMBLE_WAIT_MS = 180_000;
 const VERDICT_LINE_RE = /^[ \t]*(?:[*_#>]{1,4}[ \t]*)?VERDICT:[ \t]*(.+)$/gim;
 
-function extractVerdict(text: string): string | undefined {
+export function extractVerdict(text: string): string | undefined {
   let last: string | undefined;
   for (const m of text.matchAll(VERDICT_LINE_RE)) {
     if (m[1]) last = m[1].trim();
