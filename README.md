@@ -20,6 +20,8 @@ Or run locally (`bun >= 1.3.3`):
 ```bash
 bun install
 bun run sdd --help
+bun run sdd status
+bun run sdd plugin list
 ```
 
 ## Docs

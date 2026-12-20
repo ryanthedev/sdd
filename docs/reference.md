@@ -481,7 +481,25 @@ Profile and routing flags on `sdd gate` and `sdd route`:
 
 Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, and legacy route order live in `~/.config/sdd/router.json` (schema above); committed route selections persist in `~/.local/state/sdd/route-history.jsonl`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
 
+### Status dashboard
+
+`sdd status [--json] [--refresh] [--url <url>]` shows prepaid headroom, running and recent jobs, metered USD spend over 24 hours and this month, active reservations and loaded/skipped plugin counts. Unknown quota and unavailable spend are labeled explicitly.
+
+The CLI checks loopback daemon health and reads `GET /v1/overview`. Use `--url` to override the loopback origin. The default uses cached quota. `--refresh` probes live limits via `POST /v1/gate` before reading the overview. When the connection is refused, the CLI builds a local overview with the same refresh setting. Local jobs belong to a separate store and cannot show live daemon jobs. HTTP errors from a running daemon surface as failures.
+
+`--json` returns the overview fields plus `source` (`daemon` or `local`). Exit codes are `0` for success, `1` for a failed read and `2` for invalid arguments.
+
 ## Adapter plugin bundles
+
+| Command | Behavior |
+|---|---|
+| `sdd plugin list [--json]` | List local bundles and report skipped paths and reasons. |
+| `sdd plugin inspect <name> [--json]` | Show the last matching bundle, adapters, schema and cost support, environment allowlists, profiles and probes. |
+| `sdd plugin doctor [--json]` | Check directory ownership, permissions, symlinks and bundle validity, then run plugin preflight. Exits `0` if healthy or `1` for rejected paths, invalid bundles or failed checks. |
+| `sdd plugin init <name> [--dir <path>] [--json]` | Create a fresh `<path>/<name>/` under the specified parent or the user plugin directory. Existing targets are refused. |
+
+Use an ASCII letter or digit first, followed by letters, digits, dots, underscores or hyphens. Object prototype names and built-in adapter names are reserved. Init writes a 0755 directory with 0644 `sdd-plugin.json` and `adapter.ts`. The starter runs a Bun smoke test locally with an empty environment allowlist. Replace the example command, parameter schema, cost estimate and preflight before connecting a paid service. List, inspect and doctor execute trusted plugin modules. Local reports may include paths and raw errors.
+
 
 Install a trusted bundle in `~/.config/sdd/plugins/<name>/` (or under `$XDG_CONFIG_HOME/sdd/plugins/`). SDD never searches the current project for plugins. To opt into other locations, set `SDD_PLUGIN_DIRS` to a PATH-style list of bundle directories or directories containing bundles. The daemon resolves relative entries in `SDD_PLUGIN_DIRS` and `SDD_ADAPTER_DIRS` from the directory where you start it or install the LaunchAgent. Reinstall the worker LaunchAgent after changing its environment.
 

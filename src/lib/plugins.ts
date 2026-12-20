@@ -8,16 +8,16 @@ import { log } from "./log.ts";
 import type { PluginPreflightSpec } from "./preflight.ts";
 import { DEFAULT_TASK_PROFILES, parseTaskProfiles, type TaskProfile } from "./task-profiles.ts";
 
-const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/).refine(s => !(s in Object.prototype));
+export const pluginId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/).refine(s => !(s in Object.prototype));
 const manifest = z.strictObject({
-  name: id,
+  name: pluginId,
   version: z.string().optional(),
   adapters: z.array(z.string().min(1)).default([]),
   envAllowlist: z.array(z.string().min(1)).optional(),
-  profiles: z.record(id, z.unknown()).default({}),
-  billingTier: z.record(id, z.literal("metered")).default({}),
+  profiles: z.record(pluginId, z.unknown()).default({}),
+  billingTier: z.record(pluginId, z.literal("metered")).default({}),
   preflight: z.array(z.strictObject({
-    name: id, binary: id, installHint: z.string().min(1),
+    name: pluginId, binary: pluginId, installHint: z.string().min(1),
     versionArgs: z.array(z.string()).optional(),
     minVersion: z.string().regex(/^\d+(\.\d+)*$/).optional(),
   })).default([]),
@@ -83,7 +83,7 @@ function loadBundle(dir: string, reserved: Set<string>) {
   const billingTier: Plugins["billingTier"] = {};
   const adapters = paths.map(path => {
     const adapter = loadAdapterFile(path);
-    const name = id.parse(adapter.name);
+    const name = pluginId.parse(adapter.name);
     if (reserved.has(name) || name in billingTier) throw new Error(`reserved or duplicate adapter: ${name}`);
     billingTier[name] = "metered";
     return { ...adapter, envAllowlist: data.envAllowlist ?? adapter.envAllowlist ?? [] };

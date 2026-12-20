@@ -48,17 +48,12 @@ import {
   type SessionTurnRequest,
   type SessionTurnResult,
 } from "../daemon/types.ts";
-import { defaultCooldownPath } from "../lib/cooldown.ts";
 import {
-  defaultQuotaSamplesPath,
-  defaultRouteHistoryPath,
   defaultRouterConfigPath,
   loadRouterConfig,
   type RouterConfig,
   type TaskKind,
 } from "../lib/credit-policy.ts";
-import { governorDir } from "../lib/governor.ts";
-import { appendLedger } from "../lib/ledger.ts";
 import { preflight } from "../lib/preflight.ts";
 import {
   EFFORT_LEVELS,
@@ -72,10 +67,12 @@ import { formatGateDecision, runGate } from "../tools/gate.ts";
 import { createListAdaptersTool } from "../tools/list-adapters.ts";
 import { createListModelsTool } from "../tools/list-models.ts";
 import { defaultPluginDirs, discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
-import { createRuntime } from "../tools/runtime.ts";
 import { createUsageTool } from "../tools/usage.ts";
 
 import { runDecide, DECIDE_ARGS } from "./decide.ts";
+import { createCliRuntime } from "./runtime.ts";
+import { runStatus } from "./status.ts";
+import { runPlugin } from "./plugin.ts";
 import { runWait, WAIT_ARGS, type WaitCliDeps } from "./wait.ts";
 
 const HELP = `Usage: sdd <command> [args]
@@ -105,6 +102,9 @@ Commands:
                                Show durable RunWorkflow status from the running sdd daemon
   signal <runId> <signalName> [jsonPayload] [--json]
                                Send a signal to a waiting RunWorkflow in the running sdd daemon
+  status [--json] [--refresh] [--url <url>]
+                               Show quota, jobs, spend and plugin health
+  plugin list | doctor | inspect <name> | init <name> [--dir <path>]  [--json]
   wait ${WAIT_ARGS}
                                Block on daemon jobs via /v1/jobs/wait (exit 0 done, 1 failed, 2 usage/unknown/daemon down, 124 timeout)
   --help, -h                   Show this help
@@ -1054,6 +1054,8 @@ export async function runCliCommand(
 
   if (cmd === "decide") return runDecide(rest, io);
 
+  if (cmd === "status") return runStatus(rest, io);
+  if (cmd === "plugin") return runPlugin(rest, io);
   if (cmd === "wait") return runWait(rest, io, opts.wait);
 
   if (cmd === "preflight") {
@@ -1099,19 +1101,7 @@ export async function runCliCommand(
     return handleSignalCommand(rest, daemonDeps, io);
   }
 
-  const cooldownPath = defaultCooldownPath();
-  const rt = createRuntime({
-    pluginDirs: defaultPluginDirs(),
-    governorDir: governorDir(),
-    cooldownPath,
-    quotaSamplesPath: defaultQuotaSamplesPath(),
-    routeHistoryPath: defaultRouteHistoryPath(),
-    routerConfigPath: defaultRouterConfigPath(),
-    jobStoreOptions: {
-      ledger: (entry) => appendLedger(entry),
-      cooldownPath,
-    },
-  });
+  const rt = createCliRuntime();
 
   try {
     if (cmd === "list-adapters") {
