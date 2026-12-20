@@ -628,6 +628,16 @@ export async function startDaemon(opts: DaemonManagerOptions = {}): Promise<Star
     );
   }
 
+  if (before.health.restate || before.health.worker) {
+    // Something we did not spawn already serves these endpoints (e.g. the sdd
+    // LaunchAgents). A fresh child would die on bind while the foreign daemon
+    // answers health, so refuse instead of reporting a false start.
+    const served = [before.health.restate ? `restate ${r.config.ingressUrl}` : null, before.health.worker ? `worker ${r.config.workerUrl}` : null]
+      .filter((x): x is string => x !== null)
+      .join(", ");
+    throw new Error(`sdd daemon endpoints are already served by another process (${served}); are the sdd LaunchAgents loaded?`);
+  }
+
   const { paths, config, deps } = r;
   await deps.fs.mkdir(paths.stateDir, 0o700);
   await deps.fs.mkdir(paths.logDir, 0o700);
@@ -788,9 +798,17 @@ function commandError(what: string, res: CommandResult): Error {
   return new Error(`${what} failed (exit ${res.exitCode}): ${detail}`);
 }
 
+const BOOTOUT_WAIT_MS = 10_000;
+
+/** Boot out a label and wait until launchd no longer lists it (bootout returns before teardown finishes). */
 async function bootout(r: Resolved, domain: string, label: string): Promise<void> {
   const res = await launchctl(r, ["bootout", `${domain}/${label}`]);
   if (res.exitCode !== 0) throw commandError(`launchctl bootout ${domain}/${label}`, res);
+  const deadline = r.deps.now() + BOOTOUT_WAIT_MS;
+  while (await isLoaded(r, domain, label)) {
+    if (r.deps.now() >= deadline) throw new Error(`launchctl bootout ${domain}/${label}: still loaded after ${BOOTOUT_WAIT_MS}ms`);
+    await r.deps.sleep(Math.min(100, r.healthPollMs));
+  }
 }
 
 function absoluteBin(r: Resolved, bin: string): string {

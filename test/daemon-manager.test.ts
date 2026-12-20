@@ -147,6 +147,9 @@ class FakeWorld {
   /** Labels launchctl reports as loaded. */
   loaded = new Set<string>();
   bootstrapExit = 0;
+  /** `launchctl print` keeps reporting a booted-out label as loaded this many times. */
+  bootoutLinger = 0;
+  linger = new Map<string, number>();
   restateHealthy = true;
   workerHealthy = true;
   ignoreTerm = false;
@@ -213,9 +216,17 @@ class FakeWorld {
         if (argv[0] === "launchctl") {
           const [, sub, target] = argv;
           const label = target?.split("/").at(-1)?.replace(/\.plist$/, "") ?? "";
-          if (sub === "print") return { exitCode: this.loaded.has(label) ? 0 : 113, stdout: "", stderr: "" };
+          if (sub === "print") {
+            const left = this.linger.get(label) ?? 0;
+            if (left > 0) {
+              this.linger.set(label, left - 1);
+              return { exitCode: 0, stdout: "", stderr: "" };
+            }
+            return { exitCode: this.loaded.has(label) ? 0 : 113, stdout: "", stderr: "" };
+          }
           if (sub === "bootout") {
             this.loaded.delete(label);
+            this.linger.set(label, this.bootoutLinger);
             return { exitCode: 0, stdout: "", stderr: "" };
           }
           if (sub === "bootstrap") {
@@ -339,19 +350,24 @@ describe("startDaemon", () => {
     expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
   });
 
-  test("restate child exiting (port held by someone else) is an error, not success", async () => {
+  test("endpoints already served by a daemon that is not ours: refuses, spawns nothing", async () => {
     world.externalHealthy = true;
-    world.workerHealthy = false;
+    await expect(startDaemon(opts())).rejects.toThrow(/already served by another process .*LaunchAgents/);
+    expect(world.spawns).toHaveLength(0);
+    expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
+  });
+
+  test("restate child crashing during startup is an error, not success", async () => {
+    world.restateHealthy = false;
     const o = opts();
-    const baseSpawn = o.deps.spawn;
-    o.deps.spawn = (req) => {
-      const r = baseSpawn(req);
-      const p = world.procs.get(r.pid);
+    const baseSleep = o.deps.sleep;
+    o.deps.sleep = async (ms) => {
+      const p = world.procs.get(1000);
       if (p) p.alive = false;
-      return r;
+      await baseSleep(ms);
     };
-    // External daemon is healthy but none of the pids are ours, so start proceeds and must fail loudly.
-    await expect(startDaemon(o)).rejects.toThrow(/exited before becoming healthy/);
+    await expect(startDaemon(o)).rejects.toThrow(/restate-server \(pid 1000\) exited before becoming healthy/);
+    expect(world.spawns).toHaveLength(1);
   });
 
   test("worker never healthy: stops worker and restate", async () => {
@@ -482,6 +498,21 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
       `gui/501/${RESTATE_LAUNCH_AGENT_LABEL}`,
       `gui/501/${WORKER_LAUNCH_AGENT_LABEL}`,
     ]);
+  });
+
+  test("reinstall waits for bootout to finish before bootstrapping", async () => {
+    world.loaded.add(WORKER_LAUNCH_AGENT_LABEL);
+    world.bootoutLinger = 2;
+    await installLaunchAgents(opts());
+    const subs = world.commands.filter((c) => c[2]?.includes(WORKER_LAUNCH_AGENT_LABEL) || c[3]?.includes(WORKER_LAUNCH_AGENT_LABEL)).map((c) => c[1]);
+    expect(subs).toEqual(["print", "bootout", "print", "print", "print", "bootstrap"]);
+  });
+
+  test("bootout that never completes throws instead of bootstrapping", async () => {
+    world.loaded.add(RESTATE_LAUNCH_AGENT_LABEL);
+    world.bootoutLinger = Number.POSITIVE_INFINITY;
+    await expect(installLaunchAgents(opts())).rejects.toThrow(/still loaded after 10000ms/);
+    expect(world.commands.some((c) => c[1] === "bootstrap")).toBe(false);
   });
 
   test("bootstrap failure throws with launchctl stderr", async () => {
