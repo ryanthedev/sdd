@@ -1,10 +1,16 @@
 import { Database } from "bun:sqlite";
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export function reservationPath(ledger: string): string {
-  const canonical = lstatSync(ledger, { throwIfNoEntry: false }) ? realpathSync(ledger) : resolve(ledger);
-  return canonical + ".reservations.sqlite";
+  // Resolve aliases even before the ledger or its state directory exists.
+  let existing = resolve(ledger);
+  const missing: string[] = [];
+  while (!lstatSync(existing, { throwIfNoEntry: false })) {
+    missing.unshift(basename(existing));
+    existing = dirname(existing);
+  }
+  return join(realpathSync(existing), ...missing) + ".reservations.sqlite";
 }
 
 export interface Hold {
@@ -20,9 +26,13 @@ export function withReservations<T>(
   check: (reserved: number, now: number) => { result: T; hold?: Hold },
 ): T {
   if (preview && !lstatSync(path, { throwIfNoEntry: false })) return check(0, Date.now()).result;
-  if (!preview) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  if (!preview) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    chmodSync(dirname(path), 0o700);
+  }
   const db = new Database(path, preview ? { readonly: true } : { create: true });
   try {
+    if (!preview) chmodSync(path, 0o600);
     db.run("PRAGMA busy_timeout = 3000");
     const transaction = db.transaction(() => {
       const now = Date.now();

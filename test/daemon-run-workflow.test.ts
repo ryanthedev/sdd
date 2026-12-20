@@ -656,6 +656,27 @@ describe("RunWorkflow failure propagation and continueOnError", () => {
     expect(await wf.status(ctx)).toEqual(res);
   });
 
+  test("budget_refused is journaled as a non-retryable TerminalError", async () => {
+    const { exec, dispatches } = createMockExecutor({
+      async executeHarness() {
+        throw new DaemonExecutorError("budget_refused", "daily budget exhausted");
+      },
+    });
+    const wf = createRunWorkflowHandlers(exec);
+    const harness = new FakeWorkflowHarness();
+    const input: RunWorkflowInput = {
+      steps: [{ kind: "dispatch", key: "paid", adapter: "claude", prompt: "review" }],
+    };
+    const result = await wf.run(harness.createContext(), input);
+    expect(result).toMatchObject({ status: "failed", error: "daily budget exhausted" });
+    const entry = harness.journal.get("paid");
+    if (!entry || entry.ok) throw new Error("expected a journaled failure");
+    expect(entry.error).toBeInstanceOf(TerminalError);
+    expect(entry.error).toMatchObject({ code: 422 });
+    await wf.run(harness.createContext(), input);
+    expect(dispatches).toHaveLength(1);
+  });
+
   test("continues to subsequent steps when step.continueOnError is true", async () => {
     const { exec, dispatches } = createMockExecutor({
       async executeHarness(input) {

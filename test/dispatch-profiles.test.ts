@@ -3,10 +3,11 @@
  * profile fill-in, no cross-harness leakage on fallback, and route-history
  * commits only after a successful spawn.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as creditPolicy from "../src/lib/credit-policy.ts";
 import { clearCooldowns } from "../src/lib/cooldown.ts";
 import { clearLimitsCache } from "../src/lib/limits.ts";
 import { createDispatchTool } from "../src/tools/dispatch.ts";
@@ -90,6 +91,22 @@ function history(path: string): Record<string, unknown>[] {
 }
 
 describe("dispatch profiles", () => {
+  test("auto dryRun selects a target without calling appendRouteSelection", async () => {
+    const f = setup(BASE);
+    const append = spyOn(creditPolicy, "appendRouteSelection");
+    try {
+      const r = await createDispatchTool(f.rt).handler({
+        adapter: "auto", profile: "review", prompt: "p", cwd: f.dir, dryRun: true,
+      });
+      expect(payload(r)).toMatchObject({ adapter: "alpha", dryRun: true });
+      expect(append).not.toHaveBeenCalled();
+      expect(history(f.historyPath)).toEqual([]);
+      expect(f.calls).toHaveLength(0);
+    } finally {
+      append.mockRestore();
+    }
+  });
+
   test("auto applies the winning target's defaults and commits route history after dispatch", async () => {
     const f = setup(BASE);
     const d = createDispatchTool(f.rt);
