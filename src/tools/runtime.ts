@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "../adapters/discover.ts";
 import type { Adapter } from "../adapters/types.ts";
 import { JobStore, type JobStoreOptions } from "../lib/jobs.ts";
+import type { DaemonAccess } from "./daemon-access.ts";
 
 /** `src/adapters` resolved relative to this module — the production adapters dir. */
 const DEFAULT_ADAPTERS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "adapters");
@@ -36,6 +37,8 @@ export interface Runtime {
   routerConfigPath?: string;
   /** Committed route-selection history (weighted routing). Undefined = none (tests). */
   routeHistoryPath?: string;
+  /** Durable-daemon access for the session/workflow tools. Undefined = the env-resolved default (`defaultDaemonAccess`). */
+  daemon?: DaemonAccess;
 }
 
 export interface RuntimeOptions {
@@ -46,6 +49,8 @@ export interface RuntimeOptions {
   quotaSamplesPath?: string;
   routerConfigPath?: string;
   routeHistoryPath?: string;
+  /** Inject daemon health + client (tests run hermetically without a live daemon). */
+  daemon?: DaemonAccess;
   /** Override for tests — a temp dir with fixture adapter files. */
   adaptersDir?: string;
   jobStoreOptions?: JobStoreOptions;
@@ -62,6 +67,7 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
     quotaSamplesPath: opts.quotaSamplesPath,
     routerConfigPath: opts.routerConfigPath,
     routeHistoryPath: opts.routeHistoryPath,
+    ...(opts.daemon !== undefined ? { daemon: opts.daemon } : {}),
   };
 }
 

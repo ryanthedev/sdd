@@ -1,6 +1,7 @@
 /**
- * MCP server construction. Builds an McpServer, registers the nine tools
- * (dispatch/status/result/wait/cancel/list_adapters/list_models/check_adapter/usage) over one shared Runtime
+ * MCP server construction. Builds an McpServer, registers the fifteen tools
+ * (dispatch/ensemble/status/result/wait/cancel/list_adapters/list_jobs/list_models/check_adapter/usage/gate/
+ * preflight plus the daemon-backed session/workflow) over one shared Runtime
  * (JobStore + adapters dir), and connects the stdio transport. Imported
  * dynamically by server.ts so a missing node_modules yields a clear startup
  * error instead of a cryptic module-resolution stack.
@@ -32,9 +33,11 @@ import { createResultTool } from "./tools/result.ts";
 import { governorDir } from "./lib/governor.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
 import { friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
+import { createSessionTool } from "./tools/session.ts";
 import { createStatusTool } from "./tools/status.ts";
 import { createUsageTool } from "./tools/usage.ts";
 import { createWaitTool } from "./tools/wait.ts";
+import { createWorkflowTool } from "./tools/workflow.ts";
 
 const INSTRUCTIONS =
   "Subagent-Driven Development: delegate scoped, fresh-context work units (code, review, " +
@@ -91,7 +94,7 @@ function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): Regist
   };
 }
 
-/** Build the thirteen registration records over one shared Runtime. */
+/** Build the fifteen registration records over one shared Runtime. */
 function buildTools(rt: Runtime): RegisteredTool[] {
   return [
     defineTool(createDispatchTool(rt)),
@@ -107,11 +110,13 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createUsageTool(rt)),
     defineTool(createGateTool(rt)),
     defineTool(createPreflightTool()),
+    defineTool(createSessionTool(rt)),
+    defineTool(createWorkflowTool(rt)),
   ];
 }
 
 /**
- * Build the server, register the thirteen tools over a fresh Runtime, connect
+ * Build the server, register the fifteen tools over a fresh Runtime, connect
  * stdio, and install clean-shutdown handlers. Resolves once the transport is
  * connected.
  */

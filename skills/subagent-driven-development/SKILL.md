@@ -3,9 +3,9 @@ name: subagent-driven-development
 description: >-
   Orchestration doctrine for delegating scoped work units to CLI agent
   harnesses (claude, codex, agy, grok, kimi, qwen, mistral)
-  through the sdd MCP server's thirteen tools (dispatch, ensemble, status, result,
+  through the sdd MCP server's fifteen tools (dispatch, ensemble, status, result,
   wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage, gate,
-  preflight). Covers which adapter fits
+  preflight, session, workflow). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
   poll-vs-block waits, harness
   gotchas, auth health checks, and recipes: quota-first routing, parallel
@@ -28,7 +28,7 @@ when_to_use: >-
 
 # Subagent-driven development
 
-The `sdd` MCP server delegates a scoped, fresh-context work unit (review, second opinion, implementation, image generation) to a CLI harness — `claude`, `codex`, `agy`, or one of their siblings — that runs as a child process in the current working tree (or a disposable git worktree via `isolation: "worktree"`). Thirteen tools: `dispatch`, `ensemble`, `status`, `result`, `wait`, `cancel`, `list_adapters`, `list_jobs`, `list_models`, `check_adapter`, `usage`, `gate`, `preflight`. Claude stays the brain and owns the diff; the harness does one bounded task and reports back.
+The `sdd` MCP server delegates a scoped, fresh-context work unit (review, second opinion, implementation, image generation) to a CLI harness — `claude`, `codex`, `agy`, or one of their siblings — that runs as a child process in the current working tree (or a disposable git worktree via `isolation: "worktree"`). Fifteen tools: `dispatch`, `ensemble`, `status`, `result`, `wait`, `cancel`, `list_adapters`, `list_jobs`, `list_models`, `check_adapter`, `usage`, `gate`, `preflight`, `session`, `workflow`. Claude stays the brain and owns the diff; the harness does one bounded task and reports back.
 
 ## The honest value proposition
 
@@ -194,7 +194,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`. Thirteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, signalName?, payload?)` (daemon-backed; see the reference). Fifteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 
