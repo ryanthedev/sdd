@@ -73,9 +73,13 @@ import { createListModelsTool } from "../tools/list-models.ts";
 import { createRuntime } from "../tools/runtime.ts";
 import { createUsageTool } from "../tools/usage.ts";
 
+import { runDecide, DECIDE_ARGS } from "./decide.ts";
+
 const HELP = `Usage: sdd <command> [args]
 
 Commands:
+  decide ${DECIDE_ARGS}
+                               Run a metered decision batch
   list-adapters                List discovered adapters and PATH presence
   list-models [adapter]        Show live/static model catalogs
   usage [adapter] [--refresh] [--json]
@@ -1042,6 +1046,8 @@ export async function runCliCommand(
     io.stdout(HELP);
     return 0;
   }
+
+  if (cmd === "decide") return runDecide(rest, io);
 
   if (cmd === "preflight") {
     const report = await preflight();
