@@ -43,11 +43,18 @@ export interface CodexArgvConfig {
   readOnly?: boolean;
   /** Emit `--skip-git-repo-check`. Set only by the caller that has decided the cwd is disposable. */
   skipGitRepoCheck?: boolean;
+  /**
+   * Input image paths, one `-i <path>` pair each, in order. Emitted after every
+   * other flag but still BEFORE `--sandbox` and the prompt: `-i` is variadic in
+   * codex (`-i <FILE>...`), so a path list placed last would swallow the prompt.
+   */
+  images?: readonly string[];
 }
 
 /**
  * Assemble `codex exec` argv: `["codex","exec", ...flags, "--sandbox",
- * <sandbox>, prompt]`. Flag order is fixed (`-m`, `-p`, `-c`..., `--add-dir`)
+ * <sandbox>, prompt]`. Flag order is fixed (`-m`, `-p`, `-c`..., `--add-dir`,
+ * `--skip-git-repo-check`, `-i`...)
  * and the prompt is always the LAST element — a flag placed after the prompt
  * would be silently absorbed as prompt text (codex still exits 0), so the
  * ordering is encoded structurally here rather than left to callers.
@@ -62,6 +69,7 @@ export function buildCodexArgv(prompt: string, cfg: CodexArgvConfig = {}): strin
   for (const [key, value] of Object.entries(cfg.configOverrides ?? {})) flags.push("-c", `${key}=${value}`);
   if (cfg.addDir) flags.push("--add-dir", cfg.addDir);
   if (cfg.skipGitRepoCheck) flags.push("--skip-git-repo-check");
+  for (const image of cfg.images ?? []) flags.push("-i", image);
   const sandbox = cfg.readOnly ? "read-only" : "workspace-write";
   return ["codex", "exec", ...flags, "--sandbox", sandbox, prompt];
 }

@@ -413,3 +413,65 @@ test("test_codex_skips_the_git_repo_check_only_in_a_temp_dir", () => {
   }
   for (const cwd of ["/home/user/repos/scratch", "/tmp", "/tmpfoo/x", "/tmp/../home/user"]) expect(argv(cwd)).not.toContain("--skip-git-repo-check");
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Input media: codex accepts images (`-i <FILE>...`, variadic), never audio/video.
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("codex declares image input modality only", () => {
+  expect(codex.modalities).toEqual({ image: true });
+});
+
+test("discovery threads codex's image modality through", async () => {
+  const adapters = await discoverAdapters(join(import.meta.dir, "..", "src", "adapters"));
+  const found = adapters.find((a) => a.name === "codex");
+  expect(found?.modalities).toEqual({ image: true });
+});
+
+test("buildCodexArgv emits one -i pair per image, in order, before --sandbox, prompt last", () => {
+  const argv = buildCodexArgv("PROMPT", { model: "m", addDir: "/d", images: ["/a.png", "/b.jpg"] });
+  expect(argv).toEqual(["codex", "exec", "-m", "m", "--add-dir", "/d", "-i", "/a.png", "-i", "/b.jpg", "--sandbox", "workspace-write", "PROMPT"]);
+});
+
+test("buildCodexArgv with an empty image list emits no -i", () => {
+  expect(buildCodexArgv("p", { images: [] })).toEqual(["codex", "exec", "--sandbox", "workspace-write", "p"]);
+});
+
+test("codex.buildArgs resolves opts.images against cwd and places -i before --sandbox", () => {
+  const cwd = "/home/user/repo";
+  const argv = codex.buildArgs("look", { cwd, images: ["shots/a.png", "/abs/b.png"] });
+  const sandbox = argv.indexOf("--sandbox");
+  expect(argv.at(-1)).toBe("look");
+  expect(argv.slice(sandbox - 4, sandbox)).toEqual(["-i", join(cwd, "shots/a.png"), "-i", "/abs/b.png"]);
+  for (let i = 0; i < argv.length; i++) if (argv[i] === "-i") expect(i).toBeLessThan(sandbox);
+});
+
+test("the image kind also forwards opts.images before --sandbox", () => {
+  const argv = codex.capabilities.image!.buildArgs("restyle", { outputPath: "/abs/o.png", images: ["/abs/in.png"] });
+  expect(argv.indexOf("-i")).toBeLessThan(argv.indexOf("--sandbox"));
+  expect(argv[argv.indexOf("-i") + 1]).toBe("/abs/in.png");
+  expect(argv.at(-1)).toContain("/abs/o.png");
+});
+
+test("codex.buildArgs rejects invalid opts.images via the media barricade", () => {
+  const cwd = "/home/user/repo";
+  expect(() => codex.buildArgs("p", { cwd, images: "a.png" as unknown as string[] })).toThrow(/codex: opts\.images must be an array/);
+  expect(() => codex.buildArgs("p", { cwd, images: ["-rf"] })).toThrow(TypeError);
+  expect(() => codex.buildArgs("p", { cwd, images: ["../../etc/passwd"] })).toThrow(/opts\.images\[0\]/);
+  expect(() => codex.buildArgs("p", { cwd, images: [""] })).toThrow(TypeError);
+});
+
+test("codex.buildArgs loudly rejects non-empty opts.audio and opts.video on every kind", () => {
+  for (const key of ["audio", "video"] as const) {
+    const opts = { [key]: ["/abs/clip.media"] };
+    expect(() => codex.buildArgs("p", opts)).toThrow(TypeError);
+    expect(() => codex.buildArgs("p", opts)).toThrow(new RegExp(`codex: opts\\.${key} is not supported.*agy.*whisper`));
+    expect(() => codex.capabilities.image!.buildArgs("p", { outputPath: "/abs/o.png", ...opts })).toThrow(TypeError);
+    // A non-array is not silently ignored either.
+    expect(() => codex.buildArgs("p", { [key]: "/abs/clip.media" })).toThrow(TypeError);
+  }
+});
+
+test("codex.buildArgs tolerates empty audio/video lists", () => {
+  expect(codex.buildArgs("p", { audio: [], video: [] })).toEqual(codex.buildArgs("p", {}));
+});

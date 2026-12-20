@@ -22,7 +22,7 @@
  * same silent-misparse guard Phase 2 established for JobStore, applied here to
  * codex's own output contract.
  */
-import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
 import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import { buildCodexArgv, type CodexArgvConfig } from "./_codex-shared.ts";
@@ -35,7 +35,7 @@ import {
   parseImageResult,
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "codex";
 
@@ -103,6 +103,9 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
   if (readOnly) cfg.readOnly = true;
   const addDir = resolveOptionalAddDir(name, opts);
   if (addDir !== undefined) cfg.addDir = addDir;
+  rejectUnsupportedMedia(opts);
+  const images = resolveMediaPaths(name, opts.images, opts.cwd, "images");
+  if (images !== undefined && images.length > 0) cfg.images = images;
 
   const { model, effort, serviceTier } = opts;
   if (model !== undefined) {
@@ -129,6 +132,22 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
   if (Object.keys(overrides).length > 0) cfg.configOverrides = overrides;
 
   return cfg;
+}
+
+/**
+ * `codex exec` takes image attachments (`-i`) only. An audio or video list is
+ * refused loudly rather than dropped, so a caller never believes codex heard or
+ * watched media it was never given. An absent key or an empty list is fine.
+ */
+function rejectUnsupportedMedia(opts: DispatchOpts): void {
+  for (const key of ["audio", "video"] as const) {
+    const raw = opts[key];
+    if (raw === undefined || (Array.isArray(raw) && raw.length === 0)) continue;
+    throw new TypeError(
+      `codex: opts.${key} is not supported — the codex CLI only accepts image attachments (opts.images). ` +
+        `Use agy for ${key} understanding or whisper for audio transcription.`,
+    );
+  }
 }
 
 /**
@@ -534,6 +553,9 @@ export const defaultKind = DEFAULT_KIND;
 
 export const envAllowlist: readonly string[] = ["OPENAI_*", "CODEX_*", "AZURE_OPENAI_*", "ENGRAM_*"];
 
+/** codex accepts input images via `-i`; audio and video are refused in buildArgs. */
+export const modalities = { image: true } as const satisfies AdapterModalities;
+
 const _check: MultiAdapterModule = {
   name,
   capabilities,
@@ -541,6 +563,7 @@ const _check: MultiAdapterModule = {
   effortLevels,
   supportsReadOnly,
   envAllowlist,
+  modalities,
   readLimits,
   parseLimits,
   readModels,
