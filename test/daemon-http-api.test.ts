@@ -88,7 +88,7 @@ interface Env {
   };
 }
 
-function newEnv(): Env {
+function newEnv(eventBufferSize = 500): Env {
   const dir = freshDir("sdd-http-api-");
   const adaptersDir = join(dir, "adapters");
   mkdirSync(adaptersDir);
@@ -104,7 +104,7 @@ function newEnv(): Env {
     routerConfigPath: join(dir, "router.json"),
     routeHistoryPath: join(dir, "route-history.jsonl"),
   };
-  const rt = createRuntime({ ...paths, adaptersDir, jobStoreOptions: { logDir: join(dir, "logs") } });
+  const rt = createRuntime({ ...paths, adaptersDir, jobStoreOptions: { eventBufferSize, logDir: join(dir, "logs") } });
   runtimes.push(rt);
   return { dir, rt, paths };
 }
@@ -301,7 +301,9 @@ describe("GET /v1/health", () => {
       "POST /v1/gate",
       "POST /v1/decide",
       "POST /v1/dispatch",
+      "GET /v1/events",
       "GET /v1/jobs",
+      "POST /v1/jobs/wait",
       "GET /v1/jobs/:id",
       "POST /v1/jobs/:id/wait",
       "POST /v1/jobs/:id/cancel",
@@ -575,14 +577,14 @@ describe("POST /v1/dispatch and /v1/jobs", () => {
   test("dispatch validation: waitTimeoutMs needs wait, unknown keys, missing prompt, unknown adapter", async () => {
     const env = newEnv();
     const h = api(env);
-    const noWait = await call(h, post("/v1/dispatch", { adapter: "plain", prompt: "x", waitTimeoutMs: 10 }));
+    const noWait = await call(h, post("/v1/dispatch", { cwd: process.cwd(), adapter: "plain", prompt: "x", waitTimeoutMs: 10 }));
     expect(noWait.status).toBe(400);
     expect(String(noWait.body.error)).toContain("waitTimeoutMs");
-    const extra = await call(h, post("/v1/dispatch", { adapter: "plain", prompt: "x", shell: true }));
+    const extra = await call(h, post("/v1/dispatch", { cwd: process.cwd(), adapter: "plain", prompt: "x", shell: true }));
     expect(extra.status).toBe(400);
-    const noPrompt = await call(h, post("/v1/dispatch", { adapter: "plain" }));
+    const noPrompt = await call(h, post("/v1/dispatch", { cwd: process.cwd(), adapter: "plain" }));
     expect(noPrompt.status).toBe(400);
-    const unknown = await call(h, post("/v1/dispatch", { adapter: "ghost", prompt: "x" }));
+    const unknown = await call(h, post("/v1/dispatch", { cwd: process.cwd(), adapter: "ghost", prompt: "x" }));
     expect(unknown.status).toBe(400);
     expect(unknown.body.code).toBe("unknown_adapter");
     expect(env.rt.jobStore.list()).toHaveLength(0);
@@ -651,9 +653,9 @@ describe("POST /v1/ensemble", () => {
 
   test("validation errors are 400", async () => {
     const h = api(newEnv());
-    const one = await call(h, post("/v1/ensemble", { adapters: ["plain"], prompt: "x" }));
+    const one = await call(h, post("/v1/ensemble", { cwd: process.cwd(), adapters: ["plain"], prompt: "x" }));
     expect(one.status).toBe(400);
-    const none = await call(h, post("/v1/ensemble", { prompt: "x" }));
+    const none = await call(h, post("/v1/ensemble", { cwd: process.cwd(), prompt: "x" }));
     expect(none.status).toBe(400);
     expect(none.body.code).toBe("ensemble_invalid_input");
   });
@@ -1012,7 +1014,7 @@ describe("error sanitization", () => {
       await call(h, get("/v1/gate")),
       await call(h, post("/v1/gate", { bad: 1 })),
       await call(h, get("/v1/jobs/a%2Fb")),
-      await call(h, post("/v1/dispatch", { adapter: "ghost", prompt: "x" })),
+      await call(h, post("/v1/dispatch", { cwd: process.cwd(), adapter: "ghost", prompt: "x" })),
     ];
     for (const { body } of responses) {
       expect(body.ok).toBe(false);
@@ -1021,4 +1023,153 @@ describe("error sanitization", () => {
       for (const key of Object.keys(body)) expect(["ok", "code", "error", "details"]).toContain(key);
     }
   });
+});
+
+test("dispatch and ensemble require explicit absolute cwd; dispatch forwards depth and retry keys", async () => {
+  const env = newEnv();
+  const h = api(env);
+  const args = { adapter: "plain", prompt: "hello", cwd: env.dir, idempotencyKey: "retry" };
+  for (const cwd of [undefined, ".", "relative"]) {
+    expect((await call(h, post("/v1/dispatch", { adapter: "plain", prompt: "x", cwd }))).status).toBe(400);
+    expect((await call(h, post("/v1/ensemble", { adapters: ["plain", "plain2"], prompt: "x", cwd }))).status).toBe(400);
+  }
+  for (const extra of [{ callerDepth: -1 }, { callerDepth: 0.5 }, { idempotencyKey: "" }]) {
+    expect((await call(h, post("/v1/dispatch", { ...args, ...extra }))).status).toBe(400);
+  }
+  const deep = await call(h, post("/v1/dispatch", { ...args, callerDepth: 9999 }));
+  expect(String(deep.body.error)).toContain("depth limit");
+  expect(env.rt.jobStore.list()).toHaveLength(0);
+  const first = await call(h, post("/v1/dispatch", args));
+  expect(first.status).toBe(202);
+  expect((await call(h, post("/v1/dispatch", args))).body.jobId).toBe(first.body.jobId);
+  const conflict = await call(h, post("/v1/dispatch", { ...args, prompt: "different" }));
+  expect(conflict.status).toBe(409);
+  expect(conflict.body.code).toBe("idempotency_conflict");
+  expect(env.rt.jobStore.list()).toHaveLength(1);
+});
+
+test("batch wait validates, classifies any/all and both waits detach on abort", async () => {
+  const env = newEnv();
+  const h = api(env);
+  const path = "/v1/jobs/wait";
+  for (const args of [{}, { jobIds: [] }, { jobIds: ["x"], mode: "none" }, { jobIds: ["x"], timeoutMs: 600001 }]) {
+    expect((await call(h, post(path, args))).status).toBe(400);
+  }
+  const start = async (adapter: string, wait: boolean) =>
+    String((await call(h, post("/v1/dispatch", { adapter, cwd: env.dir, prompt: "test", wait }))).body.jobId);
+  const fast = await start("plain", true);
+  const slow = await start("slow", false);
+  const jobIds = [slow, fast, "missing"];
+  const any = await call(h, post(path, { jobIds, mode: "any" }));
+  expect(any.body).toMatchObject({ done: [fast], stillRunning: [slow], unknown: ["missing"] });
+  expect(arr(any.body.results)).toHaveLength(1);
+  expect((await call(h, post(path, { jobIds, timeoutMs: 5 }))).body.stillRunning).toEqual([slow]);
+  for (const request of [post(path, { jobIds }), post(`/v1/jobs/${slow}/wait`, {})]) {
+    const abort = new AbortController();
+    const req = new Request(request, { signal: abort.signal });
+    let disabled = false;
+    const response = await h.handle(req, { timeout(r, seconds) {
+      disabled = r === req && seconds === 0;
+      setTimeout(() => abort.abort(), 10);
+    } });
+    expect(disabled).toBe(true);
+    expect(response?.status).toBe(499);
+    expect(env.rt.jobStore.get(slow)?.state).toBe("running");
+  }
+});
+
+async function readUntil(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read">, match: string) {
+  let text = "";
+  while (!text.includes(match)) {
+    const chunk = await reader.read();
+    if (chunk.done) throw new Error("unexpected end of SSE");
+    text += new TextDecoder().decode(chunk.value);
+  }
+  return text;
+}
+
+test("SSE filters replay, excludes secrets, keeps alive and releases slots on cancel and abort", async () => {
+  const env = newEnv();
+  const h = api(env, { maxSseSubscribers: 1, sseKeepaliveMs: 10 });
+  const canary = "sk-secretCanary123456";
+  const run = async () => (await call(h, post("/v1/dispatch", {
+    adapter: "plain", cwd: env.dir, prompt: canary, wait: true,
+  }))).body.jobId;
+  const other = await run();
+  const id = await run();
+  for (const query of ["afterSeq=-1", "afterSeq=1.2", "jobIds=a,,b", "extra=1", "afterSeq=0&afterSeq=1"]) {
+    expect((await call(h, get("/v1/events?" + query))).status).toBe(400);
+  }
+  const res = await h.handle(get(`/v1/events?afterSeq=0&jobIds=x,${id}`));
+  expect(res?.headers.get("content-type")).toContain("text/event-stream");
+  const reader = res?.body?.getReader();
+  if (!reader) throw new Error("no stream");
+  const text = await readUntil(reader, ": keepalive\n\n");
+  expect(text).toContain("event: job.started");
+  expect(text).toContain("event: job.completed");
+  expect(text).toContain(String(id));
+  expect(text).not.toContain(String(other));
+  expect(text).not.toContain(canary);
+  expect(text).not.toContain("summary");
+  expect((await call(h, get("/v1/events"))).status).toBe(429);
+  await reader.cancel();
+  const abort = new AbortController();
+  const live = await h.handle(new Request(BASE + "/v1/events?afterSeq=3", { signal: abort.signal }));
+  const stream = live?.body?.getReader();
+  if (!stream) throw new Error("no stream");
+  expect(await readUntil(stream, "job.completed")).not.toContain("job.started");
+  abort.abort();
+  const next = await h.handle(get("/v1/events"));
+  expect(next?.status).toBe(200);
+  await next?.body?.cancel();
+});
+
+test("SSE signals reconciliation on replay loss or instance change", async () => {
+  const env = newEnv(1);
+  const h = api(env);
+  await call(h, post("/v1/dispatch", { adapter: "plain", cwd: env.dir, prompt: "test", wait: true }));
+  for (const query of ["afterSeq=0", "afterSeq=1&instanceId=old"]) {
+    const reader = (await h.handle(get("/v1/events?" + query)))?.body?.getReader();
+    if (!reader) throw new Error("no stream");
+    expect(await readUntil(reader, "event: reconcile")).toContain(env.rt.jobStore.instanceId);
+    await reader.cancel();
+  }
+});
+
+test("SSE refuses a 33rd subscriber by default and disables idle timeout per stream", async () => {
+  const h = api(newEnv());
+  const streams: Response[] = [];
+  try {
+    for (let i = 0; i < 32; i++) {
+      const req = get("/v1/events");
+      let disabled = false;
+      const res = await h.handle(req, { timeout(r, seconds) { disabled = r === req && seconds === 0; } });
+      if (!res) throw new Error("missing stream");
+      streams.push(res);
+      expect(res.status).toBe(200);
+      expect(disabled).toBe(true);
+    }
+    expect((await call(h, get("/v1/events"))).status).toBe(429);
+  } finally {
+    await Promise.all(streams.map(res => res.body?.cancel()));
+  }
+});
+
+test("SSE never passes through free text in a malformed adapter error code", async () => {
+  const env = newEnv();
+  writeFileSync(join(env.rt.adaptersDir, "broken.ts"), PLAIN_ADAPTER("broken")
+    .replace('exitCode === 0 ? "done" : "failed"', '"failed", errorCode: stdout'));
+  const h = api(env);
+  const prompt = "sk-invalidCodeCanary";
+  const result = await call(h, post("/v1/dispatch", { adapter: "broken", prompt, cwd: env.dir, wait: true }));
+  expect(JSON.stringify(result.body.job)).toContain(prompt);
+  const reader = (await h.handle(get("/v1/events?afterSeq=0")))?.body?.getReader();
+  if (!reader) throw new Error("missing stream");
+  try {
+    const data = await readUntil(reader, "job.completed");
+    expect(data).not.toContain(prompt);
+    expect(data).toContain('"errorCode":"unknown"');
+  } finally {
+    await reader.cancel();
+  }
 });

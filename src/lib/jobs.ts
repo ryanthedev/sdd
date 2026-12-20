@@ -32,7 +32,7 @@ import { type WriteStream, closeSync, createWriteStream, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
-import type { AdapterResult, DispatchOpts, ErrorCode, Job, JobState, UsageRecord } from "../types.ts";
+import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -266,6 +266,8 @@ interface TrackedJob {
   resolveDone: () => void;
 }
 
+export class IdempotencyConflictError extends Error {}
+
 export type JobEvent = Readonly<{
   seq: number;
   instanceId: string;
@@ -363,6 +365,9 @@ export class JobStore {
 
   #publish(job: Job): void {
     const finished = job.finishedAt;
+    // External adapters can supply arbitrary text despite the ErrorCode type.
+    // Only stable categories may enter either replay or live event metadata.
+    const code = job.result?.errorCode;
     const event: JobEvent = Object.freeze({
       seq: ++this.#seq,
       instanceId: this.instanceId,
@@ -371,7 +376,7 @@ export class JobStore {
       adapter: job.adapter,
       kind: job.kind,
       status: job.state,
-      ...(job.result?.errorCode && { errorCode: job.result.errorCode }),
+      ...(code !== undefined && { errorCode: ERROR_CODES.includes(code) ? code : "unknown" }),
       ...(finished !== undefined && { durationMs: Math.max(0, finished - job.createdAt) }),
       timestamp: finished ?? job.createdAt,
     });
@@ -419,7 +424,7 @@ export class JobStore {
       digest = fingerprint(adapter, prompt, { ...opts, cwd: baseCwd });
       const prior = this.#keys.get(key);
       if (prior) {
-        if (prior.fingerprint !== digest) throw new Error("dispatch: idempotencyKey conflict");
+        if (prior.fingerprint !== digest) throw new IdempotencyConflictError("dispatch: idempotencyKey conflict");
         return prior.jobId;
       }
       if (this.#keys.size >= this.#maxKeys) {
@@ -490,7 +495,7 @@ export class JobStore {
    * elapses — whichever comes first. Never blocks past the (clamped) timeout.
    * Returns a partial classification; unknown ids are reported, not thrown.
    */
-  async wait(jobIds: string[], timeoutMs?: number, mode: "all" | "any" = "all"): Promise<WaitResult> {
+  async wait(jobIds: string[], timeoutMs?: number, mode: "all" | "any" = "all", signal?: AbortSignal): Promise<WaitResult> {
     const timeout = this.#clampTimeout(timeoutMs);
 
     const known: TrackedJob[] = [];
@@ -502,15 +507,27 @@ export class JobStore {
     }
     if (unknown.length > 0) log(`wait: unknown job id(s): ${unknown.join(", ")}`);
 
-    if (known.length > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timed = new Promise<void>((res) => {
-        timer = setTimeout(res, timeout);
-        timer.unref?.(); // a pending wait-timer must not keep the process alive
+    // Unsubscribe on timeout or disconnect instead of retaining promise
+    // continuations on long-running jobs until they eventually finish.
+    const pending = new Set(known.filter(t => t.job.finishedAt === undefined).map(t => t.job.id));
+    const ready = mode === "any" && known.some(t => t.job.finishedAt !== undefined);
+    if (pending.size && !ready && !signal?.aborted) {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          unsubscribe();
+          signal?.removeEventListener("abort", finish);
+          resolve();
+        };
+        const unsubscribe = this.subscribe(event => {
+          if (event.event === "job.completed" && pending.delete(event.jobId) && (mode === "any" || !pending.size)) {
+            finish();
+          }
+        });
+        const timer = setTimeout(finish, timeout);
+        timer.unref?.();
+        signal?.addEventListener("abort", finish, { once: true });
       });
-      const waitTarget = mode === "any" ? Promise.race(known.map((t) => t.done)) : Promise.all(known.map((t) => t.done));
-      await Promise.race([waitTarget, timed]);
-      if (timer) clearTimeout(timer);
     }
 
     const done: string[] = [];

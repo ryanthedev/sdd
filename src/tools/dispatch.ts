@@ -8,6 +8,7 @@
 import { z } from "zod";
 import type { AdapterModalities, DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
+import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
 import { appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
 import {
@@ -248,7 +249,10 @@ function supportingTargets(adapters: readonly Adapter[], wanted: readonly MediaM
   return out;
 }
 
-export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
+export function createDispatchTool(
+  rt: Runtime,
+  { callerDepth, idempotencyKey }: Pick<DispatchOpts, "callerDepth" | "idempotencyKey"> = {},
+): ToolModule<typeof inputShape> {
   return {
     name,
     title,
@@ -438,6 +442,8 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
       }
 
       const opts: DispatchOpts = {
+        ...(callerDepth !== undefined ? { callerDepth } : {}),
+        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         ...(resolved.model !== undefined ? { model: resolved.model } : {}),
@@ -485,7 +491,8 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
-        return err(`dispatch failed: ${friendlyMessage(e)}`, { code: "dispatch_failed" });
+        const code = e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
+        return err(`dispatch failed: ${friendlyMessage(e)}`, { code });
       }
     },
   };

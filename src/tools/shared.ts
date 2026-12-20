@@ -24,6 +24,7 @@ export type ToolResult = {
  * discovery notes as a deliberate DI seam for testability).
  */
 export interface ToolExtra {
+  signal?: AbortSignal;
   _meta?: { progressToken?: string | number };
   sendNotification?: (notification: { method: string; params?: Record<string, unknown> }) => Promise<unknown>;
 }

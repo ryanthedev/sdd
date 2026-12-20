@@ -33,6 +33,7 @@ import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
 import type { AdapterModalities } from "../types.ts";
 import { loadRouterConfig } from "../lib/credit-policy.ts";
+import type { JobEvent } from "../lib/jobs.ts";
 import { log } from "../lib/log.ts";
 import { hasModelDiscovery } from "../lib/models.ts";
 import { effectiveWeight, targetKey } from "../lib/task-profiles.ts";
@@ -45,7 +46,7 @@ import { inputShape as gateInputShape, runGate } from "../tools/gate.ts";
 import { createListJobsTool } from "../tools/list-jobs.ts";
 import { listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { ToolResult } from "../tools/shared.ts";
-import { createWaitTool } from "../tools/wait.ts";
+import { createWaitTool, inputShape as waitInputShape } from "../tools/wait.ts";
 import { stepSchema } from "../tools/workflow.ts";
 import { DAEMON_SERVICE_NAMES, type DaemonClient } from "./client.ts";
 import type { RunWorkflowInput, RunWorkflowStatus } from "./run-workflow.ts";
@@ -79,15 +80,21 @@ export interface HttpApiDeps {
   services?: readonly string[];
   /** Max request body bytes (default 4 MiB). Larger bodies are refused with 413. */
   maxBodyBytes?: number;
+  maxSseSubscribers?: number;
+  sseKeepaliveMs?: number;
   /** PATH probe for GET /v1/adapters (tests). Defaults to `Bun.which(bin) !== null`. */
   binaryPresent?: (bin: string) => boolean;
   /** Decide-tool dependencies (providers, budget, ledger, ...). `cwd` always comes from the request. */
   decide?: Omit<DecideToolDeps, "cwd">;
 }
 
+interface HttpPeer {
+  timeout?(request: Request, seconds: number): void;
+}
+
 export interface HttpApiHandler {
   /** Answer a `/v1/*` request; `null` for every other pathname (body untouched). */
-  handle(request: Request): Promise<Response | null>;
+  handle(request: Request, peer?: HttpPeer): Promise<Response | null>;
 }
 
 export const HTTP_METHODS = ["GET", "POST", "DELETE"] as const;
@@ -111,6 +118,7 @@ export interface HttpApiEndpoint {
 
 export interface HealthResponse {
   ok: true;
+  instanceId: string;
   apiVersion: typeof HTTP_API_VERSION;
   version: string;
   services: string[];
@@ -237,9 +245,14 @@ export const decideRequestSchema = z
   .strict();
 export type DecideRequest = z.output<typeof decideRequestSchema>;
 
+const absoluteCwd = z.string().refine(isAbsolute, "cwd must be an absolute path");
+
 export const dispatchRequestSchema = z
   .object({
     ...dispatchInputShape,
+    cwd: absoluteCwd,
+    callerDepth: z.number().int().nonnegative().safe().optional(),
+    idempotencyKey: z.string().min(1).optional(),
     wait: z.boolean().optional(),
     waitTimeoutMs: z.number().int().positive().max(MAX_HTTP_WAIT_MS).optional(),
   })
@@ -250,13 +263,16 @@ export const dispatchRequestSchema = z
   });
 export type DispatchRequest = z.output<typeof dispatchRequestSchema>;
 
-export const ensembleRequestSchema = z.object({ ...ensembleInputShape }).strict();
+export const ensembleRequestSchema = z.object({ ...ensembleInputShape, cwd: absoluteCwd }).strict();
 export type EnsembleRequest = z.output<typeof ensembleRequestSchema>;
 
 export const jobWaitRequestSchema = z
   .object({ timeoutMs: z.number().int().positive().max(MAX_HTTP_WAIT_MS).optional() })
   .strict();
 export type JobWaitRequest = z.output<typeof jobWaitRequestSchema>;
+
+export const jobsWaitRequestSchema = z.object({ ...waitInputShape, ...jobWaitRequestSchema.shape }).strict();
+export type JobsWaitRequest = z.output<typeof jobsWaitRequestSchema>;
 
 const emptyBodySchema = z.object({}).strict();
 
@@ -434,6 +450,7 @@ const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   ensemble_invalid_input: 400,
   unknown_job: 404,
   unknown_session: 404,
+  idempotency_conflict: 409,
   no_healthy_adapter: 409,
   ensemble_no_targets: 409,
 };
@@ -567,6 +584,7 @@ function decodeParam(raw: string): string {
 }
 
 interface RouteContext {
+  peer?: HttpPeer;
   request: Request;
   params: Record<string, string>;
   url: URL;
@@ -716,6 +734,74 @@ async function daemonCall<T>(label: string, call: () => Promise<T>): Promise<T> 
 
 // ── Handler ─────────────────────────────────────────────────────────────────
 
+const eventQuery = z.object({
+  jobIds: z.string().transform(value => value.split(","))
+    .pipe(z.array(z.string().max(MAX_PATH_PARAM_LENGTH).regex(PARAM_RE))).optional(),
+  afterSeq: z.string().regex(/^\d+$/).transform(Number).pipe(z.number().int().safe()).optional(),
+  instanceId: z.string().min(1).max(MAX_PATH_PARAM_LENGTH).optional(),
+}).strict();
+
+function createEventsRoute({ runtime: { jobStore }, maxSseSubscribers = 32, sseKeepaliveMs = 15_000 }: HttpApiDeps): RouteHandler {
+  if (!Number.isSafeInteger(maxSseSubscribers) || maxSseSubscribers < 1) throw new RangeError("invalid maxSseSubscribers");
+  if (!Number.isSafeInteger(sseKeepaliveMs) || sseKeepaliveMs < 1 || sseKeepaliveMs > 2_147_483_647) {
+    throw new RangeError("invalid sseKeepaliveMs");
+  }
+  let subscribers = 0;
+  const encoder = new TextEncoder();
+  return async ({ request, peer, url }) => {
+    const params = Object.fromEntries(url.searchParams);
+    if (Object.keys(params).length !== url.searchParams.size) {
+      throw new HttpError(400, "invalid_request", "duplicate event query parameter");
+    }
+    const { jobIds, afterSeq, instanceId } = parseWith(eventQuery, params);
+    const filter = jobIds && new Set(jobIds);
+    if (subscribers >= maxSseSubscribers) return fail(429, "too_many_subscribers", "event stream limit reached");
+    const { signal } = request;
+    if (signal.aborted) return fail(499, "aborted", "request aborted");
+    peer?.timeout?.(request, 0);
+    let cleanup: () => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (text: string) => controller.enqueue(encoder.encode(text));
+        const publish = (metadata: JobEvent) => {
+          if (filter && !filter.has(metadata.jobId)) return;
+          // JobStore publishes immutable metadata only. Never serialize a job report.
+          send(`id: ${metadata.seq}\nevent: ${metadata.event}\ndata: ${JSON.stringify(metadata)}\n\n`);
+        };
+        // Snapshot and subscribe synchronously so no completion can fall between them.
+        const changed = instanceId !== undefined && instanceId !== jobStore.instanceId;
+        const replay = !changed && afterSeq !== undefined ? jobStore.eventsSince(afterSeq) : undefined;
+        if (changed || replay?.overflow) {
+          const data = { instanceId: jobStore.instanceId, reason: changed ? "instance_changed" : "overflow" };
+          send(`event: reconcile\ndata: ${JSON.stringify(data)}\n\n`);
+        } else {
+          for (const event of replay?.events ?? []) publish(event);
+        }
+        send(": connected\n\n");
+        const unsubscribe = jobStore.subscribe(publish);
+        const timer = setInterval(() => send(": keepalive\n\n"), sseKeepaliveMs);
+        subscribers++;
+        let closed = false;
+        const abort = () => {
+          cleanup();
+          controller.close();
+        };
+        cleanup = () => {
+          if (closed) return;
+          closed = true;
+          signal.removeEventListener("abort", abort);
+          clearInterval(timer);
+          unsubscribe();
+          subscribers--;
+        };
+        signal.addEventListener("abort", abort, { once: true });
+      },
+      cancel() { cleanup(); },
+    });
+    return new Response(stream, { headers: { ...BASE_HEADERS, "content-type": "text/event-stream; charset=utf-8" } });
+  };
+}
+
 export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   const rt = deps.runtime;
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
@@ -726,7 +812,8 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   let version: string | undefined = deps.version;
   const services = [...(deps.services ?? DAEMON_SERVICE_NAMES)];
 
-  const dispatchTool = createDispatchTool(rt);
+
+  const events = createEventsRoute(deps);
   const ensembleTool = createEnsembleTool(rt);
   const listJobsTool = createListJobsTool(rt);
   const waitTool = createWaitTool(rt);
@@ -753,7 +840,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   const health: RouteHandler = async (ctx) => {
     refuseQuery(ctx);
     version ??= readVersion();
-    const out: HealthResponse = { ok: true, apiVersion: HTTP_API_VERSION, version, services, endpoints };
+    const out: HealthResponse = { ok: true, apiVersion: HTTP_API_VERSION, instanceId: rt.jobStore.instanceId, version, services, endpoints };
     return json(200, out);
   };
 
@@ -813,13 +900,16 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
   const dispatch: RouteHandler = async (ctx) => {
     const args: DispatchRequest = parseWith(dispatchRequestSchema, await body(ctx));
-    const { wait, waitTimeoutMs, ...toolArgs } = args;
+    const { wait, waitTimeoutMs, callerDepth, idempotencyKey, ...toolArgs } = args;
+    const dispatchTool = createDispatchTool(rt, { callerDepth, idempotencyKey });
     const r = await dispatchTool.handler(toolArgs);
     if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: 202, fallbackCode: "dispatch_failed" });
     const started = r.structuredContent ?? {};
     const jobId = started.jobId;
     if (typeof jobId !== "string") throw new Error("dispatch tool returned no jobId");
-    await rt.jobStore.wait([jobId], waitTimeoutMs ?? MAX_HTTP_WAIT_MS, "all");
+    ctx.peer?.timeout?.(ctx.request, 0);
+    await rt.jobStore.wait([jobId], waitTimeoutMs ?? MAX_HTTP_WAIT_MS, "all", ctx.request.signal);
+    if (ctx.request.signal.aborted) throw new HttpError(499, "aborted", "request aborted");
     const job = jobReport(rt, jobId);
     const completed = job !== undefined && job.state !== "running";
     return json(completed ? 200 : 202, { ...started, message: textOf(r), ok: true, completed, ...(job ? { job } : {}) });
@@ -845,11 +935,24 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     return json(200, { ok: true, job });
   };
 
+  const waitForJobs = async ({ request, peer }: RouteContext, args: JobsWaitRequest) => {
+    peer?.timeout?.(request, 0);
+    const result = await waitTool.handler(args, { signal: request.signal });
+    if (request.signal.aborted) throw new HttpError(499, "aborted", "request aborted");
+    return result;
+  };
+
+  const jobsWait: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const args = parseWith(jobsWaitRequestSchema, await body(ctx));
+    return toolResponse(await waitForJobs(ctx, args), { fallbackCode: "wait_failed" });
+  };
+
   const jobWait: RouteHandler = async (ctx) => {
     const jobId = param(ctx, "id");
     const args: JobWaitRequest = parseWith(jobWaitRequestSchema, await body(ctx));
     if (!rt.jobStore.get(jobId)) throw unknownJob(jobId);
-    const r = await waitTool.handler({ jobIds: [jobId], ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}) });
+    const r = await waitForJobs(ctx, { jobIds: [jobId], ...args });
     const job = jobReport(rt, jobId);
     return toolResponse(
       { ...r, structuredContent: { ...(r.structuredContent ?? {}), ...(job ? { job } : {}) } },
@@ -943,7 +1046,9 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/gate", { POST: gate }),
     compileRoute("/v1/decide", { POST: decide }),
     compileRoute("/v1/dispatch", { POST: dispatch }),
+    compileRoute("/v1/events", { GET: events }),
     compileRoute("/v1/jobs", { GET: jobsList }),
+    compileRoute("/v1/jobs/wait", { POST: jobsWait }),
     compileRoute("/v1/jobs/:id", { GET: jobGet }),
     compileRoute("/v1/jobs/:id/wait", { POST: jobWait }),
     compileRoute("/v1/jobs/:id/cancel", { POST: jobCancel }),
@@ -957,7 +1062,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
   const endpoints: HttpApiEndpoint[] = routes.flatMap((r) => allowedMethods(r).map((method) => ({ method, path: r.path })));
 
-  async function route(request: Request, url: URL): Promise<Response> {
+  async function route(request: Request, url: URL, peer?: HttpPeer): Promise<Response> {
     const raw = url.pathname.split("/").slice(1);
     for (const r of routes) {
       const params = matchRoute(r, raw);
@@ -969,13 +1074,13 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
           allow: allowed.join(", "),
         });
       }
-      return await handler({ request, params, url });
+      return await handler({ request, params, url, peer });
     }
     throw new HttpError(404, "not_found", "unknown /v1 endpoint");
   }
 
   return {
-    async handle(request: Request): Promise<Response | null> {
+    async handle(request: Request, peer?: HttpPeer): Promise<Response | null> {
       let url: URL;
       try {
         url = new URL(request.url);
@@ -984,7 +1089,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
       }
       if (!url.pathname.startsWith(HTTP_API_PREFIX)) return null;
       try {
-        return await route(request, url);
+        return await route(request, url, peer);
       } catch (e) {
         if (e instanceof HttpError) return fail(e.status, e.code, e.message, { headers: e.headers });
         log(redactSecrets(`http-api: ${request.method} ${url.pathname} failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`));

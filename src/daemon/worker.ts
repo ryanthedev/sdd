@@ -140,7 +140,7 @@ export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerF
       if (address === undefined || !isLoopbackAddress(address) || !localHeaders(request.headers)) {
         return remoteClientRefused();
       }
-      const apiResponse = await httpApi.handle(request);
+      const apiResponse = await httpApi.handle(request, peer);
       if (apiResponse !== null) return apiResponse;
     }
     return restate(request);

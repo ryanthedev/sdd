@@ -23,17 +23,11 @@ export type JobState = "running" | "done" | "failed";
  * for debugging.
  */
 /** Stable machine-readable failure category attached to failed AdapterResults. */
-export type ErrorCode =
-  | "auth"
-  | "quota"
-  | "rate_limit"
-  | "timeout"
-  | "cancelled"
-  | "invalid_model"
-  | "contract_missing"
-  | "spawn_error"
-  | "transient"
-  | "unknown";
+export const ERROR_CODES = [
+  "auth", "quota", "rate_limit", "timeout", "cancelled", "invalid_model",
+  "contract_missing", "spawn_error", "transient", "unknown",
+] as const;
+export type ErrorCode = (typeof ERROR_CODES)[number];
 
 export interface AdapterResult {
   status: "done" | "failed";

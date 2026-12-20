@@ -24,13 +24,13 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   });
   const id = "a/b ?#%+@";
   const key = "a%2Fb%20%3F%23%25%2B%40";
-  const prompt = { prompt: "hello" };
+  const prompt = { prompt: "hello", cwd: "/tmp" };
   await client.health();
   await client.adapters();
   await client.profiles();
   await client.gate({ cachedOnly: true });
   await client.decide({ requestPath: "input" });
-  await client.dispatch({ ...prompt, adapter: "plain" });
+  await client.dispatch({ ...prompt, adapter: "plain", callerDepth: 0, idempotencyKey: "retry" });
   await client.listJobs();
   await client.getJob(id);
   await client.waitJob(id, { timeoutMs: 200 });
@@ -46,7 +46,7 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   expect(calls).toEqual([
     ["GET", "health"], ["GET", "adapters"], ["GET", "profiles"],
     ["POST", "gate", { cachedOnly: true }], ["POST", "decide", { requestPath: "input" }],
-    ["POST", "dispatch", { ...prompt, adapter: "plain" }], ["GET", "jobs"], ["GET", "jobs/" + key],
+    ["POST", "dispatch", { ...prompt, adapter: "plain", callerDepth: 0, idempotencyKey: "retry" }], ["GET", "jobs"], ["GET", "jobs/" + key],
     ["POST", "jobs/" + key + "/wait", { timeoutMs: 200 }], ["POST", "jobs/" + key + "/cancel", {}],
     ["POST", "ensemble", prompt], ["POST", "sessions/" + key + "/turn", prompt],
     ["GET", "sessions/" + key], ["DELETE", "sessions/" + key],
@@ -113,10 +113,13 @@ test("client and createHttpApiHandler round-trip a real job and daemon errors", 
       if (!response) throw new Error("unmatched route");
       return response;
     } });
+    expect((await client.health()).instanceId).toBe(runtime.jobStore.instanceId);
     expect((await client.health()).version).toBe("test");
     expect((await client.adapters()).adapters.map(a => a.name)).toEqual(["plain"]);
     expect((await client.profiles()).ok).toBe(true);
     const { jobId } = await client.dispatch({ adapter: "plain", prompt: "hello", cwd: dir });
+    expect(await client.waitJobs({ jobIds: [jobId, "missing"], mode: "any", timeoutMs: 5000 }))
+      .toMatchObject({ done: [jobId], unknown: ["missing"] });
     expect((await client.waitJob(jobId)).done).toContain(jobId);
     expect((await client.getJob(jobId)).job.result?.summary).toContain("hello");
     expect((await client.listJobs()).jobs[0]?.jobId).toBe(jobId);
@@ -145,4 +148,11 @@ test("sdd/client resolves environment defaults in a fresh process", () => {
   expect(load({ SDD_DAEMON_URL: "http://localhost:9988/", SDD_WORKER_PORT: "1234" })).toBe("http://localhost:9988");
   expect(() => load({ SDD_WORKER_PORT: "9080junk" })).toThrow("Invalid SDD_WORKER_PORT");
   expect(() => load({ SDD_DAEMON_URL: "http://example.org" })).toThrow("loopback");
+});
+
+test("eventsUrl builds a loopback URL without opening a connection", () => {
+  const client = createSddHttpClient({ baseUrl: "http://[::1]:1234" });
+  expect(client.eventsUrl()).toBe("http://[::1]:1234/v1/events");
+  const url = new URL(client.eventsUrl({ jobIds: ["a+b", "b"], afterSeq: 0, instanceId: "one&two" }));
+  expect(Object.fromEntries(url.searchParams)).toEqual({ jobIds: "a+b,b", afterSeq: "0", instanceId: "one&two" });
 });

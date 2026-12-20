@@ -701,3 +701,58 @@ describe("daemon barrel", () => {
     expect(daemon.HTTP_API_PREFIX).toBe("/v1/");
   });
 });
+
+test("real sockets keep SSE and both waits alive beyond Bun idleTimeout", async () => {
+  const { runtime } = apiEnv();
+  writeFileSync(join(runtime.adaptersDir, "delayed.ts"), FIXTURE_ADAPTER("delayed")
+    .replace('["true", prompt]', '["sh", "-c", \'sleep 2; echo "$1"\', "sh", prompt]'));
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0, idleTimeout: 1,
+    fetch: createWorkerFetch({ exec: unreachableExecutor(), api: { runtime, maxSseSubscribers: 1 } }, "test"),
+  });
+  const base = baseUrl(server) + "/v1/";
+  const send = async (path: string, body: object) => {
+    const response = await fetch(base + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    expect(response.ok).toBe(true);
+    return asRecord(await response.json());
+  };
+  const abort = new AbortController();
+  try {
+    const events = await fetch(base + "events", { signal: abort.signal });
+    expect(events.status).toBe(200);
+    const reader = events.body?.getReader();
+    if (!reader) throw new Error("missing stream");
+    const prompt = "sk-workerSecretCanary123";
+    const { jobId } = await send("dispatch", { adapter: "delayed", prompt, cwd: runtime.adaptersDir });
+    const [single, batch] = await Promise.all([
+      send(`jobs/${jobId}/wait`, { timeoutMs: 5000 }),
+      send("jobs/wait", { jobIds: [jobId], timeoutMs: 5000 }),
+    ]);
+    expect(single.done).toEqual([jobId]);
+    expect(batch.done).toEqual([jobId]);
+    expect(JSON.stringify(single.results)).toContain(prompt);
+    let data = "";
+    while (!data.includes("job.completed")) {
+      const chunk = await reader.read();
+      if (chunk.done) throw new Error("SSE closed early");
+      data += new TextDecoder().decode(chunk.value);
+    }
+    expect(data).toContain("job.started");
+    expect(data).toContain(String(jobId));
+    expect(data).not.toContain(prompt);
+    abort.abort();
+    for (let i = 0; i < 50; i++) {
+      await Bun.sleep(10);
+      const next = await fetch(base + "events");
+      await next.body?.cancel();
+      if (next.status === 200) return;
+      expect(next.status).toBe(429);
+    }
+    throw new Error("disconnected stream still occupies a slot");
+  } finally {
+    abort.abort();
+    await server.stop(true);
+  }
+}, 10000);

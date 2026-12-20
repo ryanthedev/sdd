@@ -4,7 +4,7 @@ import type { GateDecision } from "../lib/credit-policy.ts";
 import type { WaitResult } from "../lib/jobs.ts";
 import type {
   AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
-  HttpMethod, JobReport, JobWaitRequest, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
+  HttpMethod, JobReport, JobWaitRequest, JobsWaitRequest, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
   SessionTurnResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
 } from "./http-api.ts";
 
@@ -70,7 +70,15 @@ export interface WorkflowSignalResponse {
   signal: string;
 }
 
+export interface EventsUrlOptions {
+  jobIds?: readonly string[];
+  afterSeq?: number;
+  instanceId?: string;
+}
+
 export interface SddHttpClient {
+  eventsUrl(opts?: EventsUrlOptions): string;
+  waitJobs(req: JobsWaitRequest): Promise<JobWaitResponse>;
   health(): Promise<HealthResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
@@ -178,6 +186,14 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     gate: req => request("POST", "gate", req),
     decide: req => request("POST", "decide", req),
     dispatch: req => request("POST", "dispatch", req),
+    eventsUrl({ jobIds, afterSeq, instanceId } = {}) {
+      const url = new URL("/v1/events", origin);
+      if (jobIds !== undefined) url.searchParams.set("jobIds", jobIds.join(","));
+      if (afterSeq !== undefined) url.searchParams.set("afterSeq", String(afterSeq));
+      if (instanceId !== undefined) url.searchParams.set("instanceId", instanceId);
+      return url.href;
+    },
+    waitJobs: req => request("POST", "jobs/wait", req),
     listJobs: () => request("GET", "jobs"),
     getJob: async id => request("GET", `jobs/${segment(id)}`),
     waitJob: async (id, opts = {}) => request("POST", `jobs/${segment(id)}/wait`, opts),

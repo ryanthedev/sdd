@@ -60,7 +60,7 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
       }
       let result: Awaited<ReturnType<typeof rt.jobStore.wait>>;
       try {
-        result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all");
+        result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all", extra?.signal);
       } finally {
         if (heartbeat) clearInterval(heartbeat);
       }

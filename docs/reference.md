@@ -304,17 +304,19 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 
 | Route | Method | Does |
 |---|---|---|
-| `/v1/health` | `GET` | `{ok, apiVersion: "v1", version, services, endpoints}` |
+| `/v1/health` | `GET` | `{ok, apiVersion: "v1", instanceId, version, services, endpoints}` |
 | `/v1/adapters` | `GET` | `list_adapters` (kinds, capabilities, `modalities`, `PATH` presence) |
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
 | `/v1/gate` | `POST` | `gate`, plus optional `cachedOnly` and `commit`. Read-only by default; `commit: true` appends the chosen route to `route-history.jsonl` when the decision allows (unlike the MCP `gate` tool, which never commits) |
 | `/v1/decide` | `POST` | `decide` (in-process, fail-closed budget). A body that names a local path (`requestPath`, `outputPath`, a media `path`) must give an absolute `cwd` |
-| `/v1/dispatch` | `POST` | `dispatch`, plus optional `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
+| `/v1/dispatch` | `POST` | `dispatch` requires absolute `cwd`. Accepts optional `callerDepth`, `idempotencyKey`, `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
+| `/v1/events` | `GET` | Server-sent job events with optional `jobIds`, `afterSeq` and `instanceId` query parameters |
 | `/v1/jobs` | `GET` | `list_jobs` (the worker's live jobs plus settled history it loaded from `jobs.jsonl` at startup; jobs another process spawned after that are not seen); optional `?state=running\|done\|failed` |
+| `/v1/jobs/wait` | `POST` | `{jobIds, mode?, timeoutMs?}` waits for `all` (default) or `any`, up to 600000 ms. Returns `done`, `stillRunning`, `unknown` and terminal `results` |
 | `/v1/jobs/:id` | `GET` | `status` + `result` (one job report) |
 | `/v1/jobs/:id/wait` | `POST` | `wait` (`timeoutMs`, max `600000`) |
 | `/v1/jobs/:id/cancel` | `POST` | `cancel` |
-| `/v1/ensemble` | `POST` | `ensemble` |
+| `/v1/ensemble` | `POST` | `ensemble` requires absolute `cwd` |
 | `/v1/sessions/:id/turn` | `POST` | `session` `turn` (always durable) |
 | `/v1/sessions/:id` | `GET`, `DELETE` | `session` `status` / `close` |
 | `/v1/workflows/:id/start` | `POST` | `workflow` `start` (the same four step kinds; no `decide` step) |
@@ -322,6 +324,10 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/workflows/:id/signal` | `POST` | `workflow` `signal` (`{name, payload?}`) |
 
 Request bodies are JSON objects up to 4 MiB (`413 payload_too_large` above that). Schemas are strict, so an unknown or misspelled key is a `400`, never dropped. Every error body is `{ok: false, code, error, details?}`, with error text bounded and secrets redacted. An unknown path is `404 not_found`; a wrong method is `405` with an `Allow` header.
+
+Dispatch and ensemble reject missing or relative `cwd` with HTTP 400. Forward the caller’s nonnegative nesting depth with `callerDepth`. Retrying an identical dispatch with the same stored key returns its job ID. Reusing the key for a different dispatch returns `409 idempotency_conflict`.
+
+Open `eventsUrl({ jobIds, afterSeq, instanceId })` with a streaming client. The URL encodes the job ID array as a comma-separated filter. The stream sends `job.started` and `job.completed` metadata and a keepalive comment every 15 seconds. Up to 32 streams can connect by default (HTTP 429 at capacity). Without a cursor the stream starts live. To resume, pass the last event’s sequence number as `afterSeq` and its worker `instanceId`. Replay excludes that sequence. On `reconcile`, refresh job state and discard the stale cursor because the buffer overflowed or the worker changed.
 
 Things that differ from the MCP tools:
 
@@ -344,6 +350,7 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 |---|---|
 | `health()`, `adapters()`, `profiles()` | `GET /v1/health`, `/v1/adapters`, `/v1/profiles` |
 | `gate(req)`, `decide(req)`, `dispatch(req)`, `ensemble(req)` | `POST /v1/gate`, `/v1/decide`, `/v1/dispatch`, `/v1/ensemble` |
+| `eventsUrl(opts?)`, `waitJobs(req)` | `GET /v1/events` (URL only), `POST /v1/jobs/wait` |
 | `listJobs()`, `getJob(id)`, `waitJob(id, opts?)`, `cancelJob(id)` | `/v1/jobs`, `/v1/jobs/:id`, `.../wait`, `.../cancel` |
 | `sessionTurn(id, req)`, `sessionStatus(id)`, `sessionClose(id)` | `/v1/sessions/:id/turn`, `GET` / `DELETE /v1/sessions/:id` |
 | `workflowStart(id, req)`, `workflowStatus(id)`, `workflowSignal(id, name, payload?)` | `/v1/workflows/:id/start`, `/v1/workflows/:id`, `.../signal` |
