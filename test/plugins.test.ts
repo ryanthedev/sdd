@@ -153,3 +153,16 @@ test("a trailing slash cannot bypass bundle symlink rejection", () => {
   expect(discoverPlugins([dir + "/"]).adapters).toHaveLength(1);
   expect(discoverPlugins([alias + "/"]).adapters).toEqual([]);
 });
+
+test("preflight binary allows '+' characters such as clang++ and g++ while still rejecting paths", () => {
+  manifest({
+    preflight: [{ name: "cxx", binary: "clang++", installHint: "xcode-select --install", versionArgs: ["--version"] }],
+  });
+  const ok = discoverPlugins([dir]);
+  expect(ok.preflight).toMatchObject([{ name: "cxx", binary: "clang++" }]);
+
+  manifest({
+    preflight: [{ name: "bad", binary: "/usr/bin/clang++", installHint: "nope" }],
+  });
+  expect(discoverPlugins([dir]).preflight).toEqual([]);
+});
