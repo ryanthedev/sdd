@@ -1,0 +1,941 @@
+/**
+ * Local HTTP/JSON API — `/v1/*` routes over the same Runtime the MCP tools use.
+ *
+ * `createHttpApiHandler(deps).handle(request)` answers every `/v1/...` request
+ * and returns `null` for anything else (without touching the body), so a
+ * caller can mount it in front of `/healthz` and the Restate endpoint handler
+ * and leave those routes exactly as they were.
+ *
+ * Delegation, never re-implementation:
+ * - gate → `runGate`; decide → the `decide` tool (in-process `runDecisionBatch`);
+ *   dispatch / ensemble / jobs → the matching MCP tool handlers over `deps.runtime`.
+ * - sessions / workflows → the injected daemon client (`deps.daemon`). There is
+ *   NO in-process fallback here: a missing client or an unreachable Restate
+ *   ingress is a 503, never a silent standalone turn.
+ *
+ * Request hygiene, in order: `/v1/` prefix (else `null`) → strict path-segment
+ * decoding (400) → route match (404) → method (405 + `Allow`) → bounded
+ * streaming body read (413 before any JSON.parse) → JSON object (400) → strict
+ * Zod body schema (400; unknown keys are refused, not dropped).
+ *
+ * Every error body is `{ ok: false, code, error }` (plus tool `details` when a
+ * tool reported structured context). Error text is bounded and secret-redacted;
+ * unexpected exceptions become a fixed `internal_error` and their detail goes to
+ * the stderr log only — never a stack or upstream body in a response.
+ *
+ * `POST /v1/decide` containment: when the body names any local path
+ * (`requestPath`, `outputPath`, or a media part with `path`), an explicit
+ * absolute `cwd` is REQUIRED. The daemon's own `process.cwd()` is never used as
+ * the containment root for caller-supplied paths.
+ */
+import { isAbsolute } from "node:path";
+import { HttpCallError } from "@restatedev/restate-sdk-clients";
+import { z } from "zod";
+import type { AdapterModalities } from "../types.ts";
+import { loadRouterConfig } from "../lib/credit-policy.ts";
+import { log } from "../lib/log.ts";
+import { hasModelDiscovery } from "../lib/models.ts";
+import { effectiveWeight, targetKey } from "../lib/task-profiles.ts";
+import { readVersion } from "../register.ts";
+import { createCancelTool } from "../tools/cancel.ts";
+import { createDecideTool, inputShape as decideInputShape, type DecideToolDeps } from "../tools/decide.ts";
+import { createDispatchTool, inputShape as dispatchInputShape } from "../tools/dispatch.ts";
+import { createEnsembleTool, inputShape as ensembleInputShape } from "../tools/ensemble.ts";
+import { inputShape as gateInputShape, runGate } from "../tools/gate.ts";
+import { createListJobsTool } from "../tools/list-jobs.ts";
+import { listAdapters, type Runtime } from "../tools/runtime.ts";
+import type { ToolResult } from "../tools/shared.ts";
+import { createWaitTool } from "../tools/wait.ts";
+import { stepSchema } from "../tools/workflow.ts";
+import { DAEMON_SERVICE_NAMES, type DaemonClient } from "./client.ts";
+import type { RunWorkflowInput, RunWorkflowStatus } from "./run-workflow.ts";
+import type { SessionState, SessionTurnRequest, SessionTurnResult } from "./types.ts";
+
+// ── Public types ────────────────────────────────────────────────────────────
+
+export const HTTP_API_VERSION = "v1";
+export const HTTP_API_PREFIX = "/v1/";
+/** Default cap on a request body: 4 MiB. */
+export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
+/** Upper bound for `wait` on POST /v1/dispatch and /v1/jobs/:id/wait (JobStore's own clamp). */
+export const MAX_HTTP_WAIT_MS = 600_000;
+/** Max length of a decoded path parameter (job / session / run id). */
+export const MAX_PATH_PARAM_LENGTH = 256;
+
+/** The narrow daemon-client slice the session / workflow routes call. `DaemonClient` satisfies it as-is. */
+export type HttpApiDaemonClient = Pick<
+  DaemonClient,
+  "sessionTurn" | "getSessionState" | "closeSession" | "submitRun" | "runStatus" | "signalRun"
+>;
+
+export interface HttpApiDeps {
+  /** The Runtime every job-shaped route delegates to (JobStore, adapters dir, state paths). */
+  runtime: Runtime;
+  /** Restate-backed client for sessions / workflows. Undefined = not configured → 503 on those routes. */
+  daemon?: HttpApiDaemonClient;
+  /** Version reported by GET /v1/health. Defaults to the plugin manifest version. */
+  version?: string;
+  /** Services reported by GET /v1/health. Defaults to the daemon's four services. */
+  services?: readonly string[];
+  /** Max request body bytes (default 4 MiB). Larger bodies are refused with 413. */
+  maxBodyBytes?: number;
+  /** PATH probe for GET /v1/adapters (tests). Defaults to `Bun.which(bin) !== null`. */
+  binaryPresent?: (bin: string) => boolean;
+  /** Decide-tool dependencies (providers, budget, ledger, ...). `cwd` always comes from the request. */
+  decide?: Omit<DecideToolDeps, "cwd">;
+}
+
+export interface HttpApiHandler {
+  /** Answer a `/v1/*` request; `null` for every other pathname (body untouched). */
+  handle(request: Request): Promise<Response | null>;
+}
+
+export const HTTP_METHODS = ["GET", "POST", "DELETE"] as const;
+export type HttpMethod = (typeof HTTP_METHODS)[number];
+
+function isHttpMethod(m: string): m is HttpMethod {
+  return HTTP_METHODS.some((h) => h === m);
+}
+
+export interface HttpApiErrorBody {
+  ok: false;
+  code: string;
+  error: string;
+  details?: Record<string, unknown>;
+}
+
+export interface HttpApiEndpoint {
+  method: HttpMethod;
+  path: string;
+}
+
+export interface HealthResponse {
+  ok: true;
+  apiVersion: typeof HTTP_API_VERSION;
+  version: string;
+  services: string[];
+  endpoints: HttpApiEndpoint[];
+}
+
+export interface AdapterCapabilityReport {
+  kind: string;
+  modalities: AdapterModalities;
+}
+
+export interface AdapterReport {
+  name: string;
+  binary: string;
+  binaryPresent: boolean;
+  kinds: string[];
+  defaultKind?: string;
+  capabilities: AdapterCapabilityReport[];
+  modalities: AdapterModalities;
+  supportsReadOnly: boolean;
+  readOnlyNote?: string;
+  supportsSessions: boolean;
+  supportsLimits: boolean;
+  supportsModels: boolean;
+  effortLevels: string[];
+}
+
+export interface AdaptersResponse {
+  ok: true;
+  adapters: AdapterReport[];
+}
+
+export interface ProfileTargetReport {
+  adapter: string;
+  key: string;
+  model?: string;
+  effort?: string;
+  kind?: string;
+  readOnly?: boolean;
+  serviceTier?: string;
+  effectiveWeight: number;
+  targetShare: number;
+}
+
+export interface ProfileReport {
+  name: string;
+  description?: string;
+  readOnly?: boolean;
+  kind?: string;
+  targets: ProfileTargetReport[];
+}
+
+export interface ProfilesResponse {
+  ok: true;
+  routingMode: string;
+  weights: Record<string, number>;
+  profiles: ProfileReport[];
+}
+
+export interface JobResultReport {
+  status: string;
+  summary: string;
+  artifacts: string[];
+  raw: string;
+  errorCode?: string;
+  structuredOutput?: unknown;
+}
+
+export interface JobReport {
+  jobId: string;
+  adapter: string;
+  kind: string;
+  state: string;
+  cwd: string;
+  logPath: string;
+  createdAt: number;
+  finishedAt?: number;
+  exitCode?: number;
+  result?: JobResultReport;
+}
+
+export interface SessionTurnResponse extends SessionTurnResult {
+  ok: true;
+  mode: "durable";
+}
+
+export interface SessionStateResponse {
+  ok: true;
+  sessionId: string;
+  state: SessionState;
+}
+
+export interface WorkflowStartResponse {
+  ok: true;
+  runId: string;
+  invocationId: string;
+}
+
+export interface WorkflowStatusResponse extends RunWorkflowStatus {
+  ok: true;
+  runId: string;
+}
+
+// ── Request schemas (all strict: unknown keys are a 400) ────────────────────
+
+export const gateRequestSchema = z
+  .object({
+    ...gateInputShape,
+    cachedOnly: z.boolean().optional(),
+    commit: z.boolean().optional(),
+  })
+  .strict();
+export type GateRequest = z.output<typeof gateRequestSchema>;
+
+export const decideRequestSchema = z
+  .object({
+    ...decideInputShape,
+    cwd: z
+      .string()
+      .min(1)
+      .refine((p) => isAbsolute(p), { message: "cwd must be an absolute path" })
+      .optional(),
+  })
+  .strict();
+export type DecideRequest = z.output<typeof decideRequestSchema>;
+
+export const dispatchRequestSchema = z
+  .object({
+    ...dispatchInputShape,
+    wait: z.boolean().optional(),
+    waitTimeoutMs: z.number().int().positive().max(MAX_HTTP_WAIT_MS).optional(),
+  })
+  .strict()
+  .refine((b) => b.waitTimeoutMs === undefined || b.wait === true, {
+    message: "waitTimeoutMs requires wait: true",
+    path: ["waitTimeoutMs"],
+  });
+export type DispatchRequest = z.output<typeof dispatchRequestSchema>;
+
+export const ensembleRequestSchema = z.object({ ...ensembleInputShape }).strict();
+export type EnsembleRequest = z.output<typeof ensembleRequestSchema>;
+
+export const jobWaitRequestSchema = z
+  .object({ timeoutMs: z.number().int().positive().max(MAX_HTTP_WAIT_MS).optional() })
+  .strict();
+export type JobWaitRequest = z.output<typeof jobWaitRequestSchema>;
+
+const emptyBodySchema = z.object({}).strict();
+
+const effortSchema = z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+const quotaPolicySchema = z.enum(["fail", "wait", "fallback"]);
+
+export const sessionTurnRequestSchema = z
+  .object({
+    prompt: z.string().min(1),
+    adapter: z.string().min(1).optional(),
+    profile: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    effort: effortSchema.optional(),
+    kind: z.string().min(1).optional(),
+    cwd: z.string().min(1).optional(),
+    readOnly: z.boolean().optional(),
+    timeoutMs: z.number().int().positive().max(24 * 60 * 60 * 1000).optional(),
+    onQuota: quotaPolicySchema.optional(),
+    quotaPolicy: quotaPolicySchema.optional(),
+    allowHandoff: z.boolean().optional(),
+    fallback: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+export type SessionTurnHttpRequest = z.output<typeof sessionTurnRequestSchema>;
+
+export const workflowStartRequestSchema = z
+  .object({
+    steps: z.array(stepSchema).min(1),
+    cwd: z.string().min(1).optional(),
+    onQuota: quotaPolicySchema.optional(),
+  })
+  .strict();
+export type WorkflowStartRequest = z.output<typeof workflowStartRequestSchema>;
+
+export const workflowSignalRequestSchema = z
+  .object({
+    name: z.string().min(1),
+    payload: z.unknown().optional(),
+  })
+  .strict();
+export type WorkflowSignalRequest = z.output<typeof workflowSignalRequestSchema>;
+
+const jobStateQuery = z.enum(["running", "done", "failed"]);
+
+// ── Errors, redaction, responses ────────────────────────────────────────────
+
+const MAX_ERROR_TEXT = 1024;
+
+/** Credential-shaped substrings, each with its replacement; applied before any text leaves the process. */
+const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, "[redacted]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[redacted]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[redacted]"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "[redacted]"],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
+  [/\b([A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|passwd)[A-Za-z0-9_]*)(\s*[=:]\s*)("?)[^\s"',;&]{4,}/gi, "$1$2$3[redacted]"],
+];
+
+/** Replace credential-shaped substrings. Also applied to stderr log lines. */
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
+  return out;
+}
+
+/** Bounded, secret-redacted error text with stack-frame lines dropped. */
+export function sanitizeErrorText(text: string): string {
+  const out = redactSecrets(text)
+    .split("\n")
+    .filter((line) => !/^\s*at\s+\S/.test(line))
+    .join("\n")
+    .trim();
+  return out.length > MAX_ERROR_TEXT ? `${out.slice(0, MAX_ERROR_TEXT)}…` : out;
+}
+
+const BASE_HEADERS: Record<string, string> = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+};
+
+function json(status: number, body: object, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { ...BASE_HEADERS, ...headers } });
+}
+
+function fail(
+  status: number,
+  code: string,
+  error: string,
+  opts: { details?: Record<string, unknown>; headers?: Record<string, string> } = {},
+): Response {
+  const body: HttpApiErrorBody = {
+    ok: false,
+    code,
+    error: sanitizeErrorText(error),
+    ...(opts.details !== undefined && Object.keys(opts.details).length > 0 ? { details: opts.details } : {}),
+  };
+  return json(status, body, opts.headers);
+}
+
+/** Thrown inside route handlers to short-circuit with a specific HTTP error. */
+class HttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly headers: Record<string, string>;
+  constructor(status: number, code: string, message: string, headers: Record<string, string> = {}) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+    this.headers = headers;
+  }
+}
+
+/** Tool error code → HTTP status. Anything unlisted is a 422 (understood, but not processable). */
+const STATUS_BY_CODE: Readonly<Record<string, number>> = {
+  invalid_request: 400,
+  invalid_input: 400,
+  conflicting_args: 400,
+  missing_request: 400,
+  invalid_request_path: 400,
+  invalid_media_path: 400,
+  unknown_profile: 400,
+  unknown_kind: 400,
+  unknown_adapter: 400,
+  unsupported_modality: 400,
+  invalid_target: 400,
+  ensemble_invalid_input: 400,
+  unknown_job: 404,
+  unknown_session: 404,
+  no_healthy_adapter: 409,
+  ensemble_no_targets: 409,
+};
+
+function textOf(r: ToolResult): string {
+  return r.content.map((c) => c.text).join("\n");
+}
+
+/** Map an MCP ToolResult onto an HTTP response: 2xx spreads `structuredContent`, errors become `{ok:false, code, error, details}`. */
+function toolResponse(r: ToolResult, opts: { okStatus?: number; fallbackCode: string }): Response {
+  const structured = r.structuredContent ?? {};
+  if (r.isError !== true) {
+    return json(opts.okStatus ?? 200, { ...structured, message: textOf(r), ok: true });
+  }
+  const { code: rawCode, error: _error, ...details } = structured;
+  const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : opts.fallbackCode;
+  return fail(STATUS_BY_CODE[code] ?? 422, code, textOf(r), { details });
+}
+
+function zodMessage(e: z.ZodError): string {
+  // Paths and messages only — never the offending values.
+  return e.issues
+    .slice(0, 10)
+    .map((i) => `${i.path.length > 0 ? i.path.join(".") : "(body)"}: ${i.message}`)
+    .join("; ");
+}
+
+function parseWith<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new HttpError(400, "invalid_request", zodMessage(parsed.error));
+  return parsed.data;
+}
+
+// ── Body reading ────────────────────────────────────────────────────────────
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Read the body as a JSON object, bounded by `maxBytes` WHILE streaming: an
+ * oversized declared Content-Length is refused before reading, and a stream
+ * that crosses the cap mid-read is cancelled. JSON.parse only ever sees a
+ * body that is within the cap. An empty body reads as `{}`.
+ */
+async function readJsonObject(request: Request, maxBytes: number): Promise<Record<string, unknown>> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!/^\d+$/.test(declared.trim()) || !Number.isSafeInteger(n)) {
+      throw new HttpError(400, "invalid_request", "malformed Content-Length header");
+    }
+    if (n > maxBytes) throw new HttpError(413, "payload_too_large", `request body exceeds ${maxBytes} bytes`);
+  }
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  if (request.body !== null) {
+    const reader = request.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new HttpError(413, "payload_too_large", `request body exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  if (total === 0) return {};
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!/^application\/json\s*(;|$)/i.test(contentType.trim())) {
+    throw new HttpError(415, "unsupported_media_type", "request body must be sent with Content-Type: application/json");
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpError(400, "invalid_json", "request body is not valid UTF-8");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "invalid_json", "request body is not valid JSON");
+  }
+  if (!isRecord(parsed)) throw new HttpError(400, "invalid_json", "request body must be a JSON object");
+  return parsed;
+}
+
+// ── Path matching ───────────────────────────────────────────────────────────
+
+/** A decoded path parameter: starts alphanumeric, then a conservative id charset. */
+const PARAM_RE = /^[A-Za-z0-9][A-Za-z0-9._:@~+-]*$/;
+
+function decodeParam(raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "invalid_path", "path segment is not valid percent-encoding");
+  }
+  if (decoded.length === 0 || decoded.length > MAX_PATH_PARAM_LENGTH || !PARAM_RE.test(decoded)) {
+    throw new HttpError(
+      400,
+      "invalid_path",
+      `path parameter must be 1-${MAX_PATH_PARAM_LENGTH} characters of [A-Za-z0-9._:@~+-], starting alphanumeric`,
+    );
+  }
+  return decoded;
+}
+
+interface RouteContext {
+  request: Request;
+  params: Record<string, string>;
+  url: URL;
+}
+
+type RouteHandler = (ctx: RouteContext) => Promise<Response>;
+
+interface Route {
+  /** Path pattern, e.g. `/v1/jobs/:id/wait`. */
+  path: string;
+  segments: string[];
+  methods: Partial<Record<HttpMethod, RouteHandler>>;
+}
+
+function compileRoute(path: string, methods: Partial<Record<HttpMethod, RouteHandler>>): Route {
+  return { path, segments: path.split("/").slice(1), methods };
+}
+
+function allowedMethods(route: Route): HttpMethod[] {
+  return HTTP_METHODS.filter((m) => route.methods[m] !== undefined);
+}
+
+/** Match raw (still percent-encoded) segments against a route; decode + validate only the params. */
+function matchRoute(route: Route, raw: readonly string[]): Record<string, string> | null {
+  if (route.segments.length !== raw.length) return null;
+  const params: Record<string, string> = {};
+  const pending: Array<[string, string]> = [];
+  for (let i = 0; i < raw.length; i++) {
+    const pattern = route.segments[i] ?? "";
+    const seg = raw[i] ?? "";
+    if (pattern.startsWith(":")) {
+      if (seg.length === 0) return null;
+      pending.push([pattern.slice(1), seg]);
+    } else if (pattern !== seg) {
+      return null;
+    }
+  }
+  // Decode only after the static shape matched, so an unknown path stays a 404.
+  for (const [name, seg] of pending) params[name] = decodeParam(seg);
+  return params;
+}
+
+// ── Decide containment helpers ──────────────────────────────────────────────
+
+/**
+ * Does the inline request carry a LOCAL media path anywhere the decision
+ * parser would read one? Over-approximates on purpose (fail-closed): every
+ * block under an item's `parts`, `input`, or `state` (array or single object)
+ * that has a `path` key counts, whatever its `type`.
+ */
+function inlineItemsUseLocalPaths(items: readonly unknown[] | undefined): boolean {
+  if (items === undefined) return false;
+  for (const item of items) {
+    if (!isRecord(item)) continue;
+    for (const key of ["parts", "input", "state"] as const) {
+      const v = item[key];
+      const blocks: readonly unknown[] = Array.isArray(v) ? v : isRecord(v) ? [v] : [];
+      if (blocks.some((b) => isRecord(b) && Object.hasOwn(b, "path"))) return true;
+    }
+  }
+  return false;
+}
+
+// ── Reports ─────────────────────────────────────────────────────────────────
+
+function jobReport(rt: Runtime, jobId: string): JobReport | undefined {
+  const job = rt.jobStore.get(jobId);
+  if (!job) return undefined;
+  const r = job.result;
+  return {
+    jobId: job.id,
+    adapter: job.adapter,
+    kind: job.kind,
+    state: job.state,
+    cwd: job.cwd,
+    logPath: job.logPath,
+    createdAt: job.createdAt,
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
+    ...(job.state !== "running" && r
+      ? {
+          result: {
+            status: r.status,
+            summary: r.summary,
+            artifacts: [...r.artifacts],
+            raw: r.raw,
+            ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+            ...(r.structuredOutput !== undefined ? { structuredOutput: r.structuredOutput } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function profilesReport(rt: Runtime): ProfilesResponse {
+  const config = loadRouterConfig(rt.routerConfigPath);
+  const profiles: ProfileReport[] = Object.values(config.profiles).map((p) => {
+    const weights = p.targets.map((t) => effectiveWeight(t, config.weights));
+    const total = weights.reduce((sum, w) => sum + (w > 0 ? w : 0), 0);
+    const targets: ProfileTargetReport[] = p.targets.map((t, i) => {
+      const w = weights[i] ?? 0;
+      return {
+        adapter: t.adapter,
+        key: targetKey(t),
+        ...(t.model !== undefined ? { model: t.model } : {}),
+        ...(t.effort !== undefined ? { effort: t.effort } : {}),
+        ...(t.kind !== undefined ? { kind: t.kind } : {}),
+        ...(t.readOnly !== undefined ? { readOnly: t.readOnly } : {}),
+        ...(t.serviceTier !== undefined ? { serviceTier: t.serviceTier } : {}),
+        effectiveWeight: w,
+        targetShare: w > 0 && total > 0 ? w / total : 0,
+      };
+    });
+    return {
+      name: p.name,
+      ...(p.description !== undefined ? { description: p.description } : {}),
+      ...(p.readOnly !== undefined ? { readOnly: p.readOnly } : {}),
+      ...(p.kind !== undefined ? { kind: p.kind } : {}),
+      targets,
+    };
+  });
+  return { ok: true, routingMode: config.routingMode, weights: { ...config.weights }, profiles };
+}
+
+// ── Daemon call wrapper ─────────────────────────────────────────────────────
+
+const DAEMON_NOT_CONFIGURED = "sdd daemon (Restate) is not configured for this API";
+
+/**
+ * Run one daemon call. Upstream text is never echoed: the detail goes to the
+ * stderr log and the caller gets a fixed message. An upstream 404 is a 404; any
+ * other upstream status is a 502; a transport failure (unreachable ingress) is a 503.
+ */
+async function daemonCall<T>(label: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    if (e instanceof HttpCallError) {
+      log(`http-api: daemon ${label} failed with upstream status ${e.status}`);
+      if (e.status === 404) throw new HttpError(404, "not_found", `daemon reported ${label} target not found`);
+      throw new HttpError(502, "daemon_error", `daemon ${label} failed (upstream status ${e.status})`);
+    }
+    log(redactSecrets(`http-api: daemon ${label} unreachable: ${e instanceof Error ? e.message : String(e)}`));
+    throw new HttpError(503, "daemon_unavailable", `sdd daemon is unreachable for ${label}`);
+  }
+}
+
+// ── Handler ─────────────────────────────────────────────────────────────────
+
+export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
+  const rt = deps.runtime;
+  const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
+    throw new RangeError(`maxBodyBytes must be a positive integer, got ${maxBodyBytes}`);
+  }
+  const binaryPresent = deps.binaryPresent ?? ((bin: string) => Bun.which(bin) !== null);
+  let version: string | undefined = deps.version;
+  const services = [...(deps.services ?? DAEMON_SERVICE_NAMES)];
+
+  const dispatchTool = createDispatchTool(rt);
+  const ensembleTool = createEnsembleTool(rt);
+  const listJobsTool = createListJobsTool(rt);
+  const waitTool = createWaitTool(rt);
+  const cancelTool = createCancelTool(rt);
+
+  const requireDaemon = (): HttpApiDaemonClient => {
+    if (deps.daemon === undefined) throw new HttpError(503, "daemon_not_configured", DAEMON_NOT_CONFIGURED);
+    return deps.daemon;
+  };
+  const body = (ctx: RouteContext) => readJsonObject(ctx.request, maxBodyBytes);
+  const param = (ctx: RouteContext, name: string): string => {
+    const v = ctx.params[name];
+    if (v === undefined) throw new HttpError(500, "internal_error", "internal error");
+    return v;
+  };
+  const refuseQuery = (ctx: RouteContext): void => {
+    if ([...ctx.url.searchParams.keys()].length > 0) {
+      throw new HttpError(400, "invalid_request", "this endpoint takes no query parameters");
+    }
+  };
+
+  // ── Route handlers ──
+
+  const health: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    version ??= readVersion();
+    const out: HealthResponse = { ok: true, apiVersion: HTTP_API_VERSION, version, services, endpoints };
+    return json(200, out);
+  };
+
+  const adapters: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const list: AdapterReport[] = listAdapters(rt).map((a) => {
+      const bin = a.binary ?? a.name;
+      return {
+        name: a.name,
+        binary: bin,
+        binaryPresent: binaryPresent(bin),
+        kinds: Object.keys(a.capabilities),
+        ...(a.defaultKind !== undefined ? { defaultKind: a.defaultKind } : {}),
+        capabilities: Object.entries(a.capabilities).map(([kind, c]) => ({ kind, modalities: { ...(c.modalities ?? {}) } })),
+        modalities: { ...(a.modalities ?? {}) },
+        supportsReadOnly: a.supportsReadOnly === true,
+        ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
+        supportsSessions: a.supportsSessions === true,
+        supportsLimits: a.readLimits !== undefined && a.parseLimits !== undefined,
+        supportsModels: hasModelDiscovery(a),
+        effortLevels: a.effortLevels !== undefined ? [...a.effortLevels] : [],
+      };
+    });
+    const out: AdaptersResponse = { ok: true, adapters: list };
+    return json(200, out);
+  };
+
+  const profiles: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    return json(200, profilesReport(rt));
+  };
+
+  const gate: RouteHandler = async (ctx) => {
+    const args: GateRequest = parseWith(gateRequestSchema, await body(ctx));
+    const decision = await runGate(rt, args);
+    return json(200, { ...decision, ok: true });
+  };
+
+  const decide: RouteHandler = async (ctx) => {
+    const args: DecideRequest = parseWith(decideRequestSchema, await body(ctx));
+    const usesLocalPaths =
+      args.requestPath !== undefined || args.outputPath !== undefined || inlineItemsUseLocalPaths(args.items);
+    if (usesLocalPaths && args.cwd === undefined) {
+      throw new HttpError(
+        400,
+        "cwd_required",
+        "decide: an explicit absolute `cwd` is required when requestPath, outputPath, or local media paths are used",
+      );
+    }
+    const { cwd, ...toolArgs } = args;
+    // No local path in the request → no containment root is consulted; the engine
+    // still needs a cwd value, and only then is the daemon's own cwd passed through.
+    const root = cwd ?? process.cwd();
+    const tool = createDecideTool(rt, { ...deps.decide, cwd: () => root });
+    return toolResponse(await tool.handler(toolArgs), { fallbackCode: "decide_failed" });
+  };
+
+  const dispatch: RouteHandler = async (ctx) => {
+    const args: DispatchRequest = parseWith(dispatchRequestSchema, await body(ctx));
+    const { wait, waitTimeoutMs, ...toolArgs } = args;
+    const r = await dispatchTool.handler(toolArgs);
+    if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: 202, fallbackCode: "dispatch_failed" });
+    const started = r.structuredContent ?? {};
+    const jobId = started.jobId;
+    if (typeof jobId !== "string") throw new Error("dispatch tool returned no jobId");
+    await rt.jobStore.wait([jobId], waitTimeoutMs ?? MAX_HTTP_WAIT_MS, "all");
+    const job = jobReport(rt, jobId);
+    const completed = job !== undefined && job.state !== "running";
+    return json(completed ? 200 : 202, { ...started, message: textOf(r), ok: true, completed, ...(job ? { job } : {}) });
+  };
+
+  const jobsList: RouteHandler = async (ctx) => {
+    const keys = [...ctx.url.searchParams.keys()];
+    if (keys.some((k) => k !== "state") || ctx.url.searchParams.getAll("state").length > 1) {
+      throw new HttpError(400, "invalid_request", "only a single `state` query parameter is accepted");
+    }
+    const raw = ctx.url.searchParams.get("state");
+    const state = raw === null ? undefined : parseWith(jobStateQuery, raw);
+    return toolResponse(await listJobsTool.handler(state === undefined ? {} : { state }), { fallbackCode: "list_jobs_failed" });
+  };
+
+  const unknownJob = (jobId: string): HttpError => new HttpError(404, "unknown_job", `unknown job id "${jobId}"`);
+
+  const jobGet: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const jobId = param(ctx, "id");
+    const job = jobReport(rt, jobId);
+    if (!job) throw unknownJob(jobId);
+    return json(200, { ok: true, job });
+  };
+
+  const jobWait: RouteHandler = async (ctx) => {
+    const jobId = param(ctx, "id");
+    const args: JobWaitRequest = parseWith(jobWaitRequestSchema, await body(ctx));
+    if (!rt.jobStore.get(jobId)) throw unknownJob(jobId);
+    const r = await waitTool.handler({ jobIds: [jobId], ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}) });
+    const job = jobReport(rt, jobId);
+    return toolResponse(
+      { ...r, structuredContent: { ...(r.structuredContent ?? {}), ...(job ? { job } : {}) } },
+      { fallbackCode: "wait_failed" },
+    );
+  };
+
+  const jobCancel: RouteHandler = async (ctx) => {
+    const jobId = param(ctx, "id");
+    parseWith(emptyBodySchema, await body(ctx));
+    if (!rt.jobStore.get(jobId)) throw unknownJob(jobId);
+    return toolResponse(await cancelTool.handler({ jobId }), { fallbackCode: "cancel_failed" });
+  };
+
+  const ensemble: RouteHandler = async (ctx) => {
+    const args: EnsembleRequest = parseWith(ensembleRequestSchema, await body(ctx));
+    return toolResponse(await ensembleTool.handler(args), { fallbackCode: "ensemble_failed" });
+  };
+
+  const sessionTurn: RouteHandler = async (ctx) => {
+    const sessionId = param(ctx, "id");
+    const args: SessionTurnHttpRequest = parseWith(sessionTurnRequestSchema, await body(ctx));
+    const daemon = requireDaemon();
+    const req: SessionTurnRequest = { ...args };
+    const result = await daemonCall("session turn", () => daemon.sessionTurn(sessionId, req));
+    const out: SessionTurnResponse = { ...result, ok: true, mode: "durable" };
+    return json(200, out);
+  };
+
+  const sessionGet: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const sessionId = param(ctx, "id");
+    const daemon = requireDaemon();
+    const state = await daemonCall("session status", () => daemon.getSessionState(sessionId));
+    if (state === null) throw new HttpError(404, "unknown_session", `unknown session "${sessionId}"`);
+    const out: SessionStateResponse = { ok: true, sessionId, state };
+    return json(200, out);
+  };
+
+  const sessionDelete: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const sessionId = param(ctx, "id");
+    parseWith(emptyBodySchema, await body(ctx));
+    const daemon = requireDaemon();
+    await daemonCall("session close", () => daemon.closeSession(sessionId));
+    return json(200, { ok: true, sessionId, closed: true });
+  };
+
+  const workflowStart: RouteHandler = async (ctx) => {
+    const runId = param(ctx, "id");
+    const args: WorkflowStartRequest = parseWith(workflowStartRequestSchema, await body(ctx));
+    const seen = new Set<string>();
+    for (const step of args.steps) {
+      if (seen.has(step.key)) throw new HttpError(400, "invalid_request", `duplicate step key "${step.key}"`);
+      seen.add(step.key);
+    }
+    const daemon = requireDaemon();
+    const input: RunWorkflowInput = {
+      steps: args.steps,
+      ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+      ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
+    };
+    const invocationId = await daemonCall("workflow start", () => daemon.submitRun(runId, input));
+    const out: WorkflowStartResponse = { ok: true, runId, invocationId };
+    return json(202, out);
+  };
+
+  const workflowGet: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const runId = param(ctx, "id");
+    const daemon = requireDaemon();
+    const status = await daemonCall("workflow status", () => daemon.runStatus(runId));
+    const out: WorkflowStatusResponse = { ...status, ok: true, runId };
+    return json(200, out);
+  };
+
+  const workflowSignal: RouteHandler = async (ctx) => {
+    const runId = param(ctx, "id");
+    const args: WorkflowSignalRequest = parseWith(workflowSignalRequestSchema, await body(ctx));
+    const daemon = requireDaemon();
+    const res = await daemonCall("workflow signal", () =>
+      daemon.signalRun(runId, { name: args.name, ...(args.payload !== undefined ? { payload: args.payload } : {}) }),
+    );
+    return json(200, { ok: true, runId, signal: res.name });
+  };
+
+  const routes: Route[] = [
+    compileRoute("/v1/health", { GET: health }),
+    compileRoute("/v1/adapters", { GET: adapters }),
+    compileRoute("/v1/profiles", { GET: profiles }),
+    compileRoute("/v1/gate", { POST: gate }),
+    compileRoute("/v1/decide", { POST: decide }),
+    compileRoute("/v1/dispatch", { POST: dispatch }),
+    compileRoute("/v1/jobs", { GET: jobsList }),
+    compileRoute("/v1/jobs/:id", { GET: jobGet }),
+    compileRoute("/v1/jobs/:id/wait", { POST: jobWait }),
+    compileRoute("/v1/jobs/:id/cancel", { POST: jobCancel }),
+    compileRoute("/v1/ensemble", { POST: ensemble }),
+    compileRoute("/v1/sessions/:id/turn", { POST: sessionTurn }),
+    compileRoute("/v1/sessions/:id", { GET: sessionGet, DELETE: sessionDelete }),
+    compileRoute("/v1/workflows/:id/start", { POST: workflowStart }),
+    compileRoute("/v1/workflows/:id", { GET: workflowGet }),
+    compileRoute("/v1/workflows/:id/signal", { POST: workflowSignal }),
+  ];
+
+  const endpoints: HttpApiEndpoint[] = routes.flatMap((r) => allowedMethods(r).map((method) => ({ method, path: r.path })));
+
+  async function route(request: Request, url: URL): Promise<Response> {
+    const raw = url.pathname.split("/").slice(1);
+    for (const r of routes) {
+      const params = matchRoute(r, raw);
+      if (params === null) continue;
+      const allowed = allowedMethods(r);
+      const handler = isHttpMethod(request.method) ? r.methods[request.method] : undefined;
+      if (handler === undefined) {
+        throw new HttpError(405, "method_not_allowed", `${request.method} is not allowed on ${r.path}`, {
+          allow: allowed.join(", "),
+        });
+      }
+      return await handler({ request, params, url });
+    }
+    throw new HttpError(404, "not_found", "unknown /v1 endpoint");
+  }
+
+  return {
+    async handle(request: Request): Promise<Response | null> {
+      let url: URL;
+      try {
+        url = new URL(request.url);
+      } catch {
+        return null;
+      }
+      if (!url.pathname.startsWith(HTTP_API_PREFIX)) return null;
+      try {
+        return await route(request, url);
+      } catch (e) {
+        if (e instanceof HttpError) return fail(e.status, e.code, e.message, { headers: e.headers });
+        log(redactSecrets(`http-api: ${request.method} ${url.pathname} failed: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`));
+        return fail(500, "internal_error", "internal error");
+      }
+    },
+  };
+}
