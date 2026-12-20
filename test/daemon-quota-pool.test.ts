@@ -337,6 +337,24 @@ describe("startPolling / pollTick / stopPolling", () => {
     expect(ctx.sent.at(-1)).toEqual({ req: { generation: 4 }, delayMs: 90_000 });
   });
 
+  test("re-starting an active loop at the same interval is a no-op: no re-arm, no extra tick", async () => {
+    const { ctx, h } = setup();
+    const first = await h.startPolling(ctx, { intervalMs: 60_000 });
+    ctx.clock.ms = T0 + 10_000;
+    const again = await h.startPolling(ctx, { intervalMs: 60_000 });
+    expect(again).toEqual(first);
+    expect(ctx.sent.length).toBe(1);
+    expect(stored(ctx)?.nextPollAtMs).toBe(T0 + 60_000);
+  });
+
+  test("pollTick without a numeric generation is refused terminally, probing nothing", async () => {
+    const { ctx, exec, h } = setup();
+    await h.startPolling(ctx, { intervalMs: 60_000 });
+    await expect(h.pollTick(ctx, undefined)).rejects.toBeInstanceOf(TerminalError);
+    expect(exec.probes).toEqual([]);
+    expect(ctx.sent.length).toBe(1);
+  });
+
   test("pollTick on a never-started pool does nothing", async () => {
     const { ctx, exec, h } = setup();
     expect(await h.pollTick(ctx, { generation: 0 })).toEqual(emptyQuotaPoolObjectState("codex"));
@@ -386,6 +404,13 @@ describe("recordCooldown / clearCooldown", () => {
     await expect(h.recordCooldown(ctx, { untilMs: T0 - 1, reason: "x" })).rejects.toBeInstanceOf(TerminalError);
     await expect(h.recordCooldown(ctx, { untilMs: Number.NaN, reason: "x" })).rejects.toBeInstanceOf(TerminalError);
     await expect(h.recordCooldown(ctx, { untilMs: T0 + 1000, reason: "  " })).rejects.toBeInstanceOf(TerminalError);
+    expect(exec.cooldowns).toEqual([]);
+    expect(stored(ctx)).toBeNull();
+  });
+
+  test("a missing recordCooldown body is a TerminalError, not a retryable TypeError", async () => {
+    const { ctx, exec, h } = setup();
+    await expect(h.recordCooldown(ctx, undefined)).rejects.toBeInstanceOf(TerminalError);
     expect(exec.cooldowns).toEqual([]);
     expect(stored(ctx)).toBeNull();
   });

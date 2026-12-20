@@ -164,8 +164,8 @@ export interface QuotaPoolHandlers {
   refresh(ctx: QuotaPoolContext): Promise<QuotaPoolObjectState>;
   startPolling(ctx: QuotaPoolContext, req?: StartPollingRequest): Promise<QuotaPoolObjectState>;
   stopPolling(ctx: QuotaPoolContext): Promise<QuotaPoolObjectState>;
-  pollTick(ctx: QuotaPoolContext, req: PollTickRequest): Promise<QuotaPoolObjectState>;
-  recordCooldown(ctx: QuotaPoolContext, req: RecordCooldownRequest): Promise<QuotaPoolObjectState>;
+  pollTick(ctx: QuotaPoolContext, req: PollTickRequest | undefined): Promise<QuotaPoolObjectState>;
+  recordCooldown(ctx: QuotaPoolContext, req: RecordCooldownRequest | undefined): Promise<QuotaPoolObjectState>;
   clearCooldown(ctx: QuotaPoolContext): Promise<QuotaPoolObjectState>;
   recordRouteCommit(ctx: QuotaPoolContext, req?: RecordRouteCommitRequest): Promise<QuotaPoolObjectState>;
 }
@@ -187,6 +187,9 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
       const state = await loadState(ctx);
       const requested = req?.intervalMs !== undefined ? requireFiniteNumber(req.intervalMs, "intervalMs") : state.pollIntervalMs;
       const pollIntervalMs = clampPollIntervalMs(requested);
+      // Re-asserting an already-running loop at the same cadence is a no-op: re-arming
+      // would orphan the pending tick and push the next probe out by a full interval.
+      if (state.pollingActive && state.pollIntervalMs === pollIntervalMs) return state;
       const now = await ctx.date.now();
       const generation = state.pollGeneration + 1;
       const next: QuotaPoolObjectState = {
@@ -216,9 +219,10 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
     },
 
     async pollTick(ctx, req) {
+      const generation = requireFiniteNumber(req?.generation, "generation");
       const state = await loadState(ctx);
       // A stopped loop, or a tick from a superseded start, ends here: no probe, no reschedule.
-      if (!state.pollingActive || req.generation !== state.pollGeneration) return state;
+      if (!state.pollingActive || generation !== state.pollGeneration) return state;
       const probed = await probeInto(ctx, exec, state);
       const delay = pollDelayMs(probed.pollIntervalMs, probed.consecutiveFailures);
       const now = await ctx.date.now();
@@ -229,6 +233,8 @@ export function createQuotaPoolHandlers(exec: DaemonExecutor): QuotaPoolHandlers
     },
 
     async recordCooldown(ctx, req) {
+      // A missing body must be terminal: a retryable TypeError would hold this key's exclusive lock.
+      if (req === undefined || req === null) throw new TerminalError("recordCooldown requires { untilMs, reason }");
       const untilMs = requireFiniteNumber(req.untilMs, "untilMs");
       if (typeof req.reason !== "string" || req.reason.trim() === "") {
         throw new TerminalError("reason must be a non-empty string");
@@ -312,10 +318,10 @@ export function createQuotaPoolObject(exec: DaemonExecutor) {
       stopPolling: handlers.object.exclusive(async (ctx: ObjectContext): Promise<QuotaPoolObjectState> => h.stopPolling(exclusivePort(ctx))),
       pollTick: handlers.object.exclusive(
         { ingressPrivate: true },
-        async (ctx: ObjectContext, req: PollTickRequest): Promise<QuotaPoolObjectState> => h.pollTick(exclusivePort(ctx), req),
+        async (ctx: ObjectContext, req?: PollTickRequest): Promise<QuotaPoolObjectState> => h.pollTick(exclusivePort(ctx), req),
       ),
       recordCooldown: handlers.object.exclusive(
-        async (ctx: ObjectContext, req: RecordCooldownRequest): Promise<QuotaPoolObjectState> => h.recordCooldown(exclusivePort(ctx), req),
+        async (ctx: ObjectContext, req?: RecordCooldownRequest): Promise<QuotaPoolObjectState> => h.recordCooldown(exclusivePort(ctx), req),
       ),
       clearCooldown: handlers.object.exclusive(async (ctx: ObjectContext): Promise<QuotaPoolObjectState> => h.clearCooldown(exclusivePort(ctx))),
       recordRouteCommit: handlers.object.exclusive(
