@@ -27,7 +27,14 @@
  * job is charged UNKNOWN_COST_CHARGE_USD, a `calls: 0` job is free.
  */
 import { lstatSync, readFileSync } from "node:fs";
-import { budgetPath, summarizeSpend, type LedgerEntry, type Pool } from "../lib/ledger.ts";
+import {
+  budgetPath,
+  DECISION_PROVIDER_DEFAULT_BUDGETS,
+  INHERITED_BUDGET_BLOCKS,
+  summarizeSpend,
+  type LedgerEntry,
+  type Pool,
+} from "../lib/ledger.ts";
 
 export interface DecisionBudgetLimits {
   dailyUsd: number;
@@ -35,15 +42,10 @@ export interface DecisionBudgetLimits {
 }
 
 /** Built-in limits for known decision providers. Anything else must be configured. */
-export const DEFAULT_DECISION_BUDGETS: Readonly<Record<string, DecisionBudgetLimits>> = {
-  "gemini-decisions": { dailyUsd: 5, monthlyUsd: 50 },
-  "openai-decisions": { dailyUsd: 5, monthlyUsd: 50 },
-};
+export const DEFAULT_DECISION_BUDGETS: Readonly<Record<string, DecisionBudgetLimits>> = DECISION_PROVIDER_DEFAULT_BUDGETS;
 
 /** Legacy budget block a provider inherits limits (and allowUnpricedModels) from. */
-export const INHERITED_BUDGET_BLOCK: Readonly<Record<string, string>> = {
-  "gemini-decisions": "gemini",
-};
+export const INHERITED_BUDGET_BLOCK: Readonly<Record<string, string>> = INHERITED_BUDGET_BLOCKS;
 
 /** Extra ledger adapters (and the pool of each) whose spend counts toward a provider. */
 export const SHARED_LEDGER_SPEND: Readonly<Record<string, ReadonlyArray<{ adapter: string; pool: Pool }>>> = {

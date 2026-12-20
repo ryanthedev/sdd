@@ -78,25 +78,47 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): v
 }
 
 /**
- * The summary as stored. Every adapter's is capped at SUMMARY_MAX. Gemini's
- * result summary can restate request content (`answers=`, `first_error=` quote
- * the model's output and the API's error text), so only its status tokens
- * (counts, cost, `stopped=`, a failed-id COUNT) are kept.
+ * Adapters whose result summary can restate request content and is therefore
+ * reduced to status tokens. `gemini` is the legacy decide/vision script; the
+ * decision providers (src/decisions) write the same token grammar under their
+ * own name.
+ */
+export const DECISION_LEDGER_ADAPTERS: ReadonlySet<string> = new Set(["gemini-decisions", "openai-decisions"]);
+export const SANITIZED_SUMMARY_ADAPTERS: ReadonlySet<string> = new Set(["gemini", ...DECISION_LEDGER_ADAPTERS]);
+
+const SUMMARY_KEEP = new Set([
+  "model", "items", "ok", "failed", "skipped", "frames", "dry_run", "calls", "input_tokens", "cached_input_tokens",
+  "output_tokens", "cost_usd", "unknown_calls", "est_input_tokens", "est_cost_usd", "problems", "stopped", "fallback",
+]);
+/** A decision provider's token value must look like a count, cost, model id or status word. */
+const SAFE_TOKEN_VALUE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * The summary as stored. Every adapter's is capped at SUMMARY_MAX. A summary
+ * from an adapter in SANITIZED_SUMMARY_ADAPTERS can restate request content
+ * (`answers=`, `first_error=` quote the model's output and the API's error
+ * text), so only its status tokens (counts, cost, `stopped=`, a failed-id
+ * COUNT) are kept. Idempotent: sanitizing a stored summary returns it unchanged.
  */
 export function ledgerSummary(adapter: string, summary: unknown): string {
   if (typeof summary !== "string") return "";
-  if (adapter !== "gemini") return summary.slice(0, SUMMARY_MAX);
-  const prefix = /^gemini(?: vision)?:/.exec(summary)?.[0] ?? "gemini:";
+  if (!SANITIZED_SUMMARY_ADAPTERS.has(adapter)) return summary.slice(0, SUMMARY_MAX);
+  const legacy = adapter === "gemini";
+  const prefix = legacy ? (/^gemini(?: vision)?:/.exec(summary)?.[0] ?? "gemini:") : `${adapter}:`;
   const code = /exited with code (-?\d+)/.exec(summary)?.[1];
   let body = summary;
   if (code !== undefined) body = /\[([^\]]*)\]\s*(?:\(results:|$)/.exec(summary)?.[1] ?? "";
   body = body.split(" first_error=")[0]!.split(" answers=")[0]!;
-  const keep = new Set(["model", "items", "ok", "failed", "skipped", "frames", "dry_run", "input_tokens", "output_tokens", "cost_usd", "est_input_tokens", "est_cost_usd", "problems", "stopped"]);
   const parts: string[] = code !== undefined ? [`exited with code ${code}`] : [];
   for (const m of body.matchAll(/\b([a-z_]+)=(\S*)/g)) {
     const [, k, v] = m;
-    if (k === "failed_ids") parts.push(`failed_ids=${v ? v.split(",").length : 0}`);
-    else if (keep.has(k!)) parts.push(`${k}=${v!.replace(/[)\]]+$/, "")}`);
+    // A decision provider's already-counted value stays a count, so re-sanitizing on read is idempotent.
+    if (k === "failed_ids") parts.push(`failed_ids=${!legacy && /^\d+$/.test(v!) ? v : v ? v.split(",").length : 0}`);
+    else if (SUMMARY_KEEP.has(k!)) {
+      const value = v!.replace(/[)\]]+$/, "");
+      // Decision providers keep only values shaped like status data; legacy gemini is unchanged.
+      if (legacy || SAFE_TOKEN_VALUE.test(value)) parts.push(`${k}=${value}`);
+    }
   }
   return `${prefix} ${parts.join(" ")}`.trim().slice(0, SUMMARY_MAX);
 }
@@ -205,6 +227,17 @@ export type Pool = "decision" | "vision";
 
 export const DEFAULT_BUDGET: Budget = { gemini: { dailyUsd: 5, monthlyUsd: 50, vision: { dailyUsd: 15, monthlyUsd: 150 } } };
 
+/** Built-in decision-pool limits of the metered decision providers (src/decisions). */
+export const DECISION_PROVIDER_DEFAULT_BUDGETS: Readonly<Record<string, { dailyUsd: number; monthlyUsd: number }>> = {
+  "gemini-decisions": { dailyUsd: 5, monthlyUsd: 50 },
+  "openai-decisions": { dailyUsd: 5, monthlyUsd: 50 },
+};
+
+/** Legacy budget block whose TOP-LEVEL (decision-pool) limits a provider inherits per field. */
+export const INHERITED_BUDGET_BLOCKS: Readonly<Record<string, string>> = {
+  "gemini-decisions": "gemini",
+};
+
 /** Does this ledger entry belong to the pool? Vision = kind "vision"; decision = anything else. */
 export function inPool(e: { kind: string }, pool: Pool): boolean {
   return (e.kind === "vision") === (pool === "vision");
@@ -216,24 +249,40 @@ export function budgetPath(): string {
   return join(cfg, "sdd", "budget.json");
 }
 
-/** The budget file, or the defaults when it is missing or unusable. Never throws. */
-export function loadBudget(path: string = budgetPath()): Budget {
+export interface LoadBudgetOpts {
+  /**
+   * Decision providers to materialize even when the file has no block for
+   * them, so a usage view shows the limits the decision engine would enforce.
+   */
+  include?: readonly string[];
+}
+
+/**
+ * The budget file, or the defaults when it is missing or unusable. Never throws.
+ * This is the lenient VIEW used for reporting; the decision engine enforces
+ * through the fail-closed `src/decisions/budget.ts` instead.
+ *
+ * A decision provider's block (or one named in `opts.include`) merges per field
+ * over: its inherited legacy block's top level (`gemini-decisions` ← `gemini`),
+ * then DECISION_PROVIDER_DEFAULT_BUDGETS — the same layering the engine uses.
+ */
+export function loadBudget(path: string = budgetPath(), opts: LoadBudgetOpts = {}): Budget {
   const defaults = (): Budget => structuredClone(DEFAULT_BUDGET);
   let parsed: unknown;
   try {
-    if (!existsSync(path)) return defaults();
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
   } catch (e) {
     log(`budget: could not read ${path}: ${e instanceof Error ? e.message : String(e)}; using defaults`);
-    return defaults();
+    parsed = {};
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return defaults();
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) parsed = {};
   // Per-field merge over the defaults, like the scripts' readBudget: a file with
   // no gemini block (or `{"gemini":{}}`) still enforces $5/$50; negative or
   // non-finite values are ignored in favour of the default.
   const out: Budget = defaults();
+  const file = parsed as Record<string, unknown>;
   const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
-  for (const [adapter, v] of Object.entries(parsed as Record<string, unknown>)) {
+  for (const [adapter, v] of Object.entries(file)) {
     if (typeof v !== "object" || v === null || Array.isArray(v)) continue;
     const b = v as Record<string, unknown>;
     const entry: AdapterBudget = { ...out[adapter] };
@@ -252,6 +301,21 @@ export function loadBudget(path: string = budgetPath()): Budget {
       if (vm !== undefined) entry.vision.monthlyUsd = vm;
     }
     out[adapter] = entry;
+  }
+  // Decision providers: fill each unset decision-pool field from the inherited
+  // legacy block (already merged above), then the built-in default.
+  const decisionProviders = new Set([
+    ...Object.keys(out).filter((k) => Object.hasOwn(DECISION_PROVIDER_DEFAULT_BUDGETS, k)),
+    ...(opts.include ?? []).filter((k) => Object.hasOwn(DECISION_PROVIDER_DEFAULT_BUDGETS, k)),
+  ]);
+  for (const provider of decisionProviders) {
+    const own: AdapterBudget = { ...out[provider] };
+    const inheritName = Object.hasOwn(INHERITED_BUDGET_BLOCKS, provider) ? INHERITED_BUDGET_BLOCKS[provider] : undefined;
+    const inherited = inheritName !== undefined && Object.hasOwn(out, inheritName) ? out[inheritName] : undefined;
+    const def = DECISION_PROVIDER_DEFAULT_BUDGETS[provider];
+    own.dailyUsd ??= inherited?.dailyUsd ?? def?.dailyUsd;
+    own.monthlyUsd ??= inherited?.monthlyUsd ?? def?.monthlyUsd;
+    out[provider] = own;
   }
   return out;
 }

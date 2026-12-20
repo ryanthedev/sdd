@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { z } from "zod";
-import type { DecisionAnswer, DecisionPart, DecisionProvider, DecisionQuestion, DecisionUsage } from "../types.ts";
+import type { DecisionAnswer, DecisionErrorCode, DecisionPart, DecisionProvider, DecisionQuestion, DecisionUsage } from "../types.ts";
 
 const model = "gpt-6-luna";
 const maxQuestions = 400;
@@ -158,18 +158,20 @@ function usage(raw: unknown): DecisionUsage {
     outputTokens: data?.output_tokens ?? null, costUsd: (uncached * inputPrice + cached * cachedPrice) / 1e6 };
 }
 
-async function httpFailure(response: Response) {
+async function httpFailure(response: Response): Promise<{ error: string; errorCode: DecisionErrorCode; retryable: boolean }> {
   const status = response.status;
-  if (status === 401 || status === 403) return { error: "OpenAI authentication failed", retryable: false };
+  if (status === 401 || status === 403) return { error: "OpenAI authentication failed", errorCode: "auth", retryable: false };
   if (status === 429) {
     const body = await response.json().catch(() => null);
     const error = z.object({ error: z.object({ code: z.string().nullish(), type: z.string().nullish() }) }).safeParse(body).data?.error;
     if (/quota|billing_hard_limit/.test([error?.code, error?.type].join(" "))) {
-      return { error: "OpenAI quota exhausted", retryable: false };
+      return { error: "OpenAI quota exhausted", errorCode: "quota", retryable: false };
     }
-    return { error: "OpenAI rate limited (429)", retryable: true };
+    return { error: "OpenAI rate limited (429)", errorCode: "rate_limit", retryable: true };
   }
-  return { error: `OpenAI HTTP ${status}`, retryable: status >= 500 || status === 408 };
+  if (status === 408) return { error: `OpenAI HTTP ${status}`, errorCode: "timeout", retryable: true };
+  if (status >= 500) return { error: `OpenAI HTTP ${status}`, errorCode: "transient", retryable: true };
+  return { error: `OpenAI HTTP ${status}`, errorCode: "invalid_request", retryable: false };
 }
 
 export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}): DecisionProvider {
@@ -186,12 +188,13 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
       const start = performance.now();
       const secret = key();
       const id = secret && input.item.id.includes(secret) ? "[redacted]" : input.item.id;
-      const fail = (error: string, retryable = false) => ({ id, ok: false as const, error, retryable });
-      if (!secret) return fail("OpenAI authentication key missing or unreadable");
-      if (input.model !== model) return fail("Unsupported OpenAI Decisions model");
+      const fail = (error: string, errorCode: DecisionErrorCode, retryable = false) =>
+        ({ id, ok: false as const, error, errorCode, retryable });
+      if (!secret) return fail("OpenAI authentication key missing or unreadable", "auth");
+      if (input.model !== model) return fail("Unsupported OpenAI Decisions model", "invalid_model");
       if (!input.questions.length || input.questions.length > maxQuestions ||
           new Set(input.questions.map(q => q.id)).size !== input.questions.length) {
-        return fail("OpenAI requires 1–400 uniquely named questions");
+        return fail("OpenAI requires 1–400 uniquely named questions", "invalid_request");
       }
       let phase: "input" | "fetch" | "response" = "input";
       try {
@@ -199,7 +202,7 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
         questions.forEach(validateQuestion);
         const parts = await Promise.all(input.item.parts.map(content));
         const body = JSON.stringify({ model, input: [{ role: "user", content: parts }], questions });
-        if (body.includes(secret)) return fail("OpenAI credentials found in input");
+        if (body.includes(secret)) return fail("OpenAI credentials found in input", "invalid_request");
         phase = "fetch";
         const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/decisions", {
           method: "POST", headers: { Authorization: "Bearer " + secret, "Content-Type": "application/json" },
@@ -208,13 +211,15 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
         phase = "response";
         if (!response.ok) return { id, ok: false, ...await httpFailure(response) };
         const parsed = responseSchema.parse(await response.json());
-        if (parsed.answers.some(a => a.type === "refusal")) return fail("OpenAI refused a question");
+        if (parsed.answers.some(a => a.type === "refusal")) return fail("OpenAI refused a question", "bad_response");
         const answers = parseAnswers(questions, parsed);
         return { id, ok: true, answers, usage: usage(parsed.usage), seconds: (performance.now() - start) / 1000 };
       } catch (error) {
-        if (input.signal?.aborted) return fail("OpenAI request aborted");
-        if (phase === "input") return fail(error instanceof InvalidInput ? error.message : "Invalid or unreadable OpenAI input");
-        return phase === "fetch" ? fail("OpenAI network failure", true) : fail("Invalid OpenAI Decisions response");
+        if (input.signal?.aborted) return fail("OpenAI request aborted", "cancelled");
+        if (phase === "input") {
+          return fail(error instanceof InvalidInput ? error.message : "Invalid or unreadable OpenAI input", "invalid_request");
+        }
+        return phase === "fetch" ? fail("OpenAI network failure", "transient", true) : fail("Invalid OpenAI Decisions response", "bad_response");
       }
     },
   };
