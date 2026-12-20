@@ -38,13 +38,14 @@
  * (shared with `_agy-image.ts` and `_agy-vision.ts`) so the flag-order and marker-collision fixes
  * exist exactly once.
  */
+import { dirname, resolve } from "node:path";
 import * as agyImage from "./_agy-image.ts";
 import * as agyVision from "./_agy-vision.ts";
 import { AGY_EFFORT_LEVELS, agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag, pushAgyOptionalStringFlag } from "./_agy-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "agy";
 
@@ -53,6 +54,8 @@ export const effortLevels = AGY_EFFORT_LEVELS;
 export const supportsReadOnly = true;
 /** Shown by `list_adapters` beside `readOnly`, so a caller knows what readOnly agy can still do. */
 export const readOnlyNote = "reads files by exact path only; no shell, writes, MCP or URL fetches";
+/** Native multimodal inputs agy can inspect via `read_file` (including under `readOnly: true`). */
+export const modalities = { image: true, pdf: true, audio: true, video: true } as const;
 
 /**
  * Permission rules denied under `readOnly` (agy 1.5.14, verified 2026-11-22).
@@ -99,13 +102,39 @@ export const AGY_READ_ONLY_NOTICE =
  */
 const RESULT_MARKER_RE = /^AGY_RESULT:\s*(DONE|FAILED)\s*$/gm;
 
+function formatMediaNote(mediaPaths: readonly string[]): string {
+  const lines = mediaPaths.map((p) => `- ${p}`).join("\n");
+  return (
+    "\n\nAttached media files (inspect natively via read_file using these exact absolute paths):\n" +
+    lines
+  );
+}
+
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
+  const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
+  const audio = resolveMediaPaths(name, opts.audio, opts.cwd, "audio") ?? [];
+  const video = resolveMediaPaths(name, opts.video, opts.cwd, "video") ?? [];
+  const mediaPaths = [...images, ...audio, ...video];
+
   const flags: string[] = [];
   pushAgyOptionalStringFlag(flags, opts, "model", "--model");
   pushAgyEffortFlag(flags, opts);
-  if (addDir !== undefined) flags.push("--add-dir", addDir);
+
+  const grantedDirs = new Set<string>();
+  if (addDir !== undefined) {
+    flags.push("--add-dir", addDir);
+    grantedDirs.add(resolve(addDir));
+  }
+  for (const mediaPath of mediaPaths) {
+    const parentDir = dirname(mediaPath);
+    const key = resolve(parentDir);
+    if (!grantedDirs.has(key)) {
+      grantedDirs.add(key);
+      flags.push("--add-dir", parentDir);
+    }
+  }
 
   // SECURITY / headless posture (verified against agy 1.5.14, 2026-11-22):
   //   - Default (writable): `--sandbox --dangerously-skip-permissions`.
@@ -125,7 +154,9 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const modeFlags = readOnly
     ? ["--sandbox", "--mode", "plan", "--settings", AGY_READ_ONLY_SETTINGS]
     : ["--sandbox", "--dangerously-skip-permissions"];
-  return buildAgyArgv([...modeFlags, ...flags], readOnly ? AGY_READ_ONLY_NOTICE + prompt : prompt);
+  const mediaNote = mediaPaths.length > 0 ? formatMediaNote(mediaPaths) : "";
+  const finalPrompt = (readOnly ? AGY_READ_ONLY_NOTICE + prompt : prompt) + mediaNote;
+  return buildAgyArgv([...modeFlags, ...flags], finalPrompt);
 }
 
 export function injectContract(prompt: string): string {
@@ -317,6 +348,7 @@ const _check: MultiAdapterModule = {
   effortLevels,
   supportsReadOnly,
   readOnlyNote,
+  modalities,
   envAllowlist,
   readModels,
   parseModels,

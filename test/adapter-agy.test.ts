@@ -8,6 +8,7 @@
  */
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_KIND } from "../src/adapters/types.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
@@ -408,4 +409,103 @@ test("auto-deny summary says shell commands are blocked for the command permissi
 test("narration stdout without permission wording keeps its tail; a quoting tail is replaced by a placeholder", () => {
   expect(agy.parseResult("just thinking aloud", "", 0).summary).toContain("stdout: just thinking aloud");
   expect(agy.parseResult("it needs permission to go on", "", 0).summary).toContain("stdout tail omitted");
+});
+
+// ── Native multimodal inputs (images / audio / video) ──────────────────────
+
+function addDirsIn(argv: readonly string[]): string[] {
+  const dirs: string[] = [];
+  for (let i = 0; i < argv.length - 1; i++) {
+    if (argv[i] === "--add-dir") dirs.push(argv[i + 1]!);
+  }
+  return dirs;
+}
+
+test("modalities declares image, pdf, audio, video and is exposed via discovery", () => {
+  expect(agy.modalities).toEqual({ image: true, pdf: true, audio: true, video: true });
+  const found = discoverAdapters(join(import.meta.dir, "..", "src", "adapters")).find((a) => a.name === "agy");
+  expect(found?.modalities).toEqual({ image: true, pdf: true, audio: true, video: true });
+});
+
+test("buildArgs grants unique parent dirs via repeatable --add-dir and appends read_file media note", () => {
+  const argv = agy.buildArgs("inspect these", {
+    cwd: "/work/repo",
+    images: ["assets/a.png", "assets/b.png", "/abs/one/c.pdf"],
+    audio: ["/abs/one/clip.mp3", "/abs/two/voice.wav"],
+    video: ["clips/demo.mp4"],
+  });
+
+  expect(addDirsIn(argv)).toEqual(["/work/repo/assets", "/abs/one", "/abs/two", "/work/repo/clips"]);
+  // --print and prompt remain strictly the final two argv elements.
+  expect(argv[argv.length - 2]).toBe("--print");
+  const finalPrompt = argv[argv.length - 1]!;
+  expect(finalPrompt.startsWith("inspect these")).toBe(true);
+  expect(finalPrompt).toContain("read_file");
+  for (const expectedPath of [
+    "/work/repo/assets/a.png",
+    "/work/repo/assets/b.png",
+    "/abs/one/c.pdf",
+    "/abs/one/clip.mp3",
+    "/abs/two/voice.wav",
+    "/work/repo/clips/demo.mp4",
+  ]) {
+    expect(finalPrompt).toContain(expectedPath);
+  }
+});
+
+test("buildArgs deduplicates media parent dirs against opts.addDir (exact, trailing slash, and relative)", () => {
+  const exact = agy.buildArgs("check", {
+    addDir: "/abs/shared",
+    images: ["/abs/shared/a.png", "/abs/other/b.png"],
+  });
+  expect(addDirsIn(exact)).toEqual(["/abs/shared", "/abs/other"]);
+
+  const trailingSlash = agy.buildArgs("check", {
+    addDir: "/abs/shared/",
+    images: ["/abs/shared/a.png"],
+  });
+  expect(addDirsIn(trailingSlash)).toEqual(["/abs/shared/"]);
+
+  const relativeMatch = agy.buildArgs("check", {
+    cwd: "/work/repo",
+    addDir: "media",
+    audio: ["media/track.mp3", "more/second.mp3"],
+  });
+  expect(addDirsIn(relativeMatch)).toEqual(["/work/repo/media", "/work/repo/more"]);
+});
+
+test("buildArgs leaves argv and prompt unchanged when media arrays are empty", () => {
+  const argv = agy.buildArgs("plain prompt", { images: [], audio: [], video: [] });
+  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "plain prompt"]);
+});
+
+test("buildArgs supports media inputs together with readOnly: true", () => {
+  const argv = agy.buildArgs("describe the screenshot and clip", {
+    readOnly: true,
+    addDir: "/abs/extra",
+    images: ["/abs/extra/screen.png"],
+    video: ["/abs/vids/demo.mp4"],
+  });
+
+  expect(argv).toContain("--mode");
+  expect(argv).toContain("plan");
+  expect(argv).toContain(agy.AGY_READ_ONLY_SETTINGS);
+  expect(argv).not.toContain("--dangerously-skip-permissions");
+  expect(addDirsIn(argv)).toEqual(["/abs/extra", "/abs/vids"]);
+  expect(argv[argv.length - 2]).toBe("--print");
+
+  const finalPrompt = argv[argv.length - 1]!;
+  expect(finalPrompt.startsWith(agy.AGY_READ_ONLY_NOTICE + "describe the screenshot and clip")).toBe(true);
+  expect(finalPrompt).toContain("read_file");
+  expect(finalPrompt).toContain("/abs/extra/screen.png");
+  expect(finalPrompt).toContain("/abs/vids/demo.mp4");
+});
+
+test("buildArgs validates opts.images, opts.audio, and opts.video via resolveMediaPaths", () => {
+  expect(() => agy.buildArgs("p", { images: "not-an-array" as unknown as string[] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { audio: 123 as unknown as string[] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { video: null as unknown as string[] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { cwd: "/tmp/work", images: ["../escape.png"] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { audio: ["-flag.mp3"] })).toThrow(TypeError);
+  expect(() => agy.buildArgs("p", { video: [join(homedir(), ".ssh", "id_rsa")] })).toThrow(TypeError);
 });
