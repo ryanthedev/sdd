@@ -92,7 +92,9 @@ export type GateInput = z.output<z.ZodObject<typeof inputShape>>;
 
 export async function runGate(
   rt: Runtime,
-  args: GateInput & {
+  args: Omit<GateInput, "panel"> & {
+    /** Internal callers can request all distinct healthy adapters. */
+    panel?: number | true;
     /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
     cachedOnly?: boolean;
     filterAdapter?: (adapter: Adapter) => boolean;
@@ -204,7 +206,7 @@ export async function runGate(
     preferredAdapter: args.adapter,
     profile: profileName,
     exclude: args.exclude,
-    panel: args.panel,
+    panel: args.panel === true ? observations.length : args.panel,
     recentCounts,
     model: args.model,
     kind: args.kind,

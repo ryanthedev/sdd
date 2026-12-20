@@ -8,14 +8,16 @@
  */
 import { z } from "zod";
 import { resolveWorkUnit } from "../adapters/types.ts";
+import { agyModelPinsEffort, applyExcludeFilter, EFFORT_LEVELS, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import type { DispatchOpts } from "../types.ts";
+import { runGate } from "./gate.ts";
 import { findAdapter, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolExtra, type ToolModule } from "./shared.ts";
 
 export const name = "ensemble";
 export const title = "Run a parallel multi-adapter review or second-opinion ensemble";
 export const description =
-  "Fans out a prompt across multiple named adapters in parallel (defaulting to readOnly: true), " +
+  "Fans out a prompt across named adapters or a healthy profile panel in parallel (defaulting to readOnly: true), " +
   "waits for all jobs up to timeoutMs (default 180s), extracts VERDICT lines, and returns a unified " +
   "comparison summary plus per-adapter jobIds, statuses, verdicts, summaries, and logPaths.";
 
@@ -24,7 +26,12 @@ export const inputShape = {
     .array(z.string().min(1))
     .min(2)
     .max(8)
+    .optional()
     .describe("Two or more adapter names to fan out across in parallel (e.g. ['claude', 'codex'])."),
+  profile: z.string().min(1).optional().describe(
+    "Route healthy reviewers using a task profile (e.g. review). Explicit adapters restrict candidates.",
+  ),
+  exclude: z.array(z.string().min(1)).optional().describe("Exclude by adapter name, adapter:model, or target key."),
   prompt: z.string().min(1).describe("The shared review or analysis prompt sent to every adapter."),
   cwd: z.string().optional().describe("Working directory for all jobs. Defaults to the server's cwd."),
   readOnly: z
@@ -32,9 +39,9 @@ export const inputShape = {
     .optional()
     .describe("Run adapters in native read-only mode (default: true). Set false only if write access is required."),
   effort: z
-    .enum(["low", "medium", "high", "xhigh", "max", "ultra"])
+    .enum(EFFORT_LEVELS)
     .optional()
-    .describe("Optional reasoning-effort level forwarded to adapters that support it."),
+    .describe("Default effort for reviewers without a calibrated effort or a tier-pinned agy model."),
   timeoutMs: z
     .number()
     .int()
@@ -64,12 +71,35 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input, extra?: ToolExtra) => {
-      const readOnly = args.readOnly ?? true;
+      let targets: ResolvedTargetOptions[];
+      if (args.profile) {
+        const decision = await runGate(rt, {
+          profile: args.profile,
+          candidates: args.adapters,
+          exclude: args.exclude,
+          panel: true,
+          cachedOnly: true,
+        });
+        if (!decision.allow || !decision.panel?.length) {
+          return err(`ensemble: ${decision.reason}`, { code: "ensemble_no_targets" });
+        }
+        targets = decision.panel;
+      } else {
+        if (!args.adapters || args.adapters.length < 2) {
+          return err("ensemble requires a profile or at least two adapters", { code: "ensemble_invalid_input" });
+        }
+        targets = applyExcludeFilter(args.adapters.map((adapter) => ({ adapter })), args.exclude);
+        if (!targets.length) {
+          return err("ensemble: no adapters remain after exclusions", { code: "ensemble_no_targets" });
+        }
+      }
+
       const waitMs = args.timeoutMs ?? DEFAULT_ENSEMBLE_WAIT_MS;
       const dispatched: Array<{ adapter: string; jobId: string }> = [];
       const dispatchErrors: Array<{ adapter: string; error: string }> = [];
 
-      for (const adapterName of args.adapters) {
+      for (const target of targets) {
+        const { adapter: adapterName, model, serviceTier } = target;
         const adapter = findAdapter(rt, adapterName);
         if (!adapter) {
           dispatchErrors.push({ adapter: adapterName, error: `unknown adapter "${adapterName}"` });
@@ -80,10 +110,13 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
           dispatchErrors.push({ adapter: adapterName, error: unit.error });
           continue;
         }
+        const effort = agyModelPinsEffort(adapterName, model) ? undefined : target.effort ?? args.effort;
         const opts: DispatchOpts = {
           ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-          ...(args.effort !== undefined ? { effort: args.effort } : {}),
-          readOnly,
+          ...(model !== undefined ? { model } : {}),
+          ...(effort !== undefined ? { effort } : {}),
+          ...(serviceTier !== undefined ? { serviceTier } : {}),
+          readOnly: args.readOnly ?? target.readOnly ?? true,
         };
         try {
           const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
