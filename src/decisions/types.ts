@@ -191,9 +191,41 @@ export interface DecisionUsage {
   unknownCalls?: number;
 }
 
+/**
+ * Stable failure category of a failed item:
+ *   - `auth`            missing / invalid / unauthorized API key
+ *   - `quota`           account or project quota exhausted (retrying soon won't help)
+ *   - `rate_limit`      throttled (HTTP 429 without a quota signal); retry with backoff
+ *   - `invalid_model`   the model id is not supported by the provider
+ *   - `invalid_request` the provider rejected the request (4xx) or an input could not be prepared
+ *   - `bad_response`    a 2xx reply that could not be read as answers
+ *   - `timeout`         the call timed out
+ *   - `cancelled`       the caller aborted
+ *   - `transient`       5xx or a network error; retry
+ */
+export type DecisionErrorCode =
+  | "auth"
+  | "quota"
+  | "rate_limit"
+  | "invalid_model"
+  | "invalid_request"
+  | "bad_response"
+  | "timeout"
+  | "cancelled"
+  | "transient";
+
 export type DecisionItemResult =
   | { id: string; ok: true; answers: Record<string, DecisionAnswer>; usage: DecisionUsage; seconds: number }
-  | { id: string; ok: false; error: string; retryable?: boolean; skipped?: boolean };
+  | {
+      id: string;
+      ok: false;
+      error: string;
+      errorCode?: DecisionErrorCode;
+      retryable?: boolean;
+      skipped?: boolean;
+      /** What the failed item may already have been billed (e.g. a 2xx with an unreadable body); absent = nothing billed. */
+      usage?: DecisionUsage;
+    };
 
 export interface DecisionSummary {
   items: number;
