@@ -669,7 +669,11 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
       },
       ledgerFile,
     );
-    return { ok: true, dryRun: true, provider: first.provider.name, model: first.model, estimate: est, budget: first.budget, skipped };
+    const outcome: DecisionBatchOutcome = { ok: true, dryRun: true, provider: first.provider.name, model: first.model, estimate: est, budget: first.budget, skipped };
+    if (outputPath !== undefined) {
+      writeArtifact(outputPath, outcome, { cwd: opts.cwd, allowOutside: opts.allowOutsidePaths === true, forbidden });
+    }
+    return outcome;
   }
 
   // ── Run. The primary's hold is opened in the same synchronous step as its ledger read.
