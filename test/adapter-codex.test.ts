@@ -481,3 +481,197 @@ test("codex.buildArgs loudly rejects non-empty opts.audio and opts.video on ever
 test("codex.buildArgs tolerates empty audio/video lists", () => {
   expect(codex.buildArgs("p", { audio: [], video: [] })).toEqual(codex.buildArgs("p", {}));
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Stateful sessions: supportsSessions, --json, codex exec resume, JSONL parsing.
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("codex exports supportsSessions = true and discovery threads it through", () => {
+  expect(codex.supportsSessions).toBe(true);
+  const adapters = discoverAdapters(join(import.meta.dir, "..", "src", "adapters"));
+  const found = adapters.find((a) => a.name === "codex");
+  expect(found?.supportsSessions).toBe(true);
+});
+
+test("buildCodexArgv emits --json before -i and --sandbox with prompt last", () => {
+  expect(buildCodexArgv("PROMPT", { model: "o3", json: true, images: ["/a.png"] })).toEqual([
+    "codex",
+    "exec",
+    "-m",
+    "o3",
+    "--json",
+    "-i",
+    "/a.png",
+    "--sandbox",
+    "workspace-write",
+    "PROMPT",
+  ]);
+});
+
+test("buildCodexArgv with resumeSessionId uses codex exec resume and -c sandbox_mode with prompt strictly last", () => {
+  expect(
+    buildCodexArgv("continue work", {
+      model: "o3",
+      configOverrides: { model_reasoning_effort: "high" },
+      json: true,
+      resumeSessionId: "0194f3a1-0000-7000-8000-000000000001",
+    }),
+  ).toEqual([
+    "codex",
+    "exec",
+    "resume",
+    "-m",
+    "o3",
+    "-c",
+    "model_reasoning_effort=high",
+    "--json",
+    "-c",
+    "sandbox_mode=workspace-write",
+    "0194f3a1-0000-7000-8000-000000000001",
+    "continue work",
+  ]);
+
+  const ro = buildCodexArgv("inspect", {
+    readOnly: true,
+    json: true,
+    resumeSessionId: "sess-ro",
+  });
+  expect(ro).toEqual([
+    "codex",
+    "exec",
+    "resume",
+    "--json",
+    "-c",
+    "sandbox_mode=read-only",
+    "sess-ro",
+    "inspect",
+  ]);
+  expect(ro).not.toContain("--sandbox");
+  expect(ro).not.toContain("-s");
+  expect(ro).not.toContain("danger-full-access");
+  expect(ro.at(-1)).toBe("inspect");
+});
+
+test("buildCodexArgv skips empty-string resumeSessionId", () => {
+  expect(buildCodexArgv("p", { resumeSessionId: "" })).toEqual(buildCodexArgv("p"));
+});
+
+test("codex.buildArgs enables --json when opts.stateful is true and leaves stateless unchanged", () => {
+  const stateful = codex.buildArgs("review", { stateful: true, model: "o3" });
+  expect(stateful).toEqual(["codex", "exec", "-m", "o3", "--json", "--sandbox", "workspace-write", "review"]);
+  expect(stateful).not.toContain("danger-full-access");
+  expect(stateful.at(-1)).toBe("review");
+
+  const stateless = codex.buildArgs("review", { stateful: false, model: "o3" });
+  expect(stateless).not.toContain("--json");
+});
+
+test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json and sandbox_mode", () => {
+  const argv = codex.buildArgs("follow up", {
+    resumeSessionId: "0194f3a1-1234-7000-8000-abcdef012345",
+    model: "o3",
+    effort: "medium",
+    readOnly: true,
+  });
+  expect(argv).toEqual([
+    "codex",
+    "exec",
+    "resume",
+    "-m",
+    "o3",
+    "-c",
+    "model_reasoning_effort=medium",
+    "--json",
+    "-c",
+    "sandbox_mode=read-only",
+    "0194f3a1-1234-7000-8000-abcdef012345",
+    "follow up",
+  ]);
+  expect(argv).not.toContain("danger-full-access");
+  expect(argv.at(-1)).toBe("follow up");
+});
+
+test("codex.buildArgs rejects invalid opts.resumeSessionId (leading '-', control chars, empty, non-string)", () => {
+  for (const bad of ["-last", "--last", "-", "abc\ndef", "abc\rdef", "abc\tdef", "abc\0def", "abc\x7fdef", ""]) {
+    expect(() => codex.buildArgs("p", { resumeSessionId: bad })).toThrow(TypeError);
+  }
+  expect(() => codex.buildArgs("p", { resumeSessionId: 42 as unknown as string })).toThrow(TypeError);
+});
+
+test("parseResult parses codex JSONL stdout, extracts vendorSessionId, and validates last agent_message", () => {
+  const stdout = [
+    JSON.stringify({ type: "thread.started", thread_id: "0194f3a1-thread-1" }),
+    JSON.stringify({ type: "turn.started" }),
+    JSON.stringify({ type: "item.completed", item: { id: "i0", type: "reasoning", text: "checking diff" } }),
+    JSON.stringify({ type: "item.completed", item: { id: "i1", type: "agent_message", text: "Let me look closer..." } }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { id: "i2", type: "agent_message", text: "All good.\nVERDICT: approve\n## Findings\nNone." },
+    }),
+    JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }),
+  ].join("\n");
+
+  const result = codex.parseResult(stdout, "stderr noise", 0);
+  expect(result.status).toBe("done");
+  expect(result.vendorSessionId).toBe("0194f3a1-thread-1");
+  expect(result.summary).toBe("All good.\nVERDICT: approve\n## Findings\nNone.");
+  expect(result.raw).toBe(stdout);
+  expect(result.summary).not.toContain("stderr noise");
+});
+
+test("parseResult validates the contract on the LAST agent_message, failing if last lacks markers", () => {
+  const stdout = [
+    JSON.stringify({ type: "thread.started", thread_id: "thread-2" }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { id: "i1", type: "agent_message", text: "VERDICT: approve\n## Findings\nNone." },
+    }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { id: "i2", type: "agent_message", text: "Actually, wait — I forgot to finish." },
+    }),
+  ].join("\n");
+
+  const result = codex.parseResult(stdout, "", 0);
+  expect(result.status).toBe("failed");
+  expect(result.vendorSessionId).toBe("thread-2");
+  expect(result.summary).toContain("missing");
+  expect(result.raw).toBe(stdout);
+});
+
+test("parseResult fails JSONL with thread.started but no agent_message and preserves vendorSessionId", () => {
+  const stdout = [
+    JSON.stringify({ type: "thread.started", thread_id: "thread-empty" }),
+    JSON.stringify({ type: "turn.completed" }),
+  ].join("\n");
+
+  const result = codex.parseResult(stdout, "", 0);
+  expect(result.status).toBe("failed");
+  expect(result.vendorSessionId).toBe("thread-empty");
+  expect(result.summary).toContain("missing");
+});
+
+test("parseResult preserves vendorSessionId on non-zero exit when JSONL emitted thread.started", () => {
+  const stdout = JSON.stringify({ type: "thread.started", thread_id: "thread-err" });
+  const result = codex.parseResult(stdout, "error: rate limited", 1);
+  expect(result.status).toBe("failed");
+  expect(result.vendorSessionId).toBe("thread-err");
+  expect(result.summary).toContain("rate limited");
+  expect(result.raw).toBe(stdout);
+});
+
+test("parseResult keeps plain-text stateless parsing unchanged even when prose quotes JSONL", () => {
+  const stdout = [
+    "Reviewed the JSONL parser. Example event:",
+    JSON.stringify({ type: "thread.started", thread_id: "fake-quoted-id" }),
+    "VERDICT: approve",
+    "## Findings",
+    "None.",
+  ].join("\n");
+
+  const result = codex.parseResult(stdout, "", 0);
+  expect(result.status).toBe("done");
+  expect(result.vendorSessionId).toBeUndefined();
+  expect(result.summary).toBe(stdout.trim());
+  expect(result.raw).toBe(stdout);
+});

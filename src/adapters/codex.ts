@@ -53,6 +53,7 @@ const EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 const SERVICE_TIERS: ReadonlySet<string> = new Set(["fast", "flex", "priority"]);
 
 export const supportsReadOnly = true;
+export const supportsSessions = true;
 
 const CONTRACT_SUFFIX =
   '\n\nWhen you are done, end your final answer with a line starting exactly with "VERDICT:" followed by a ' +
@@ -133,7 +134,35 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
   }
   if (Object.keys(overrides).length > 0) cfg.configOverrides = overrides;
 
+  if (opts.resumeSessionId !== undefined) {
+    cfg.resumeSessionId = validateResumeSessionId(opts.resumeSessionId);
+    cfg.json = true;
+  } else if (opts.stateful === true) {
+    cfg.json = true;
+  }
+
   return cfg;
+}
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateResumeSessionId(raw: unknown): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new TypeError(`codex: opts.resumeSessionId must be a non-empty string if provided, got ${typeof raw}`);
+  }
+  if (raw.startsWith("-")) {
+    throw new TypeError(`codex: opts.resumeSessionId must not start with '-' (option-injection risk), got: ${raw.slice(0, 80)}`);
+  }
+  if (hasControlChar(raw)) {
+    throw new TypeError("codex: opts.resumeSessionId must not contain control characters");
+  }
+  return raw;
 }
 
 /**
@@ -261,20 +290,70 @@ function codexFailureSummary(stderr: string, exitCode: number): string {
   return tail ? `codex exited ${exitCode}: ${tail}` : `codex exited ${exitCode}`;
 }
 
+/**
+ * Parse codex `--json` JSONL stdout. Returns null unless every non-empty line
+ * is a JSON object with a string `type` and at least one codex session/message
+ * event (`thread.started` or `item.completed` with `item.type === "agent_message"`)
+ * is present, so plain-text stateless output is never misclassified.
+ */
+function parseCodexJsonl(stdout: string): { vendorSessionId?: string; lastAgentMessage?: string } | null {
+  let matched = false;
+  let vendorSessionId: string | undefined;
+  let lastAgentMessage: string | undefined;
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (!line.startsWith("{")) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    const rec = asRecord(parsed);
+    if (!rec) return null;
+    const type = asString(rec.type);
+    if (!type) return null;
+
+    if (type === "thread.started") {
+      const tid = asString(rec.thread_id);
+      if (tid) {
+        vendorSessionId = tid;
+        matched = true;
+      }
+    } else if (type === "item.completed") {
+      const item = asRecord(rec.item);
+      if (item && asString(item.type) === "agent_message" && typeof item.text === "string") {
+        lastAgentMessage = item.text;
+        matched = true;
+      }
+    }
+  }
+
+  return matched ? { vendorSessionId, lastAgentMessage } : null;
+}
+
 /** Extract + validate the contract markers from stdout; `raw` is always stdout-only (see header). */
 export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+  const jsonl = parseCodexJsonl(stdout);
+  const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
+
   if (exitCode !== 0) {
-    return { status: "failed", summary: codexFailureSummary(stderr, exitCode), artifacts: [], raw: stdout };
+    return { status: "failed", summary: codexFailureSummary(stderr, exitCode), artifacts: [], raw: stdout, ...session };
   }
-  if (!VERDICT_RE.test(stdout) || !FINDINGS_RE.test(stdout)) {
+
+  const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
+  if (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text)) {
     return {
       status: "failed",
       summary: "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
       artifacts: [],
       raw: stdout,
+      ...session,
     };
   }
-  return { status: "done", summary: stdout.trim(), artifacts: [], raw: stdout };
+  return { status: "done", summary: text.trim(), artifacts: [], raw: stdout, ...session };
 }
 
 /**
@@ -581,6 +660,7 @@ const _check: MultiAdapterModule = {
   defaultKind,
   effortLevels,
   supportsReadOnly,
+  supportsSessions,
   envAllowlist,
   modalities,
   readLimits,

@@ -43,24 +43,35 @@ export interface CodexArgvConfig {
   readOnly?: boolean;
   /** Emit `--skip-git-repo-check`. Set only by the caller that has decided the cwd is disposable. */
   skipGitRepoCheck?: boolean;
+  /** Emit `--json` so codex streams JSONL events (including `thread.started` / `agent_message`) to stdout. */
+  json?: boolean;
   /**
    * Input image paths, one `-i <path>` pair each, in order. Emitted after every
-   * other flag but still BEFORE `--sandbox` and the prompt: `-i` is variadic in
-   * codex (`-i <FILE>...`), so a path list placed last would swallow the prompt.
+   * other flag but still BEFORE `--sandbox` (or `-c sandbox_mode=...`) and the
+   * prompt: `-i` is variadic in codex (`-i <FILE>...`), so a path list placed
+   * last would swallow the prompt.
    */
   images?: readonly string[];
+  /**
+   * Existing codex session/thread id to resume via `codex exec resume`. Empty
+   * string = omit (fresh `codex exec`). Callers must validate (no leading `-`,
+   * no control chars) before setting this field.
+   */
+  resumeSessionId?: string;
 }
 
 /**
  * Assemble `codex exec` argv: `["codex","exec", ...flags, "--sandbox",
- * <sandbox>, prompt]`. Flag order is fixed (`-m`, `-p`, `-c`..., `--add-dir`,
- * `--skip-git-repo-check`, `-i`...)
- * and the prompt is always the LAST element — a flag placed after the prompt
- * would be silently absorbed as prompt text (codex still exits 0), so the
- * ordering is encoded structurally here rather than left to callers.
+ * <sandbox>, prompt]`, or `["codex","exec","resume", ...flags, "-c",
+ * "sandbox_mode=<sandbox>", resumeSessionId, prompt]` when resuming a session
+ * (`codex exec resume` accepts `-c sandbox_mode=...` rather than `--sandbox`).
+ * Flag order is fixed (`-m`, `-p`, `-c`..., `--add-dir`, `--skip-git-repo-check`,
+ * `--json`, `-i`...) and the prompt is always the LAST element — a flag placed
+ * after the prompt would be silently absorbed as prompt text (codex still exits
+ * 0), so the ordering is encoded structurally here rather than left to callers.
  *
  * SECURITY: the sandbox is ONLY ever `"read-only"` or `"workspace-write"`;
- * `danger-full-access` is structurally unreachable.
+ * `danger-full-access` is structurally unreachable on both `exec` and `exec resume`.
  */
 export function buildCodexArgv(prompt: string, cfg: CodexArgvConfig = {}): string[] {
   const flags: string[] = [];
@@ -69,7 +80,11 @@ export function buildCodexArgv(prompt: string, cfg: CodexArgvConfig = {}): strin
   for (const [key, value] of Object.entries(cfg.configOverrides ?? {})) flags.push("-c", `${key}=${value}`);
   if (cfg.addDir) flags.push("--add-dir", cfg.addDir);
   if (cfg.skipGitRepoCheck) flags.push("--skip-git-repo-check");
+  if (cfg.json) flags.push("--json");
   for (const image of cfg.images ?? []) flags.push("-i", image);
   const sandbox = cfg.readOnly ? "read-only" : "workspace-write";
+  if (cfg.resumeSessionId) {
+    return ["codex", "exec", "resume", ...flags, "-c", `sandbox_mode=${sandbox}`, cfg.resumeSessionId, prompt];
+  }
   return ["codex", "exec", ...flags, "--sandbox", sandbox, prompt];
 }
