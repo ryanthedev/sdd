@@ -96,7 +96,7 @@ describe("identity", () => {
     expect(p.defaultModel).toBe("gemini-decision-2");
     expect([...p.models]).toEqual(["gemini-decision-2"]);
     expect(p.pricing).toEqual({ "gemini-decision-2": { inputPerMTokUsd: 0.1, outputPerMTokUsd: 0 } });
-    expect(p.modalities).toEqual({ image: true, audio: true, video: true, pdf: true });
+    expect(p.modalities).toEqual({ image: true, audio: true, video: true, pdf: true, json: true });
     expect(p.maxQuestionsPerRequest).toBe(1000);
     expect(p.isConfigured()).toBe(true);
   });
@@ -169,6 +169,13 @@ describe("request mapping", () => {
     const s = stubFetch(() => json(200, { answers: { q: { noul: 0.1 } }, usage: { total_input_tokens: 10 } }));
     await provider(s.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: [{ id: "q", type: "boolean", instructions: "?" }], item: TEXT_ITEM });
     expect(s.calls[0]?.body.questions).toEqual({ q: { type: "noul", instructions: "?" } });
+  });
+
+  test("serializes JSON parts as Gemini text", async () => {
+    const s = stubFetch(() => json(200, GOOD_REPLY));
+    const item: DecisionItem = { id: "j", parts: [{ type: "json", data: { tags: ["cat"], active: true } }] };
+    succeeded(await provider(s.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item }));
+    expect(s.calls[0]?.body.input).toEqual([{ type: "text", text: '{"tags":["cat"],"active":true}' }]);
   });
 
   test("maps every modality: text, image+resolution, audio, video, pdf→document; path inlined, data and uri passed", async () => {

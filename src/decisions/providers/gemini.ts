@@ -291,8 +291,8 @@ function toWireBlocks(parts: DecisionPart[], readFile: (path: string) => Uint8Ar
   const out: WireBlock[] = [];
   let inlineBytes = 0;
   for (const p of parts) {
-    if (p.type === "text") {
-      out.push({ type: "text", text: p.text });
+    if (p.type === "text" || p.type === "json") {
+      out.push({ type: "text", text: p.type === "json" ? JSON.stringify(p.data) : p.text });
       continue;
     }
     const block: WireBlock = { type: wireMediaType(p) };
@@ -575,7 +575,7 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
     name: GEMINI_DECISIONS_PROVIDER,
     defaultModel: GEMINI_DECISION_MODEL,
     models: GEMINI_DECISION_MODELS,
-    modalities: { image: true, audio: true, video: true, pdf: true },
+    modalities: { image: true, audio: true, video: true, pdf: true, json: true },
     pricing: GEMINI_DECISION_PRICING,
     supportsCaching: false,
     maxQuestionsPerRequest: GEMINI_MAX_QUESTIONS_PER_REQUEST,
