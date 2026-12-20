@@ -18,8 +18,8 @@ export const name = "list_adapters";
 export const title = "List discovered adapters";
 export const description =
   "Lists every adapter discovered under the adapters directory with binaryPresent (whether the CLI is on PATH), " +
-  "kinds (when a harness supports more than one), supported effortLevels, supportsReadOnly, supportsModels " +
-  "(call list_models to see live model ids), and input modalities (image/pdf/audio/video) when declared. Call this before dispatch to see what's available.";
+  "kinds (when a harness supports more than one), supported effortLevels, supportsReadOnly, supportsModels, supportsSessions " +
+  "(call list_models to see live model ids), supportsSessions (resumable sessions), and input modalities (image/pdf/audio/video) when declared. Call this before dispatch to see what's available.";
 
 export const inputShape = {};
 
@@ -41,6 +41,7 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
         supportsModels: hasModelDiscovery(a),
         ...(a.modalities !== undefined ? { modalities: { ...a.modalities } } : {}),
+        ...(a.supportsSessions !== undefined ? { supportsSessions: a.supportsSessions } : {}),
       }));
       // Only mention extras that are non-trivial so single-purpose adapters stay
       // concise. Keep the `<name> — binary <present|MISSING> on PATH` prefix intact.
@@ -52,6 +53,7 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         if (a.supportsModels) extras.push("models");
         const media = MODALITY_KEYS.filter((m) => a.modalities?.[m] === true);
         if (media.length > 0) extras.push(`modalities: ${media.join(", ")}`);
+        if (a.supportsSessions === true) extras.push("sessions");
         const suffix = extras.length > 0 ? ` — ${extras.join(" · ")}` : "";
         return `${a.name} — binary ${a.binaryPresent ? "present" : "MISSING"} on PATH${suffix}`;
       });

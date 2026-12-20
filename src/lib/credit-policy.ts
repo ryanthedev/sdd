@@ -63,6 +63,11 @@ export interface CodexPacingConfig {
   weeklyHardStop: number;
 }
 
+export interface AgyPacingConfig {
+  window5hHardStop: number;
+  weeklyHardStop: number;
+}
+
 export interface ShiftPolicyConfig {
   burstFrac: number;
   weeklyFrac: number;
@@ -81,6 +86,7 @@ export interface RouterConfig {
     windowSeconds: number;
     claude: ClaudePacingConfig;
     codex: CodexPacingConfig;
+    agy: AgyPacingConfig;
     shift: ShiftPolicyConfig;
   };
   routeOrder: Record<TaskKind, string[]>;
@@ -185,6 +191,10 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
       window5hHardStop: 95,
       weeklyHardStop: 90,
     },
+    agy: {
+      window5hHardStop: 95,
+      weeklyHardStop: 90,
+    },
     shift: {
       burstFrac: 0.7,
       weeklyFrac: 0.7,
@@ -237,6 +247,7 @@ export function mergeRouterConfig(raw: unknown): RouterConfig {
       windowSeconds: DEFAULT_ROUTER_CONFIG.pacing.windowSeconds,
       claude: { ...DEFAULT_ROUTER_CONFIG.pacing.claude },
       codex: { ...DEFAULT_ROUTER_CONFIG.pacing.codex },
+      agy: { ...DEFAULT_ROUTER_CONFIG.pacing.agy },
       shift: { ...DEFAULT_ROUTER_CONFIG.pacing.shift },
     },
     routeOrder: {
@@ -290,6 +301,13 @@ export function mergeRouterConfig(raw: unknown): RouterConfig {
       base.pacing.codex = {
         window5hHardStop: finitePos(cx.window5hHardStop, base.pacing.codex.window5hHardStop),
         weeklyHardStop: finitePos(cx.weeklyHardStop, base.pacing.codex.weeklyHardStop),
+      };
+    }
+    if (typeof p.agy === "object" && p.agy !== null) {
+      const ag = p.agy as Record<string, unknown>;
+      base.pacing.agy = {
+        window5hHardStop: finitePos(ag.window5hHardStop, base.pacing.agy.window5hHardStop),
+        weeklyHardStop: finitePos(ag.weeklyHardStop, base.pacing.agy.weeklyHardStop),
       };
     }
     if (typeof p.shift === "object" && p.shift !== null) {
@@ -660,6 +678,19 @@ function selectCodexWindows(windows: readonly UsageWindow[], model?: string): Us
 }
 
 /**
+ * Select the agy quota pool relevant to the requested model. agy meters Gemini
+ * models and third-party models (Claude, GPT) in separate pools, so a drained
+ * third-party pool must not block Gemini work and vice versa. Unspecified
+ * models default to agy's native Gemini pool.
+ */
+function selectAgyWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
+  const norm = model?.toLowerCase() ?? "";
+  const thirdParty = norm.startsWith("claude-") || norm.startsWith("gpt-");
+  const names = thirdParty ? ["third-party-5h", "third-party-weekly"] : ["gemini-5h", "gemini-weekly"];
+  return windows.filter((w) => names.includes(w.name) && Number.isFinite(w.usedPercent));
+}
+
+/**
  * Pure single-adapter health & headroom evaluation.
  */
 export function evaluateCandidate(
@@ -921,6 +952,55 @@ export function evaluateCandidate(
       headroomPct,
       reason: summary ? `${tight ? "tight" : "ok"} (${summary})` : "ok",
     };
+  }
+
+  // agy quota pools (gemini-* vs third-party-*), selected by requested model
+  if (obs.adapter === "agy") {
+    if (obs.limitsError) {
+      return {
+        adapter: "agy",
+        tier,
+        healthy: true,
+        tight: false,
+        limitsUnavailable: true,
+        status: "RUN",
+        headroomPct: null,
+        reason: `limits unavailable (${obs.limitsError})`,
+      };
+    }
+    const relevantWindows = obs.snapshot ? selectAgyWindows(obs.snapshot.windows, opts.model) : [];
+    if (relevantWindows.length > 0) {
+      const maxUsed = Math.max(...relevantWindows.map((w) => w.usedPercent));
+      const headroomPct = Math.max(0, Math.round(100 - maxUsed));
+      const stopReasons: string[] = [];
+      for (const w of relevantWindows) {
+        const limit = w.name.endsWith("-5h") ? config.pacing.agy.window5hHardStop : config.pacing.agy.weeklyHardStop;
+        if (w.usedPercent >= limit) stopReasons.push(`${w.name} ${w.usedPercent}% >= ${limit}%`);
+      }
+      if (stopReasons.length > 0) {
+        return {
+          adapter: "agy",
+          tier,
+          healthy: false,
+          tight: true,
+          status: "STOP",
+          headroomPct,
+          reason: `agy halted: ${stopReasons.join("; ")}`,
+        };
+      }
+      const tight = maxUsed >= config.pacing.shift.targetMaxPct;
+      const summary = relevantWindows.map((w) => `${w.name} ${w.usedPercent}%`).join(", ");
+      return {
+        adapter: "agy",
+        tier,
+        healthy: true,
+        tight,
+        status: tight ? "TIGHT" : "RUN",
+        headroomPct,
+        reason: `${tight ? "tight" : "ok"} (${summary})`,
+      };
+    }
+    // No cached snapshot or no relevant windows: fall through to the unmeasured path.
   }
 
   // Metered budget-tracked adapters (e.g. gemini decision & vision pools): fail closed on unreadable ledger or $0 cap

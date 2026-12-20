@@ -145,6 +145,7 @@ The file is strict JSON; the comments below are annotations only. Every key is o
     "windowSeconds": 86400,                    // rolling window for quota samples and recent route counts
     "claude": { "weeklyHardStop": 90, "dailyBurst": 20, "fableHardStop": 75, "fableDailyBurst": 10 },
     "codex": { "window5hHardStop": 95, "weeklyHardStop": 90 },
+    "agy": { "window5hHardStop": 95, "weeklyHardStop": 90 },  // gemini-* pool; claude-*/gpt-* models use third-party-*
     "shift": { "burstFrac": 0.7, "weeklyFrac": 0.7, "targetMaxPct": 80 }
   },
   "routingMode": "auto",                       // "auto" | "priority" | "weighted"

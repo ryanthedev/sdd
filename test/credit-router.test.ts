@@ -829,3 +829,129 @@ describe("task profiles, weights, exclude, panel, and route history in the gate"
     expect(formatGateDecision(d)).toContain("profile fast");
   });
 });
+
+describe("agy numeric quota evaluation", () => {
+  const nowMs = 1_700_100_000_000;
+  function agySnap(windows: Record<string, number>) {
+    return {
+      adapter: "agy",
+      fetchedAt: nowMs,
+      plan: null,
+      windows: Object.entries(windows).map(([name, usedPercent]) => ({
+        name,
+        usedPercent,
+        windowMinutes: name.endsWith("-5h") ? 300 : 10080,
+        resetsAt: null,
+      })),
+      credits: null,
+      limitReached: null,
+      individualLimit: null,
+      spendControlReached: null,
+      resetCredits: null,
+    };
+  }
+  const evalAgy = (windows: Record<string, number> | null, model?: string, extra: object = {}) =>
+    evaluateCandidate(
+      { adapter: "agy", binaryPresent: true, snapshot: windows ? agySnap(windows) : undefined, ...extra },
+      [],
+      DEFAULT_ROUTER_CONFIG,
+      nowMs,
+      model ? { model } : {},
+    );
+
+  test("default config exposes agy hard stops and router.json can override them", () => {
+    expect(DEFAULT_ROUTER_CONFIG.pacing.agy).toEqual({ window5hHardStop: 95, weeklyHardStop: 90 });
+    const cfg = mergeRouterConfig({ pacing: { agy: { weeklyHardStop: 50 } } });
+    expect(cfg.pacing.agy).toEqual({ window5hHardStop: 95, weeklyHardStop: 50 });
+    expect(cfg.pacing.codex).toEqual(DEFAULT_ROUTER_CONFIG.pacing.codex);
+    const ev = evaluateCandidate({ adapter: "agy", binaryPresent: true, snapshot: agySnap({ "gemini-weekly": 60, "gemini-5h": 10 }) }, [], cfg, nowMs);
+    expect(ev.status).toBe("STOP");
+  });
+
+  test("unspecified and Gemini models read the gemini pool; headroom = round(100 - maxUsed)", () => {
+    const w = { "gemini-weekly": 12.4, "gemini-5h": 30.6, "third-party-weekly": 99, "third-party-5h": 99 };
+    for (const model of [undefined, "gemini-3-pro", "gemini-helium-low"]) {
+      const ev = evalAgy(w, model);
+      expect(ev.status).toBe("RUN");
+      expect(ev.healthy).toBe(true);
+      expect(ev.tight).toBe(false);
+      expect(ev.headroomPct).toBe(69);
+      expect(ev.reason).toContain("gemini-5h");
+    }
+  });
+
+  test("claude-/gpt- models read the third-party pool", () => {
+    const w = { "gemini-weekly": 99, "gemini-5h": 99, "third-party-weekly": 20, "third-party-5h": 5 };
+    for (const model of ["claude-sonnet-4", "gpt-5"]) {
+      const ev = evalAgy(w, model);
+      expect(ev.status).toBe("RUN");
+      expect(ev.headroomPct).toBe(80);
+      expect(ev.reason).toContain("third-party-weekly");
+    }
+    expect(evalAgy(w).status).toBe("STOP");
+  });
+
+  test("STOP at >= hard stop per window length, TIGHT at >= shift.targetMaxPct", () => {
+    expect(evalAgy({ "gemini-weekly": 90, "gemini-5h": 0 }).status).toBe("STOP");
+    expect(evalAgy({ "gemini-weekly": 89, "gemini-5h": 0 }).status).toBe("TIGHT");
+    expect(evalAgy({ "gemini-weekly": 0, "gemini-5h": 95 }).status).toBe("STOP");
+    const fiveHourTight = evalAgy({ "gemini-weekly": 0, "gemini-5h": 94 });
+    expect(fiveHourTight.status).toBe("TIGHT");
+    expect(fiveHourTight.healthy).toBe(true);
+    expect(fiveHourTight.headroomPct).toBe(6);
+    expect(evalAgy({ "gemini-weekly": 80, "gemini-5h": 0 }).status).toBe("TIGHT");
+    const below = evalAgy({ "gemini-weekly": 79, "gemini-5h": 0 });
+    expect(below.status).toBe("RUN");
+    expect(below.tight).toBe(false);
+    const stop = evalAgy({ "third-party-weekly": 100, "third-party-5h": 100 }, "claude-opus");
+    expect(stop.healthy).toBe(false);
+    expect(stop.headroomPct).toBe(0);
+    expect(stop.reason).toContain("agy halted");
+  });
+
+  test("falls back to healthy/unmeasured without a snapshot or relevant windows", () => {
+    for (const ev of [evalAgy(null), evalAgy({}), evalAgy({ "third-party-weekly": 99 }), evalAgy({ "gemini-weekly": 99 }, "claude-x")]) {
+      expect(ev.status).toBe("RUN");
+      expect(ev.healthy).toBe(true);
+      expect(ev.headroomPct).toBeNull();
+      expect(ev.limitsUnavailable).toBeUndefined();
+    }
+    const err = evalAgy(null, undefined, { limitsError: "agy usage timed out" });
+    expect(err.status).toBe("RUN");
+    expect(err.limitsUnavailable).toBe(true);
+    expect(err.headroomPct).toBeNull();
+  });
+
+  test("active cooldown still wins over a healthy snapshot and over no snapshot", () => {
+    const cooldown = { untilMs: nowMs + 30 * 60_000, reason: "QUOTA_EXHAUSTED" };
+    for (const w of [null, { "gemini-weekly": 1, "gemini-5h": 1 }]) {
+      const ev = evalAgy(w, undefined, { cooldown });
+      expect(ev.status).toBe("COOLDOWN");
+      expect(ev.healthy).toBe(false);
+    }
+  });
+
+  test("gate shifts away from a STOPped agy pool but keeps agy for the other pool", () => {
+    const snapshot = agySnap({ "gemini-weekly": 95, "gemini-5h": 10, "third-party-weekly": 5, "third-party-5h": 5 });
+    const gemini = evaluateGate({
+      preferredAdapter: "agy",
+      observations: [{ adapter: "agy", binaryPresent: true, snapshot }, { adapter: "codex", binaryPresent: true }],
+      samples: [],
+      config: DEFAULT_ROUTER_CONFIG,
+      nowMs,
+    });
+    expect(gemini.decision).toBe("STOP");
+    expect(gemini.recommendedAdapter).toBe("codex");
+    expect(gemini.candidates.find((c) => c.adapter === "agy")?.status).toBe("STOP");
+    const thirdParty = evaluateGate({
+      preferredAdapter: "agy",
+      model: "claude-sonnet-4",
+      observations: [{ adapter: "agy", binaryPresent: true, snapshot }, { adapter: "codex", binaryPresent: true }],
+      samples: [],
+      config: DEFAULT_ROUTER_CONFIG,
+      nowMs,
+    });
+    expect(thirdParty.adapter).toBe("agy");
+    expect(thirdParty.decision).toBe("RUN");
+  });
+});

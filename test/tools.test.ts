@@ -513,3 +513,34 @@ test("test_DW_1_13_list_adapters_renders_readOnly_note_for_agy_and_plain_readOnl
   const agyEntry = (structured(res).adapters as { name: string; readOnlyNote?: string }[]).find((a) => a.name === "agy");
   expect(agyEntry!.readOnlyNote).toContain("exact path");
 });
+
+test("list_adapters reports supportsSessions and renders 'sessions' only when true", async () => {
+  const dir = freshDir("sdd-tools-adapters-");
+  const body = `export function buildArgs(){return ["x"]} export function injectContract(p){return p} export function parseResult(o,e,c){return {status:"done",summary:o,artifacts:[],raw:o}}`;
+  writeAdapterFile(dir, "withsess.ts", `export const name = "withsess"; export const supportsSessions = true; ${body}`);
+  writeAdapterFile(dir, "nosess.ts", `export const name = "nosess"; export const supportsSessions = false; ${body}`);
+  writeAdapterFile(dir, "plain.ts", `export const name = "plain"; ${body}`);
+  const rt = newRuntime(dir);
+  const res = await createListAdaptersTool(rt).handler({});
+  const adapters = structured(res).adapters as { name: string; supportsSessions?: boolean }[];
+  expect(adapters.find((a) => a.name === "withsess")!.supportsSessions).toBe(true);
+  expect(adapters.find((a) => a.name === "nosess")!.supportsSessions).toBe(false);
+  expect("supportsSessions" in adapters.find((a) => a.name === "plain")!).toBe(false);
+  const text = res.content[0]!.text;
+  const lineFor = (n: string) => text.split("\n").find((l) => l.startsWith(`${n} — `))!;
+  expect(lineFor("withsess")).toMatch(/^withsess — binary (present|MISSING) on PATH — .*\bsessions\b/);
+  expect(lineFor("nosess")).not.toContain("sessions");
+  expect(lineFor("plain")).not.toContain("sessions");
+});
+
+test("list_adapters marks the real claude/codex/agy adapters as session-capable", async () => {
+  const rt = createRuntime({ jobStoreOptions: { logDir: freshDir("sdd-tools-logs-") } });
+  runtimes.push(rt);
+  const res = await createListAdaptersTool(rt).handler({});
+  const adapters = structured(res).adapters as { name: string; supportsSessions?: boolean }[];
+  const text = res.content[0]!.text;
+  for (const n of ["claude", "codex", "agy"]) {
+    expect(adapters.find((a) => a.name === n)!.supportsSessions).toBe(true);
+    expect(text.split("\n").find((l) => l.startsWith(`${n} — `))).toContain("sessions");
+  }
+});
