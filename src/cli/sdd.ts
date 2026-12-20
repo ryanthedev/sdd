@@ -10,7 +10,42 @@
  *   sdd gate [adapter] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd route [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
+ *   sdd daemon start|stop|status|install|uninstall [--json]
+ *   sdd session turn <sessionId> <prompt> [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+ *   sdd session status <sessionId> [--json]
+ *   sdd session close <sessionId> [--json]
+ *   sdd workflow status <runId> [--json]
+ *   sdd signal <runId> <signalName> [jsonPayload] [--json]
  */
+import {
+  createDaemonClient,
+  defaultDaemonConfig,
+  probeDaemonHealth,
+  type DaemonClient,
+  type DaemonClientConfig,
+} from "../daemon/client.ts";
+import {
+  daemonStatus,
+  installLaunchAgents,
+  startDaemon,
+  stopDaemon,
+  uninstallLaunchAgents,
+  type DaemonManagerStatus,
+  type DaemonProcessState,
+  type LaunchAgentInstallResult,
+  type LaunchAgentUninstallEntry,
+  type StartDaemonResult,
+  type StopDaemonResult,
+} from "../daemon/manager.ts";
+import type { RunWorkflowStatus } from "../daemon/run-workflow.ts";
+import {
+  QUOTA_POLICIES,
+  type DaemonEffort,
+  type QuotaPolicy,
+  type SessionState,
+  type SessionTurnRequest,
+  type SessionTurnResult,
+} from "../daemon/types.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import {
   defaultQuotaSamplesPath,
@@ -24,6 +59,7 @@ import { governorDir } from "../lib/governor.ts";
 import { appendLedger } from "../lib/ledger.ts";
 import { preflight } from "../lib/preflight.ts";
 import {
+  EFFORT_LEVELS,
   effectiveWeight,
   type EffortLevel,
   type ResolvedTargetOptions,
@@ -49,10 +85,26 @@ Commands:
   route [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
                                Pick the healthiest prepaid adapter/target for a task profile
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
+  daemon start|stop|status|install|uninstall [--json]
+                               Manage the Restate-backed sdd daemon and LaunchAgents (Admin UI: http://127.0.0.1:9070)
+  session turn <sessionId> <prompt> [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+                               Run a durable session turn through the running sdd daemon
+  session status <sessionId> [--json]
+                               Show durable session state from the running sdd daemon
+  session close <sessionId> [--json]
+                               Close a durable session in the running sdd daemon
+  workflow status <runId> [--json]
+                               Show durable RunWorkflow status from the running sdd daemon
+  signal <runId> <signalName> [jsonPayload] [--json]
+                               Send a signal to a waiting RunWorkflow in the running sdd daemon
   --help, -h                   Show this help
 `;
 
 const VALID_TASKS = new Set<TaskKind>(["default", "review", "code", "spec"]);
+const DAEMON_SUBCOMMANDS = ["start", "stop", "status", "install", "uninstall"] as const;
+type DaemonSubcommand = (typeof DAEMON_SUBCOMMANDS)[number];
+const SESSION_ADAPTERS = ["auto", "claude", "codex", "agy"] as const;
+type SessionAdapter = (typeof SESSION_ADAPTERS)[number];
 const DEFAULT_PANEL_SIZE = 10;
 const MIN_PANEL_SIZE = 1;
 const MAX_PANEL_SIZE = 10;
@@ -323,17 +375,672 @@ function parseGateRouteArgs(cmd: "gate" | "route", args: readonly string[]): Par
   return { ok: true, value: out };
 }
 
-async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2);
+// ── Daemon / Session / Workflow / Signal CLI helpers ────────────────────────
+
+export interface CliIo {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+}
+
+export interface DaemonCliDeps {
+  startDaemon: typeof startDaemon;
+  stopDaemon: typeof stopDaemon;
+  daemonStatus: typeof daemonStatus;
+  installLaunchAgents: typeof installLaunchAgents;
+  uninstallLaunchAgents: typeof uninstallLaunchAgents;
+  defaultDaemonConfig: typeof defaultDaemonConfig;
+  probeDaemonHealth: typeof probeDaemonHealth;
+  createDaemonClient: typeof createDaemonClient;
+}
+
+const DEFAULT_CLI_IO: CliIo = {
+  stdout: (text) => process.stdout.write(text),
+  stderr: (text) => process.stderr.write(text),
+};
+
+const DEFAULT_DAEMON_CLI_DEPS: DaemonCliDeps = {
+  startDaemon,
+  stopDaemon,
+  daemonStatus,
+  installLaunchAgents,
+  uninstallLaunchAgents,
+  defaultDaemonConfig,
+  probeDaemonHealth,
+  createDaemonClient,
+};
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isDaemonSubcommand(v: string): v is DaemonSubcommand {
+  return (DAEMON_SUBCOMMANDS as readonly string[]).includes(v);
+}
+
+function isSessionAdapter(v: string): v is SessionAdapter {
+  return (SESSION_ADAPTERS as readonly string[]).includes(v);
+}
+
+function isDaemonEffort(v: string): v is DaemonEffort {
+  return (EFFORT_LEVELS as readonly string[]).includes(v);
+}
+
+function isQuotaPolicy(v: string): v is QuotaPolicy {
+  return (QUOTA_POLICIES as readonly string[]).includes(v);
+}
+
+interface ParsedDaemonArgs {
+  subcommand: DaemonSubcommand;
+  json: boolean;
+}
+
+function parseDaemonArgs(args: readonly string[]): ParseResult<ParsedDaemonArgs> {
+  const sub = args[0];
+  if (!sub) {
+    return { ok: false, error: `missing subcommand (expected ${DAEMON_SUBCOMMANDS.join("|")})` };
+  }
+  if (!isDaemonSubcommand(sub)) {
+    return { ok: false, error: `unknown subcommand "${sub}" (expected ${DAEMON_SUBCOMMANDS.join("|")})` };
+  }
+  let json = false;
+  for (const arg of args.slice(1)) {
+    if (arg === "--json") {
+      json = true;
+    } else {
+      return { ok: false, error: `unknown argument "${arg}"` };
+    }
+  }
+  return { ok: true, value: { subcommand: sub, json } };
+}
+
+interface ParsedSessionTurnArgs {
+  sessionId: string;
+  prompt: string;
+  adapter?: SessionAdapter;
+  profile?: string;
+  cwd?: string;
+  model?: string;
+  effort?: DaemonEffort;
+  readOnly: boolean;
+  onQuota?: QuotaPolicy;
+  handoff: boolean;
+  json: boolean;
+}
+
+function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessionTurnArgs> {
+  const positionals: string[] = [];
+  let adapter: SessionAdapter | undefined;
+  let profile: string | undefined;
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let effort: DaemonEffort | undefined;
+  let readOnly = false;
+  let onQuota: QuotaPolicy | undefined;
+  let handoff = false;
+  let json = false;
+  let endOfFlags = false;
+
+  const takeValue = (
+    flag: string,
+    inlineVal: string | undefined,
+    idx: number,
+  ): ParseResult<{ val: string; nextIdx: number }> => {
+    if (inlineVal !== undefined) {
+      const trimmed = inlineVal.trim();
+      if (trimmed.length === 0) return { ok: false, error: `missing value for ${flag}` };
+      return { ok: true, value: { val: trimmed, nextIdx: idx } };
+    }
+    const next = args[idx + 1];
+    if (next === undefined || next.startsWith("-")) {
+      return { ok: false, error: `missing value for ${flag}` };
+    }
+    const trimmed = next.trim();
+    if (trimmed.length === 0) return { ok: false, error: `missing value for ${flag}` };
+    return { ok: true, value: { val: trimmed, nextIdx: idx + 1 } };
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const cur = args[i]!;
+    if (!endOfFlags && cur === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (endOfFlags || !cur.startsWith("-")) {
+      positionals.push(cur);
+      continue;
+    }
+
+    const eqIdx = cur.indexOf("=");
+    const flag = eqIdx >= 0 ? cur.slice(0, eqIdx) : cur;
+    const inlineVal = eqIdx >= 0 ? cur.slice(eqIdx + 1) : undefined;
+
+    if (flag === "--read-only" || flag === "--handoff" || flag === "--json") {
+      if (inlineVal !== undefined) {
+        return { ok: false, error: `${flag} does not take a value` };
+      }
+      if (flag === "--read-only") readOnly = true;
+      else if (flag === "--handoff") handoff = true;
+      else json = true;
+      continue;
+    }
+
+    if (
+      flag === "--adapter" ||
+      flag === "--profile" ||
+      flag === "--cwd" ||
+      flag === "--model" ||
+      flag === "--effort" ||
+      flag === "--on-quota"
+    ) {
+      const taken = takeValue(flag, inlineVal, i);
+      if (!taken.ok) return taken;
+      const { val, nextIdx } = taken.value;
+      i = nextIdx;
+
+      if (flag === "--adapter") {
+        if (!isSessionAdapter(val)) {
+          return { ok: false, error: `invalid --adapter "${val}" (expected ${SESSION_ADAPTERS.join("|")})` };
+        }
+        adapter = val;
+      } else if (flag === "--profile") {
+        profile = val;
+      } else if (flag === "--cwd") {
+        cwd = val;
+      } else if (flag === "--model") {
+        model = val;
+      } else if (flag === "--effort") {
+        if (!isDaemonEffort(val)) {
+          return { ok: false, error: `invalid --effort "${val}" (expected ${EFFORT_LEVELS.join("|")})` };
+        }
+        effort = val;
+      } else {
+        if (!isQuotaPolicy(val)) {
+          return { ok: false, error: `invalid --on-quota "${val}" (expected ${QUOTA_POLICIES.join("|")})` };
+        }
+        onQuota = val;
+      }
+      continue;
+    }
+
+    return { ok: false, error: `unknown flag "${cur}"` };
+  }
+
+  if (positionals.length < 2) {
+    return { ok: false, error: "missing required arguments <sessionId> <prompt>" };
+  }
+  if (positionals.length > 2) {
+    return { ok: false, error: `unexpected argument "${positionals[2]}"` };
+  }
+  const sessionId = positionals[0]!.trim();
+  const prompt = positionals[1]!;
+  if (sessionId.length === 0) {
+    return { ok: false, error: "<sessionId> must not be empty" };
+  }
+  if (prompt.trim().length === 0) {
+    return { ok: false, error: "<prompt> must not be empty" };
+  }
+
+  return {
+    ok: true,
+    value: {
+      sessionId,
+      prompt,
+      ...(adapter !== undefined ? { adapter } : {}),
+      ...(profile !== undefined ? { profile } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      readOnly,
+      ...(onQuota !== undefined ? { onQuota } : {}),
+      handoff,
+      json,
+    },
+  };
+}
+
+interface ParsedSingleIdArgs {
+  id: string;
+  json: boolean;
+}
+
+function parseSingleIdArgs(idLabel: string, args: readonly string[]): ParseResult<ParsedSingleIdArgs> {
+  const positionals: string[] = [];
+  let json = false;
+  let endOfFlags = false;
+
+  for (const arg of args) {
+    if (!endOfFlags && arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (!endOfFlags && arg.startsWith("-")) {
+      return { ok: false, error: `unknown flag "${arg}"` };
+    }
+    positionals.push(arg);
+  }
+
+  if (positionals.length === 0) {
+    return { ok: false, error: `missing required argument <${idLabel}>` };
+  }
+  if (positionals.length > 1) {
+    return { ok: false, error: `unexpected argument "${positionals[1]}"` };
+  }
+  const id = positionals[0]!.trim();
+  if (id.length === 0) {
+    return { ok: false, error: `<${idLabel}> must not be empty` };
+  }
+  return { ok: true, value: { id, json } };
+}
+
+interface ParsedSignalArgs {
+  runId: string;
+  signalName: string;
+  hasPayload: boolean;
+  payload?: unknown;
+  json: boolean;
+}
+
+function parseSignalArgs(args: readonly string[]): ParseResult<ParsedSignalArgs> {
+  const positionals: string[] = [];
+  let json = false;
+  let endOfFlags = false;
+
+  for (const arg of args) {
+    if (!endOfFlags && arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && arg === "--json") {
+      json = true;
+      continue;
+    }
+    if (!endOfFlags && arg.startsWith("-") && !(positionals.length === 2 && /^-\d/.test(arg))) {
+      return { ok: false, error: `unknown flag "${arg}"` };
+    }
+    positionals.push(arg);
+  }
+
+  if (positionals.length < 2) {
+    return { ok: false, error: "missing required arguments <runId> <signalName>" };
+  }
+  if (positionals.length > 3) {
+    return { ok: false, error: `unexpected argument "${positionals[3]}"` };
+  }
+
+  const runId = positionals[0]!.trim();
+  const signalName = positionals[1]!.trim();
+  if (runId.length === 0) {
+    return { ok: false, error: "<runId> must not be empty" };
+  }
+  if (signalName.length === 0) {
+    return { ok: false, error: "<signalName> must not be empty" };
+  }
+
+  if (positionals.length === 3) {
+    const rawPayload = positionals[2]!;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawPayload);
+    } catch (err) {
+      return { ok: false, error: `invalid JSON payload: ${errorMessage(err)}` };
+    }
+    return { ok: true, value: { runId, signalName, hasPayload: true, payload, json } };
+  }
+
+  return { ok: true, value: { runId, signalName, hasPayload: false, json } };
+}
+
+function formatProcessSuffix(proc: DaemonProcessState): string {
+  if (proc.pid === null) return "";
+  if (proc.alive) return ` (pid ${proc.pid})`;
+  if (proc.stale) return ` (stale pid ${proc.pid})`;
+  return ` (last pid ${proc.pid})`;
+}
+
+function formatDaemonStatus(status: DaemonManagerStatus): string {
+  const lines: string[] = [
+    `sdd daemon: ${status.healthy ? "healthy" : "unhealthy"}`,
+    `  Restate:   ${status.health.restate ? "up" : "down"}${formatProcessSuffix(status.restate)}`,
+    `  Worker:    ${status.health.worker ? "up" : "down"}${formatProcessSuffix(status.worker)}${status.health.version ? ` v${status.health.version}` : ""}`,
+    `  Ingress:   ${status.ingressUrl}`,
+    `  Admin UI:  ${status.adminUrl}`,
+    `  Worker:    ${status.workerUrl}`,
+  ];
+  if (status.health.services && status.health.services.length > 0) {
+    lines.push(`  Services:  ${status.health.services.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function formatDaemonStart(result: StartDaemonResult): string {
+  const lines: string[] = [
+    result.started ? "sdd daemon: started" : "sdd daemon: already running",
+    `  Restate:   pid ${result.restatePid ?? "-"} (${result.status.health.restate ? "up" : "down"})`,
+    `  Worker:    pid ${result.workerPid ?? "-"} (${result.status.health.worker ? "up" : "down"})`,
+    `  Ingress:   ${result.status.ingressUrl}`,
+    `  Admin UI:  ${result.status.adminUrl}`,
+    `  Worker:    ${result.status.workerUrl}`,
+  ];
+  if (result.registration) {
+    const idSuffix = result.registration.id ? ` (id ${result.registration.id})` : "";
+    lines.push(`  Deployed:  ${result.registration.services.join(", ")}${idSuffix}`);
+  }
+  if (result.quotaPolling && result.quotaPolling.length > 0) {
+    lines.push(`  Polling:   ${result.quotaPolling.map((q) => (q.ok ? q.adapter : `${q.adapter} (failed)`)).join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function formatDaemonStop(result: StopDaemonResult): string {
+  if (!result.pidFileFound) {
+    return "sdd daemon: not running (no pid file)";
+  }
+  const fmt = (entry: { pid: number | null; outcome: string }) =>
+    entry.pid !== null ? `${entry.outcome} (pid ${entry.pid})` : entry.outcome;
+  return [
+    "sdd daemon: stopped",
+    `  Worker:    ${fmt(result.worker)}`,
+    `  Restate:   ${fmt(result.restate)}`,
+  ].join("\n");
+}
+
+function formatDaemonInstall(result: LaunchAgentInstallResult, adminUrl: string): string {
+  const lines: string[] = [
+    `sdd daemon: installed LaunchAgents (${result.domain})`,
+    `  Restate:   ${result.restatePlist}`,
+    `  Worker:    ${result.workerPlist}`,
+    `  Admin UI:  ${adminUrl}`,
+  ];
+  if (result.replaced.length > 0) {
+    lines.push(`  Replaced:  ${result.replaced.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function formatDaemonUninstall(entries: LaunchAgentUninstallEntry[]): string {
+  const lines: string[] = ["sdd daemon: uninstalled LaunchAgents"];
+  for (const e of entries) {
+    lines.push(`  ${e.label}: ${e.bootedOut ? "booted out" : "not loaded"}, ${e.removedPlist ? "plist removed" : "no plist"}`);
+  }
+  return lines.join("\n");
+}
+
+function formatSessionTurn(result: SessionTurnResult): string {
+  const { turn } = result;
+  const target = turn.model ? `${turn.adapter}:${turn.model}` : turn.adapter;
+  const lines: string[] = [
+    `session ${result.sessionId} turn #${turn.index} [${turn.status}] (${target})`,
+  ];
+  if (result.handoff) {
+    lines.push(`  Handoff:   from ${turn.handedOffFrom ?? "previous adapter"}`);
+  }
+  if (result.quotaShifts.length > 0) {
+    lines.push(`  Shifted:   ${result.quotaShifts.join(" -> ")}`);
+  }
+  if (result.quotaWaitedMs > 0) {
+    lines.push(`  Waited:    ${result.quotaWaitedMs}ms`);
+  }
+  if (turn.errorCode) {
+    lines.push(`  Error:     ${turn.errorCode}`);
+  }
+  if (turn.summary.length > 0) {
+    lines.push("", turn.summary);
+  }
+  return lines.join("\n");
+}
+
+function formatSessionStatus(state: SessionState): string {
+  const lines: string[] = [
+    `session ${state.sessionId}: ${state.status ?? "active"}`,
+    `  Adapter:   ${state.currentAdapter ?? "-"}`,
+  ];
+  if (state.profile) lines.push(`  Profile:   ${state.profile}`);
+  if (state.cwd) lines.push(`  CWD:       ${state.cwd}`);
+  if (state.vendorSessionId) lines.push(`  Vendor ID: ${state.vendorSessionId}`);
+  lines.push(`  Turns:     ${state.turns.length}`);
+  const last = state.turns[state.turns.length - 1];
+  if (last) {
+    lines.push(`  Last turn: #${last.index} [${last.status}] (${last.adapter}) ${last.summary.slice(0, 120)}`);
+  }
+  return lines.join("\n");
+}
+
+function formatWorkflowStatus(runId: string, status: RunWorkflowStatus): string {
+  const lines: string[] = [
+    `workflow ${runId}: ${status.status}`,
+    `  Current step: ${status.currentStep ?? "-"}`,
+    `  Completed:    ${status.completedSteps.length > 0 ? status.completedSteps.join(", ") : "-"}`,
+  ];
+  if (status.waitingFor !== null) {
+    lines.push(`  Waiting for:  ${status.waitingFor}`);
+  }
+  if (status.error !== null) {
+    lines.push(`  Error:        ${status.error}`);
+  }
+  return lines.join("\n");
+}
+
+async function requireDaemonClient(
+  cmdLabel: string,
+  deps: DaemonCliDeps,
+  io: CliIo,
+): Promise<{ client: DaemonClient; config: DaemonClientConfig } | null> {
+  let config: DaemonClientConfig;
+  try {
+    config = deps.defaultDaemonConfig();
+  } catch (err) {
+    io.stderr(`${cmdLabel}: invalid daemon configuration: ${errorMessage(err)}\n`);
+    return null;
+  }
+  const health = await deps.probeDaemonHealth(config.ingressUrl, config.workerUrl);
+  if (!health.healthy) {
+    const restateState = health.restate ? "up" : "down";
+    const workerState = health.worker ? "up" : "down";
+    io.stderr(
+      `${cmdLabel}: sdd daemon is offline (restate: ${restateState}, worker: ${workerState}); run 'sdd daemon start'\n`,
+    );
+    return null;
+  }
+  return { client: deps.createDaemonClient(config.ingressUrl), config };
+}
+
+async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
+  const parsed = parseDaemonArgs(args);
+  if (!parsed.ok) {
+    io.stderr(`sdd daemon: ${parsed.error}\n`);
+    return 2;
+  }
+  const { subcommand, json } = parsed.value;
+  try {
+    if (subcommand === "status") {
+      const status = await deps.daemonStatus();
+      io.stdout(json ? `${JSON.stringify(status, null, 2)}\n` : `${formatDaemonStatus(status)}\n`);
+      return status.healthy ? 0 : 1;
+    }
+    if (subcommand === "start") {
+      const result = await deps.startDaemon();
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonStart(result)}\n`);
+      return result.status.healthy ? 0 : 1;
+    }
+    if (subcommand === "stop") {
+      const result = await deps.stopDaemon();
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonStop(result)}\n`);
+      return 0;
+    }
+    if (subcommand === "install") {
+      const config = deps.defaultDaemonConfig();
+      const result = await deps.installLaunchAgents();
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonInstall(result, config.adminUrl)}\n`);
+      return 0;
+    }
+    const entries = await deps.uninstallLaunchAgents();
+    io.stdout(json ? `${JSON.stringify(entries, null, 2)}\n` : `${formatDaemonUninstall(entries)}\n`);
+    return 0;
+  } catch (err) {
+    io.stderr(`sdd daemon ${subcommand}: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
+  const [sub, ...rest] = args;
+  if (!sub) {
+    io.stderr("sdd session: missing subcommand (expected turn|status|close)\n");
+    return 2;
+  }
+
+  if (sub === "turn") {
+    const parsed = parseSessionTurnArgs(rest);
+    if (!parsed.ok) {
+      io.stderr(`sdd session turn: ${parsed.error}\n`);
+      return 2;
+    }
+    const conn = await requireDaemonClient("sdd session turn", deps, io);
+    if (!conn) return 1;
+    const v = parsed.value;
+    const req: SessionTurnRequest = {
+      prompt: v.prompt,
+      ...(v.adapter !== undefined ? { adapter: v.adapter } : {}),
+      ...(v.profile !== undefined ? { profile: v.profile } : {}),
+      ...(v.cwd !== undefined ? { cwd: v.cwd } : {}),
+      ...(v.model !== undefined ? { model: v.model } : {}),
+      ...(v.effort !== undefined ? { effort: v.effort } : {}),
+      ...(v.readOnly ? { readOnly: true } : {}),
+      ...(v.onQuota !== undefined ? { onQuota: v.onQuota } : {}),
+      ...(v.handoff ? { allowHandoff: true } : {}),
+    };
+    try {
+      const result = await conn.client.sessionTurn(v.sessionId, req);
+      io.stdout(v.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatSessionTurn(result)}\n`);
+      return result.turn.status === "done" ? 0 : 1;
+    } catch (err) {
+      io.stderr(`sdd session turn: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+
+  if (sub === "status") {
+    const parsed = parseSingleIdArgs("sessionId", rest);
+    if (!parsed.ok) {
+      io.stderr(`sdd session status: ${parsed.error}\n`);
+      return 2;
+    }
+    const conn = await requireDaemonClient("sdd session status", deps, io);
+    if (!conn) return 1;
+    try {
+      const state = await conn.client.getSessionState(parsed.value.id);
+      if (state === null) {
+        if (parsed.value.json) {
+          io.stdout("null\n");
+        } else {
+          io.stderr(`sdd session status: session "${parsed.value.id}" not found\n`);
+        }
+        return 1;
+      }
+      io.stdout(parsed.value.json ? `${JSON.stringify(state, null, 2)}\n` : `${formatSessionStatus(state)}\n`);
+      return 0;
+    } catch (err) {
+      io.stderr(`sdd session status: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+
+  if (sub === "close") {
+    const parsed = parseSingleIdArgs("sessionId", rest);
+    if (!parsed.ok) {
+      io.stderr(`sdd session close: ${parsed.error}\n`);
+      return 2;
+    }
+    const conn = await requireDaemonClient("sdd session close", deps, io);
+    if (!conn) return 1;
+    try {
+      await conn.client.closeSession(parsed.value.id);
+      if (parsed.value.json) {
+        io.stdout(`${JSON.stringify({ sessionId: parsed.value.id, status: "closed" }, null, 2)}\n`);
+      } else {
+        io.stdout(`session ${parsed.value.id} closed\n`);
+      }
+      return 0;
+    } catch (err) {
+      io.stderr(`sdd session close: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+
+  io.stderr(`sdd session: unknown subcommand "${sub}" (expected turn|status|close)\n`);
+  return 2;
+}
+
+async function handleWorkflowCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
+  const [sub, ...rest] = args;
+  if (!sub) {
+    io.stderr("sdd workflow: missing subcommand (expected status)\n");
+    return 2;
+  }
+  if (sub !== "status") {
+    io.stderr(`sdd workflow: unknown subcommand "${sub}" (expected status)\n`);
+    return 2;
+  }
+  const parsed = parseSingleIdArgs("runId", rest);
+  if (!parsed.ok) {
+    io.stderr(`sdd workflow status: ${parsed.error}\n`);
+    return 2;
+  }
+  const conn = await requireDaemonClient("sdd workflow status", deps, io);
+  if (!conn) return 1;
+  try {
+    const status = await conn.client.runStatus(parsed.value.id);
+    io.stdout(parsed.value.json ? `${JSON.stringify(status, null, 2)}\n` : `${formatWorkflowStatus(parsed.value.id, status)}\n`);
+    return 0;
+  } catch (err) {
+    io.stderr(`sdd workflow status: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+async function handleSignalCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
+  const parsed = parseSignalArgs(args);
+  if (!parsed.ok) {
+    io.stderr(`sdd signal: ${parsed.error}\n`);
+    return 2;
+  }
+  const conn = await requireDaemonClient("sdd signal", deps, io);
+  if (!conn) return 1;
+  const { runId, signalName, hasPayload, payload, json } = parsed.value;
+  try {
+    const res = await conn.client.signalRun(runId, hasPayload ? { name: signalName, payload } : { name: signalName });
+    if (json) {
+      io.stdout(`${JSON.stringify({ ...res, runId }, null, 2)}\n`);
+    } else {
+      io.stdout(`signal "${res.name}" sent to workflow ${runId}\n`);
+    }
+    return 0;
+  } catch (err) {
+    io.stderr(`sdd signal: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+export async function runCliCommand(
+  argv: readonly string[],
+  opts: { io?: CliIo; daemon?: Partial<DaemonCliDeps> } = {},
+): Promise<number> {
+  const io = opts.io ?? DEFAULT_CLI_IO;
+  const daemonDeps: DaemonCliDeps = { ...DEFAULT_DAEMON_CLI_DEPS, ...opts.daemon };
+  const [cmd, ...rest] = argv;
   if (!cmd || cmd === "--help" || cmd === "-h") {
-    process.stdout.write(HELP);
-    process.exit(0);
+    io.stdout(HELP);
+    return 0;
   }
 
   if (cmd === "preflight") {
     const report = await preflight();
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    process.exit(report.ok ? 0 : 1);
+    io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+    return report.ok ? 0 : 1;
   }
 
   if (cmd === "profiles") {
@@ -342,19 +1049,35 @@ async function main(): Promise<void> {
       if (arg === "--json") {
         json = true;
       } else {
-        process.stderr.write(`sdd profiles: unknown argument "${arg}"\n`);
-        process.exit(2);
+        io.stderr(`sdd profiles: unknown argument "${arg}"\n`);
+        return 2;
       }
     }
     const configPath = defaultRouterConfigPath();
     const config = loadRouterConfig(configPath);
     const output = buildProfilesOutput(config, configPath);
     if (json) {
-      process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+      io.stdout(`${JSON.stringify(output, null, 2)}\n`);
     } else {
-      process.stdout.write(`${formatProfilesOutput(output)}\n`);
+      io.stdout(`${formatProfilesOutput(output)}\n`);
     }
-    process.exit(0);
+    return 0;
+  }
+
+  if (cmd === "daemon") {
+    return handleDaemonCommand(rest, daemonDeps, io);
+  }
+
+  if (cmd === "session") {
+    return handleSessionCommand(rest, daemonDeps, io);
+  }
+
+  if (cmd === "workflow") {
+    return handleWorkflowCommand(rest, daemonDeps, io);
+  }
+
+  if (cmd === "signal") {
+    return handleSignalCommand(rest, daemonDeps, io);
   }
 
   const cooldownPath = defaultCooldownPath();
@@ -373,16 +1096,16 @@ async function main(): Promise<void> {
   try {
     if (cmd === "list-adapters") {
       const res = await createListAdaptersTool(rt).handler({});
-      process.stdout.write(`${textOf(res)}\n`);
-      process.exit(res.isError ? 1 : 0);
+      io.stdout(`${textOf(res)}\n`);
+      return res.isError ? 1 : 0;
     }
 
     if (cmd === "list-models") {
       const adapter = rest.find((a) => !a.startsWith("-"));
       const refresh = rest.includes("--refresh");
       const res = await createListModelsTool(rt).handler({ adapter, refresh });
-      process.stdout.write(`${textOf(res)}\n`);
-      process.exit(res.isError ? 1 : 0);
+      io.stdout(`${textOf(res)}\n`);
+      return res.isError ? 1 : 0;
     }
 
     if (cmd === "usage") {
@@ -391,52 +1114,60 @@ async function main(): Promise<void> {
       const json = rest.includes("--json");
       const res = await createUsageTool(rt).handler({ adapter, refresh });
       if (json && res.structuredContent) {
-        process.stdout.write(`${JSON.stringify(res.structuredContent, null, 2)}\n`);
+        io.stdout(`${JSON.stringify(res.structuredContent, null, 2)}\n`);
       } else {
-        process.stdout.write(`${textOf(res)}\n`);
+        io.stdout(`${textOf(res)}\n`);
       }
-      process.exit(res.isError ? 1 : 0);
+      return res.isError ? 1 : 0;
     }
 
     if (cmd === "gate" || cmd === "route") {
       const parsed = parseGateRouteArgs(cmd, rest);
       if (!parsed.ok) {
-        process.stderr.write(`sdd ${cmd}: ${parsed.error}\n`);
-        process.exit(2);
+        io.stderr(`sdd ${cmd}: ${parsed.error}\n`);
+        return 2;
       }
-      const opts = parsed.value;
+      const gateOpts = parsed.value;
       const decision = await runGate(rt, {
-        adapter: opts.adapter,
-        profile: opts.profile,
-        task: opts.task ?? "default",
-        exclude: opts.exclude,
-        panel: opts.panel,
-        model: opts.model,
-        kind: opts.kind,
-        candidates: opts.candidates,
-        allowMetered: opts.allowMetered,
-        refresh: opts.refresh,
+        adapter: gateOpts.adapter,
+        profile: gateOpts.profile,
+        task: gateOpts.task ?? "default",
+        exclude: gateOpts.exclude,
+        panel: gateOpts.panel,
+        model: gateOpts.model,
+        kind: gateOpts.kind,
+        candidates: gateOpts.candidates,
+        allowMetered: gateOpts.allowMetered,
+        refresh: gateOpts.refresh,
         // Never pass commit: true on 'sdd gate' (only 'sdd route --commit').
-        commit: cmd === "route" && opts.commit,
+        commit: cmd === "route" && gateOpts.commit,
       });
 
-      if (opts.json) {
-        process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
-      } else if (cmd === "route" && opts.panel !== undefined && decision.allow && decision.panel && decision.panel.length > 0) {
-        process.stdout.write(`${decision.panel.map(formatPanelTargetLine).join("\n")}\n`);
+      if (gateOpts.json) {
+        io.stdout(`${JSON.stringify(decision, null, 2)}\n`);
+      } else if (cmd === "route" && gateOpts.panel !== undefined && decision.allow && decision.panel && decision.panel.length > 0) {
+        io.stdout(`${decision.panel.map(formatPanelTargetLine).join("\n")}\n`);
       } else if (cmd === "route" && decision.allow && decision.recommendedAdapter) {
-        process.stdout.write(`${decision.recommendedAdapter}\n`);
+        io.stdout(`${decision.recommendedAdapter}\n`);
       } else {
-        process.stdout.write(`${formatGateDecision(decision)}\n`);
+        io.stdout(`${formatGateDecision(decision)}\n`);
       }
-      process.exit(decision.allow ? 0 : 1);
+      return decision.allow ? 0 : 1;
     }
 
-    process.stderr.write(`sdd: unknown command "${cmd}"\n\n${HELP}`);
-    process.exit(2);
+    io.stderr(`sdd: unknown command "${cmd}"\n\n${HELP}`);
+    return 2;
   } finally {
     await rt.jobStore.shutdown();
   }
 }
 
-void main();
+if (import.meta.main) {
+  runCliCommand(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (err) => {
+      process.stderr.write(`sdd: ${errorMessage(err)}\n`);
+      process.exit(1);
+    },
+  );
+}
