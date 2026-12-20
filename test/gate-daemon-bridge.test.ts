@@ -1,0 +1,109 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { snapshotToPoolState } from "../src/daemon/executor.ts";
+import { clearLimitsCache } from "../src/lib/limits.ts";
+import { runGate } from "../src/tools/gate.ts";
+import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
+
+let rt: Runtime;
+const args = { adapter: "codex", candidates: ["codex"] };
+const originalUrl = process.env.SDD_RESTATE_URL;
+
+beforeEach(() => {
+  clearLimitsCache();
+  const dir = mkdtempSync(join(tmpdir(), "gate-bridge-"));
+  writeFileSync(join(dir, "codex.ts"), `
+    export const name = "codex", binary = "echo";
+    export const readLimits = { transport: "cli-stdout", binary, args: ["20"] };
+    export function parseLimits() {
+      return { windows: [{ name: "5h", usedPercent: 20, resetsAt: null, windowMinutes: 300 }],
+        plan: null, credits: null, limitReached: null };
+    }
+    export function buildArgs(p) { return ["echo", p]; }
+    export function injectContract(p) { return p; }
+    export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+  `);
+  rt = createRuntime({ adaptersDir: dir, quotaSamplesPath: join(dir, "samples.jsonl"),
+    cooldownPath: join(dir, "cooldown.json"), ledgerPath: join(dir, "ledger.jsonl"),
+    budgetPath: join(dir, "budget.json"), routerConfigPath: join(dir, "router.json") });
+});
+
+afterEach(() => {
+  if (originalUrl === undefined) delete process.env.SDD_RESTATE_URL;
+  else process.env.SDD_RESTATE_URL = originalUrl;
+  clearLimitsCache();
+  rmSync(rt.adaptersDir, { recursive: true });
+});
+
+function warm(spendControlReached = false) {
+  const now = Date.now();
+  const snapshot = snapshotToPoolState({
+    adapter: "codex", plan: "plus", credits: null, limitReached: null, fetchedAt: now,
+    individualLimit: null, resetCredits: null, spendControlReached,
+    windows: [{ name: "5h", usedPercent: 35, resetsAt: null, windowMinutes: 300 }],
+  }, undefined, now);
+  return { ...emptyQuotaPoolObjectState("codex"), snapshot, lastRefreshedAt: now };
+}
+
+test("warm Restate ingress supplies quota without a local probe", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+    paths.push(new URL(req.url).pathname);
+    return Response.json(warm());
+  } });
+  try {
+    process.env.SDD_RESTATE_URL = server.url.href;
+    const decision = await runGate(rt, args);
+    expect(paths).toEqual(["/QuotaPool/codex/getState"]);
+    expect(decision.candidates[0]?.headroomPct).toBe(65);
+    expect((await runGate(rt, { ...args, cachedOnly: true })).candidates[0]?.headroomPct).toBeNull();
+    expect(paths).toHaveLength(1);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("daemon preserves spend control stops", async () => {
+  const daemonClient = { getQuotaPoolState: async () => warm(true) };
+  expect((await runGate(rt, { ...args, daemonClient })).allow).toBe(false);
+});
+
+test("a warm snapshot cannot override a daemon cooldown", async () => {
+  const cooldown = { adapter: "codex", untilMs: Date.now() + 60_000, reason: "rate limited" };
+  const daemonClient = { getQuotaPoolState: async () => ({ ...warm(), cooldown }) };
+  expect((await runGate(rt, { ...args, daemonClient })).allow).toBe(false);
+});
+
+test("cachedOnly and refresh skip daemon entirely", async () => {
+  let calls = 0;
+  const daemonClient = { getQuotaPoolState: async () => { calls++; return warm(); } };
+  const live = await runGate(rt, { ...args, daemonClient, refresh: true });
+  expect(live.candidates[0]?.headroomPct).toBe(80);
+  expect(await runGate(rt, { ...args, daemonClient, cachedOnly: true })).toEqual(live);
+  expect(calls).toBe(0);
+});
+
+test("offline, empty and stalled reads return the local decision", async () => {
+  const live = await runGate(rt, { ...args, refresh: true });
+  let calls = 0;
+  for (const read of [
+    async () => { throw new Error("offline"); },
+    async () => emptyQuotaPoolObjectState("codex"),
+    async () => {
+      const state = warm();
+      state.snapshot.probedAtMs -= state.pollIntervalMs + 1;
+      return state;
+    },
+    async () => new Promise<never>(() => {}),
+  ]) {
+    clearLimitsCache();
+    const daemonClient = { getQuotaPoolState: () => { calls++; return read(); } };
+    const start = performance.now();
+    expect(await runGate(rt, { ...args, daemonClient })).toEqual(live);
+    expect(performance.now() - start).toBeLessThan(300);
+  }
+  expect(calls).toBe(4);
+});

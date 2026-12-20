@@ -49,6 +49,12 @@ export interface QuotaWindowState {
  * `healthy: false` without it means "unavailable, reason says why".
  */
 export interface QuotaPoolState {
+  /** Routing metadata absent from older journal entries. Durations follow windows in order. */
+  gate?: {
+    plan: string | null;
+    spendControlReached: boolean | null;
+    windowMinutes: (number | null)[];
+  };
   adapter: string;
   healthy: boolean;
   /** Remaining headroom 0..100 across the tightest window, or null when unquantifiable. */

@@ -13,7 +13,7 @@
  * factories, so a client call can never drift from what the worker serves, and
  * importing this module never constructs a service or touches a DaemonExecutor.
  */
-import { connect, type Ingress, type IngressClient, type IngressSendClient, type IngressWorkflowClient, type VirtualObject, type Service, type Workflow } from "@restatedev/restate-sdk-clients";
+import { connect, rpc, type Ingress, type IngressClient, type IngressSendClient, type IngressWorkflowClient, type VirtualObject, type Service, type Workflow } from "@restatedev/restate-sdk-clients";
 import type { HarnessService, HarnessServiceDispatchInput, HarnessServiceDispatchResult, HarnessRouteResult } from "./harness-service.ts";
 import { QUOTA_POOL_OBJECT_NAME, type QuotaPoolObject, type StartPollingRequest } from "./quota-pool.ts";
 import { RUN_WORKFLOW_NAME, SESSION_OBJECT_NAME, type createRunWorkflow, type RunWorkflowInput, type RunWorkflowSignalInput, type RunWorkflowStatus } from "./run-workflow.ts";
@@ -215,7 +215,7 @@ export interface DaemonClient {
   harness(): IngressClient<Service<HarnessService>>;
 
   // QuotaPool
-  getQuotaPoolState(adapter: string): Promise<QuotaPoolObjectState>;
+  getQuotaPoolState(adapter: string, signal?: AbortSignal): Promise<QuotaPoolObjectState>;
   refreshQuotaPool(adapter: string): Promise<QuotaPoolObjectState>;
   startQuotaPolling(adapter: string, req?: StartPollingRequest): Promise<QuotaPoolObjectState>;
   stopQuotaPolling(adapter: string): Promise<QuotaPoolObjectState>;
@@ -267,7 +267,7 @@ export function createDaemonClient(ingressUrl: string, opts: DaemonClientOptions
     runWorkflow,
     harness,
 
-    getQuotaPoolState: async (adapter) => await quotaPool(adapter).getState(),
+    getQuotaPoolState: async (adapter, signal) => await quotaPool(adapter).getState(rpc.opts({ signal })),
     refreshQuotaPool: async (adapter) => await quotaPool(adapter).refresh(),
     startQuotaPolling: async (adapter, req) => await quotaPool(adapter).startPolling(req),
     stopQuotaPolling: async (adapter) => await quotaPool(adapter).stopPolling(),
