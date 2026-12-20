@@ -28,7 +28,8 @@
  * absolute `cwd` is REQUIRED. The daemon's own `process.cwd()` is never used as
  * the containment root for caller-supplied paths.
  */
-import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
+import { buildOverview, type SddOverview } from "../lib/overview.ts";
+import { discoverPlugins, inspectPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { isAbsolute } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
@@ -117,6 +118,22 @@ export interface HttpApiErrorBody {
 export interface HttpApiEndpoint {
   method: HttpMethod;
   path: string;
+}
+
+export type OverviewResponse = SddOverview & { ok: true };
+
+export interface PluginsResponse {
+  ok: true;
+  dirs: string[];
+  plugins: {
+    dir: string;
+    name: string;
+    version: string | null;
+    profiles: string[];
+    billingTier: Record<string, "metered">;
+    adapters: { name: string; kinds: string[]; hasParamSchema: boolean; hasEstimateCost: boolean }[];
+  }[];
+  skipped: { dir: string }[];
 }
 
 export interface HealthResponse {
@@ -857,6 +874,39 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     return json(200, out);
   };
 
+  const overview: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    version ??= readVersion();
+    const out: OverviewResponse = { ok: true, ...await buildOverview(rt, { version }) };
+    return json(200, out);
+  };
+
+  const plugins: RouteHandler = async (ctx) => {
+    refuseQuery(ctx);
+    const report = inspectPlugins(rt.pluginDirs ?? []);
+    // The CLI report contains arbitrary module errors, environment settings and command arguments.
+    const out: PluginsResponse = {
+      ok: true,
+      dirs: report.dirs.map(redactSecrets),
+      plugins: report.plugins.map(bundle => ({
+        dir: redactSecrets(bundle.dir),
+        name: redactSecrets(bundle.name),
+        version: bundle.version && /^v?\d+(?:\.\d+)*$/.test(bundle.version) ? bundle.version : null,
+        profiles: bundle.profiles.map(redactSecrets),
+        billingTier: Object.fromEntries(
+          Object.entries(bundle.billingTier).map(([name, tier]) => [redactSecrets(name), tier]),
+        ),
+        adapters: bundle.adapters.map(({ name, kinds, hasParamSchema, hasEstimateCost }) => ({
+          name: redactSecrets(name),
+          kinds: kinds.map(kind => /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(kind) ? redactSecrets(kind) : "unknown"),
+          hasParamSchema, hasEstimateCost,
+        })),
+      })),
+      skipped: report.skipped.map(({ dir }) => ({ dir: redactSecrets(dir) })),
+    };
+    return json(200, out);
+  };
+
   const adapters: RouteHandler = async (ctx) => {
     refuseQuery(ctx);
     const list: AdapterReport[] = listAdapters(rt).map((a) => {
@@ -1063,6 +1113,8 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
   const routes: Route[] = [
     compileRoute("/v1/health", { GET: health }),
+    compileRoute("/v1/overview", { GET: overview }),
+    compileRoute("/v1/plugins", { GET: plugins }),
     compileRoute("/v1/adapters", { GET: adapters }),
     compileRoute("/v1/profiles", { GET: profiles }),
     compileRoute("/v1/gate", { POST: gate }),

@@ -300,6 +300,8 @@ describe("GET /v1/health", () => {
     const endpoints = arr(body.endpoints).map((e) => `${rec(e).method} ${rec(e).path}`);
     expect(endpoints).toEqual([
       "GET /v1/health",
+      "GET /v1/overview",
+      "GET /v1/plugins",
       "GET /v1/adapters",
       "GET /v1/profiles",
       "POST /v1/gate",
@@ -1262,3 +1264,60 @@ test("SSE never passes through free text in a malformed adapter error code", asy
     await reader.cancel();
   }
 });
+
+test("overview returns daemon job metadata without prompt, result or working directory", async () => {
+  const env = newEnv();
+  const h = api(env);
+  const job = await call(h, post("/v1/dispatch", {
+    adapter: "plain", prompt: "private-prompt", cwd: env.dir, wait: true,
+  }));
+  expect(job.body.jobId).toBeString();
+  const { status, body } = await call(h, get("/v1/overview"));
+  expect(status).toBe(200);
+  expect(body).toMatchObject({
+    ok: true, version: "9.9.9-test", instanceId: env.rt.jobStore.instanceId,
+    jobs: { total: 1, running: 0, recent: [{ jobId: job.body.jobId, adapter: "plain" }] },
+    plugins: { loaded: 0, skipped: 0 }, spend: { ledgerAvailable: true },
+  });
+  expect(arr(body.pools).length).toBeGreaterThan(0);
+  expect(body.profiles).toBeNumber();
+  expect(JSON.stringify(body)).not.toContain("private-prompt");
+  expect(JSON.stringify(body)).not.toContain(env.dir);
+});
+
+test("plugins reports daemon bundles and skips without exposing free-form metadata", async () => {
+  const env = newEnv();
+  const good = join(env.dir, "good");
+  const bad = join(env.dir, "bad");
+  mkdirSync(good);
+  mkdirSync(bad);
+  writeFileSync(join(good, "adapter.ts"), PLAIN_ADAPTER("extra") + `
+    export const capabilities = {
+      default: { injectContract, buildArgs, parseResult },
+      "private-value in arbitrary text": { injectContract, buildArgs, parseResult },
+    };
+  `);
+  writeFileSync(join(good, "sdd-plugin.json"), JSON.stringify({
+    name: "demo", version: "1.2.3", adapters: ["adapter.ts"], envAllowlist: ["TOKEN=private-value"],
+    preflight: [{ name: "tool", binary: "tool", installHint: "private-value", versionArgs: ["private-value"] }],
+  }));
+  writeFileSync(join(bad, "sdd-plugin.json"), JSON.stringify({ name: "bad", adapters: ["private-value.ts"] }));
+  env.rt.pluginDirs = [good, bad];
+  const h = api(env);
+  const { status, body } = await call(h, get("/v1/plugins"));
+  expect(status).toBe(200);
+  expect(body).toMatchObject({
+    ok: true, dirs: [good, bad], skipped: [{ dir: bad }],
+    plugins: [{ name: "demo", version: "1.2.3", dir: good, adapters: [{ name: "extra", kinds: ["default", "unknown"] }] }],
+  });
+  expect(JSON.stringify(body)).not.toContain("private-value");
+  expect((await call(h, get("/v1/overview"))).body.plugins).toEqual({ loaded: 1, skipped: 1 });
+});
+
+for (const path of ["/v1/overview", "/v1/plugins"]) {
+  test(path + " accepts only GET without parameters", async () => {
+    const h = api(newEnv());
+    expect((await call(h, get(path + "?refresh=true"))).status).toBe(400);
+    expect((await call(h, post(path, {}))).status).toBe(405);
+  });
+}

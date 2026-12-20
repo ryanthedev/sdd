@@ -379,7 +379,9 @@ describe("worker /v1 HTTP API loopback-only guard", () => {
         ...["null", "https://evil.org", "http://localhost@evil.org", "http://localhost/path", "file://localhost"]
           .map(origin => ({ host: "localhost", origin })),
       ]) {
-        expect((await fetch(worker.url + "/v1/health", { headers })).status).toBe(403);
+        for (const path of ["/v1/health", "/v1/overview", "/v1/plugins"]) {
+          expect((await fetch(worker.url + path, { headers })).status).toBe(403);
+        }
       }
       const headers = { host: "evil.org", origin: "https://evil.org", accept: MANIFEST_ACCEPT };
       for (const path of ["/healthz", "/discover"]) {

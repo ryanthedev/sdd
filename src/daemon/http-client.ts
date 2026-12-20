@@ -5,7 +5,7 @@ import type { SpendPreview } from "../lib/spend-guard.ts";
 import type { WaitResult } from "../lib/jobs.ts";
 import type {
   AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
-  HttpMethod, JobReport, JobWaitRequest, JobsWaitRequest, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
+  HttpMethod, JobReport, JobWaitRequest, JobsWaitRequest, OverviewResponse, PluginsResponse, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
   SessionTurnResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
 } from "./http-api.ts";
 
@@ -96,6 +96,8 @@ export interface ListJobsOptions {
 export interface SddHttpClient {
   eventsUrl(opts?: EventsUrlOptions): string;
   waitJobs(req: JobsWaitRequest, opts?: RequestOptions): Promise<JobWaitResponse>;
+  overview(opts?: RequestOptions): Promise<OverviewResponse>;
+  plugins(opts?: RequestOptions): Promise<PluginsResponse>;
   health(opts?: RequestOptions): Promise<HealthResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
@@ -198,6 +200,8 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
   }
 
   return {
+    overview: opts => request("GET", "overview", undefined, opts),
+    plugins: opts => request("GET", "plugins", undefined, opts),
     health: opts => request("GET", "health", undefined, opts),
     adapters: () => request("GET", "adapters"),
     profiles: () => request("GET", "profiles"),

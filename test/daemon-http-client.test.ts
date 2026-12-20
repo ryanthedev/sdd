@@ -27,6 +27,8 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   const key = "a%2Fb%20%3F%23%25%2B%40";
   const prompt = { prompt: "hello", cwd: "/tmp" };
   await client.health();
+  await client.overview();
+  await client.plugins();
   await client.adapters();
   await client.profiles();
   await client.gate({ cachedOnly: true });
@@ -43,9 +45,9 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   await client.workflowStart(id, { steps: [{ kind: "sleep", key: "s", ms: 2 }] });
   await client.workflowStatus(id);
   await client.workflowSignal(id, "go", false);
-  expect(signals.size).toBe(17);
+  expect(signals.size).toBe(19);
   expect(calls).toEqual([
-    ["GET", "health"], ["GET", "adapters"], ["GET", "profiles"],
+    ["GET", "health"], ["GET", "overview"], ["GET", "plugins"], ["GET", "adapters"], ["GET", "profiles"],
     ["POST", "gate", { cachedOnly: true }], ["POST", "decide", { requestPath: "input" }],
     ["POST", "dispatch", { ...prompt, adapter: "plain", callerDepth: 0, idempotencyKey: "retry" }], ["GET", "jobs"], ["GET", "jobs/" + key],
     ["POST", "jobs/" + key + "/wait", { timeoutMs: 200 }], ["POST", "jobs/" + key + "/cancel", {}],
@@ -116,6 +118,11 @@ test("client and createHttpApiHandler round-trip a real job and daemon errors", 
     } });
     expect((await client.health()).instanceId).toBe(runtime.jobStore.instanceId);
     expect((await client.health()).version).toBe("test");
+    const overview = await client.overview();
+    expect(overview.instanceId).toBe(runtime.jobStore.instanceId);
+    expect(overview.version).toBe("test");
+    expect(overview.jobs.total).toBe(0);
+    expect(await client.plugins()).toEqual({ ok: true, dirs: [], plugins: [], skipped: [] });
     expect((await client.adapters()).adapters.map(a => a.name)).toEqual(["plain"]);
     expect((await client.profiles()).ok).toBe(true);
     const preview = await new DaemonJobBackend(client).dispatch({

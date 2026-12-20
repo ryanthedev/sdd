@@ -305,6 +305,8 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | Route | Method | Does |
 |---|---|---|
 | `/v1/health` | `GET` | `{ok, apiVersion: "v1", instanceId, version, services, endpoints}` |
+| `/v1/overview` | `GET` | `{ok, version, instanceId, pools, jobs, spend, plugins, profiles}` uses cached pool data and includes up to ten recent jobs with metadata only. Excludes prompts, results and logs. |
+| `/v1/plugins` | `GET` | `{ok, dirs, plugins, skipped}` inspects configured directories using normal plugin trust checks and loads adapter modules. Includes bundle names, numeric versions (otherwise null), profiles, billing tiers and adapter capabilities. Skipped entries contain only the directory. Omits environment settings, preflight commands and raw errors. |
 | `/v1/adapters` | `GET` | `list_adapters` (kinds, capabilities, `modalities`, `PATH` presence) |
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
 | `/v1/gate` | `POST` | `gate`, plus optional `cachedOnly` and `commit`. Read-only by default; `commit: true` appends the chosen route to `route-history.jsonl` when the decision allows (unlike the MCP `gate` tool, which never commits) |
@@ -348,6 +350,7 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 
 | Method | Route |
 |---|---|
+| `overview()`, `plugins()` | `GET /v1/overview`, `GET /v1/plugins` |
 | `health()`, `adapters()`, `profiles()` | `GET /v1/health`, `/v1/adapters`, `/v1/profiles` |
 | `gate(req)`, `decide(req)`, `dispatch(req)`, `ensemble(req)` | `POST /v1/gate`, `/v1/decide`, `/v1/dispatch`, `/v1/ensemble` |
 | `eventsUrl(opts?)`, `waitJobs(req)` | `GET /v1/events` (URL only), `POST /v1/jobs/wait` |
