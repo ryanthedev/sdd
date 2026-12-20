@@ -46,6 +46,17 @@ export interface AdapterResult {
 }
 
 /**
+ * Input media kinds a harness can accept alongside its text prompt. Every flag
+ * is optional; an absent flag means "not supported" (never "unknown, try it").
+ */
+export interface AdapterModalities {
+  image?: boolean;
+  pdf?: boolean;
+  audio?: boolean;
+  video?: boolean;
+}
+
+/**
  * Options threaded from a dispatch call down into an adapter's buildArgs. The
  * base fields are common to every adapter; the open index signature lets each
  * adapter read its own adapter-specific keys (model, effort, …) without this
@@ -58,6 +69,12 @@ export interface DispatchOpts {
   serviceTier?: string;
   isolation?: "worktree";
   outputSchema?: Record<string, unknown>;
+  /** Input image (or PDF) file paths; validated by `resolveMediaPaths` before spawn. */
+  images?: string[];
+  /** Input audio file paths; validated by `resolveMediaPaths` before spawn. */
+  audio?: string[];
+  /** Input video file paths; validated by `resolveMediaPaths` before spawn. */
+  video?: string[];
   [k: string]: unknown;
 }
 

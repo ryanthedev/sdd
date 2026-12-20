@@ -153,6 +153,34 @@ export function resolveContainedPath(
   return resolved;
 }
 
+/**
+ * Validate an optional list of input media paths (`opts.images`, `opts.audio`,
+ * `opts.video`). Absent → undefined. Present → must be an array; every item is
+ * run through `resolveContainedPath` (non-empty string, no leading `-`, no
+ * control characters, no sensitive dirs, relative paths may not escape `cwd`
+ * via `..` or symlinks; absolute paths are allowed). Returns the resolved paths
+ * in input order. Throws `TypeError` naming the offending index.
+ */
+export function resolveMediaPaths(
+  adapter: string,
+  raw: unknown,
+  cwd: string | undefined,
+  key: string,
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new TypeError(`${adapter}: opts.${key} must be an array of path strings if provided, got: ${typeof raw}`);
+  }
+  // Index loop, not .map: map skips holes, so a sparse array would smuggle an
+  // unvalidated `undefined` slot through to the adapter's argv.
+  const items: readonly unknown[] = raw;
+  const out: string[] = [];
+  for (let i = 0; i < items.length; i++) {
+    out.push(resolveContainedPath(adapter, items[i], cwd, `opts.${key}[${i}]`));
+  }
+  return out;
+}
+
 export function resolveOptionalAddDir(adapterName: string, opts: DispatchOpts): string | undefined {
   const raw = opts.addDir;
   if (raw === undefined) return undefined;

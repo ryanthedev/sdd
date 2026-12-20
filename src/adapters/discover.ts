@@ -22,7 +22,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { log } from "../lib/log.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Adapter, Capability, LimitsProbe, ModelsProbe } from "./types.ts";
-import type { ModelInfo } from "../types.ts";
+import type { AdapterModalities, ModelInfo } from "../types.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -145,6 +145,11 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     if (typeof parseModels !== "function") missing.push("parseModels");
   }
 
+  // Optional input-modality flags. Present → must be a plain object whose known
+  // keys are booleans; anything else is a malformed adapter, like `probeable`.
+  const modalities = toModalities(mod.modalities);
+  if (mod.modalities !== undefined && !modalities) missing.push("modalities");
+
   if (missing.length > 0) return { missing };
 
   // Assemble a cohesive Adapter object rather than leaking the raw module
@@ -171,6 +176,7 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     envAllowlist: Array.isArray(envAllowlist) ? (envAllowlist as readonly string[]) : undefined,
     readModels: isModelsProbe(readModels) ? readModels : undefined,
     parseModels: typeof parseModels === "function" ? (parseModels as Adapter["parseModels"]) : undefined,
+    modalities: modalities ?? undefined,
   };
 }
 
@@ -201,6 +207,28 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
       parseResult: cap.parseResult as Capability["parseResult"],
       ...(typeof cap.parseUsage === "function" ? { parseUsage: cap.parseUsage as Capability["parseUsage"] } : {}),
     };
+  }
+  return out;
+}
+
+const MODALITY_KEYS = ["image", "pdf", "audio", "video"] as const;
+
+/**
+ * Validate a `modalities` export and return a defensive shallow clone holding
+ * only the known boolean flags, so a later mutation of the adapter module's
+ * object can never change what discovery reported. Returns null when the export
+ * is present but malformed (non-object, array, or a known flag that is not a
+ * boolean); unknown keys are dropped.
+ */
+function toModalities(value: unknown): AdapterModalities | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const rec = value as Record<string, unknown>;
+  const out: AdapterModalities = {};
+  for (const key of MODALITY_KEYS) {
+    const flag = rec[key];
+    if (flag === undefined) continue;
+    if (typeof flag !== "boolean") return null;
+    out[key] = flag;
   }
   return out;
 }

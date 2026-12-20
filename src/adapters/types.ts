@@ -10,7 +10,7 @@
  * Dependency direction (Clean Architecture): this boundary imports the core
  * domain types inward. Nothing in the core imports this port.
  */
-import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot } from "../types.ts";
 
 /**
  * Pure DATA describing how to read a harness's account limits. The adapter
@@ -243,6 +243,9 @@ export interface Adapter {
 
   /** Pure normalizer for the raw output of `readModels` into `ModelInfo[]`. */
   parseModels?(raw: unknown): ModelInfo[];
+
+  /** Input media kinds this harness accepts (`opts.images`/`audio`/`video`). Absent flag = unsupported. */
+  modalities?: AdapterModalities;
 }
 
 /**
@@ -272,6 +275,7 @@ export interface FlatAdapterModule extends Capability {
   envAllowlist?: readonly string[];
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
+  modalities?: AdapterModalities;
 }
 
 export interface MultiAdapterModule {
@@ -289,6 +293,7 @@ export interface MultiAdapterModule {
   envAllowlist?: readonly string[];
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
+  modalities?: AdapterModalities;
 }
 
 export type AdapterModule = FlatAdapterModule | MultiAdapterModule;
