@@ -7,6 +7,7 @@ export * from "./run-workflow.ts";
 export * from "./harness-service.ts";
 export * from "./client.ts";
 export * from "./worker.ts";
+export * from "./http-api.ts";
 export * from "./manager.ts";
 
 // `types.ts` and `run-workflow.ts` both declare these names; the barrel exposes

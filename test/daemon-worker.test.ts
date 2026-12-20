@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   createDaemonClient,
   DAEMON_SERVICE_NAMES,
@@ -9,6 +12,9 @@ import {
 import type { DaemonExecutor } from "../src/daemon/executor.ts";
 import * as daemon from "../src/daemon/index.ts";
 import { bootstrapQuotaPolling, createWorkerFetch, registerDeployment, startWorker } from "../src/daemon/worker.ts";
+import type { DecisionProvider } from "../src/decisions/types.ts";
+import { clearCooldowns } from "../src/lib/cooldown.ts";
+import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 
 const MANIFEST_ACCEPT = "application/vnd.restate.endpointmanifest.v4+json";
 
@@ -110,6 +116,228 @@ describe("worker Restate endpoint", () => {
       const res = await fetch(`${baseUrl(server)}/healthz`, { method: "POST" });
       expect(res.status).not.toBe(200);
       await res.body?.cancel();
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
+
+// ── /v1 HTTP API mounted on the worker ─────────────────────────────────────
+
+const apiTmpDirs: string[] = [];
+const apiRuntimes: Runtime[] = [];
+
+afterEach(async () => {
+  clearCooldowns();
+  for (const rt of apiRuntimes.splice(0)) await rt.jobStore.shutdown();
+  for (const d of apiTmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const FIXTURE_ADAPTER = (name: string) => `
+export const name = ${JSON.stringify(name)};
+export const binary = "sh";
+export function injectContract(prompt) { return prompt; }
+export function buildArgs(prompt) { return ["true", prompt]; }
+export function parseResult(stdout, stderr, exitCode) { return { status: exitCode === 0 ? "done" : "failed", summary: stdout, artifacts: [], raw: stdout }; }
+`;
+
+interface ApiEnv {
+  runtime: Runtime;
+  ledgerPath: string;
+  budgetPath: string;
+  cooldownPath: string;
+  decideCalls: string[];
+}
+
+/** Hermetic Runtime: fixture adapters + temp state files, never the user's real state. */
+function apiEnv(): ApiEnv {
+  const dir = mkdtempSync(join(tmpdir(), "sdd-worker-api-"));
+  apiTmpDirs.push(dir);
+  const adaptersDir = join(dir, "adapters");
+  mkdirSync(adaptersDir);
+  writeFileSync(join(adaptersDir, "plain.ts"), FIXTURE_ADAPTER("plain"), "utf8");
+  writeFileSync(join(adaptersDir, "plain2.ts"), FIXTURE_ADAPTER("plain2"), "utf8");
+  const paths = {
+    ledgerPath: join(dir, "ledger.jsonl"),
+    budgetPath: join(dir, "budget.json"),
+    cooldownPath: join(dir, "cooldowns.json"),
+    quotaSamplesPath: join(dir, "quota-samples.jsonl"),
+    routerConfigPath: join(dir, "router.json"),
+    routeHistoryPath: join(dir, "route-history.jsonl"),
+  };
+  writeFileSync(paths.budgetPath, JSON.stringify({ gemini: { dailyUsd: 5, monthlyUsd: 50 } }), "utf8");
+  const runtime = createRuntime({ ...paths, adaptersDir, jobStoreOptions: { logDir: join(dir, "logs") } });
+  apiRuntimes.push(runtime);
+  return { runtime, ledgerPath: paths.ledgerPath, budgetPath: paths.budgetPath, cooldownPath: paths.cooldownPath, decideCalls: [] };
+}
+
+function fakeDecisionProvider(calls: string[]): DecisionProvider {
+  const model = "gemini-decisions-model";
+  return {
+    name: "gemini-decisions",
+    defaultModel: model,
+    models: [model],
+    modalities: { image: true, audio: true, video: true, pdf: true, json: true },
+    pricing: { [model]: { inputPerMTokUsd: 0.1, outputPerMTokUsd: 0 } },
+    supportsCaching: false,
+    maxQuestionsPerRequest: 100,
+    isConfigured: () => true,
+    async evaluateItem(input) {
+      calls.push(input.item.id);
+      return {
+        id: input.item.id,
+        ok: true,
+        answers: { q: { type: "boolean", probability: 0.9, answer: true, confidence: null } },
+        usage: { calls: 1, inputTokens: 10, outputTokens: 0, costUsd: 0.0001 },
+        seconds: 0.01,
+      };
+    },
+  };
+}
+
+async function startApiWorker(env: ApiEnv, version = "7.7.7") {
+  return startWorker({
+    exec: unreachableExecutor(),
+    port: 0,
+    version,
+    api: {
+      runtime: env.runtime,
+      binaryPresent: (b) => b === "sh",
+      decide: {
+        providers: [fakeDecisionProvider(env.decideCalls)],
+        ledgerPath: env.ledgerPath,
+        budgetPath: env.budgetPath,
+        cooldownPath: env.cooldownPath,
+      },
+    },
+  });
+}
+
+function jsonPost(url: string, body: unknown): Promise<Response> {
+  return fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+}
+
+function asRecord(v: unknown): Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error(`not an object: ${JSON.stringify(v)}`);
+  return { ...v };
+}
+
+function asArray(v: unknown): unknown[] {
+  if (!Array.isArray(v)) throw new Error(`not an array: ${JSON.stringify(v)}`);
+  return v;
+}
+
+describe("worker /v1 HTTP API (live loopback)", () => {
+  test("/v1/*, /healthz and /discover coexist on one 127.0.0.1 server", async () => {
+    const env = apiEnv();
+    const worker = await startApiWorker(env);
+    try {
+      expect(worker.hostname).toBe("127.0.0.1");
+
+      // /healthz keeps its exact shape.
+      const hz = await fetch(`${worker.url}/healthz`);
+      expect(hz.status).toBe(200);
+      expect(await hz.json()).toEqual({ ok: true, version: "7.7.7", services: [...DAEMON_SERVICE_NAMES] });
+
+      // /v1/health inherits the worker's version + services.
+      const health = await fetch(`${worker.url}/v1/health`);
+      expect(health.status).toBe(200);
+      const hb = asRecord(await health.json());
+      expect(hb.ok).toBe(true);
+      expect(hb.apiVersion).toBe("v1");
+      expect(hb.version).toBe("7.7.7");
+      expect(hb.services).toEqual([...DAEMON_SERVICE_NAMES]);
+      const endpoints = asArray(hb.endpoints).map((e) => `${asRecord(e).method} ${asRecord(e).path}`);
+      expect(endpoints).toContain("GET /v1/profiles");
+      expect(endpoints).toContain("POST /v1/gate");
+      expect(endpoints).toContain("POST /v1/decide");
+
+      // /v1/profiles reads the Runtime's (temp) router config.
+      const profiles = await fetch(`${worker.url}/v1/profiles`);
+      expect(profiles.status).toBe(200);
+      const pb = asRecord(await profiles.json());
+      const names = asArray(pb.profiles).map((p) => String(asRecord(p).name));
+      expect(names).toContain("default");
+      expect(names).toContain("review");
+
+      // /v1/gate delegates to runGate over the fixture adapters.
+      const gate = await jsonPost(`${worker.url}/v1/gate`, {
+        adapter: "plain",
+        candidates: ["plain", "plain2"],
+        cachedOnly: true,
+        allowMetered: true,
+      });
+      expect(gate.status).toBe(200);
+      const gb = asRecord(await gate.json());
+      expect(gb.ok).toBe(true);
+      expect(typeof gb.allow).toBe("boolean");
+      expect(gb.adapter).toBe("plain");
+      expect(asArray(gb.candidates).map((c) => asRecord(c).adapter).sort()).toEqual(["plain", "plain2"]);
+
+      // /v1/decide runs in-process through the injected (fake) provider.
+      const decide = await jsonPost(`${worker.url}/v1/decide`, {
+        questions: [{ id: "q", type: "boolean", instructions: "Is it good?" }],
+        items: [{ id: "a", parts: [{ type: "text", text: "hello" }] }],
+        provider: "gemini",
+      });
+      expect(decide.status).toBe(200);
+      const db = asRecord(await decide.json());
+      expect(db.ok).toBe(true);
+      expect(db.provider).toBe("gemini-decisions");
+      expect(asArray(db.results)).toHaveLength(1);
+      expect(env.decideCalls).toEqual(["a"]);
+
+      // Restate discovery is untouched.
+      const disc = await fetch(`${worker.url}/discover`, { headers: { accept: MANIFEST_ACCEPT } });
+      expect(disc.status).toBe(200);
+      const manifest = asRecord(await disc.json());
+      const services = asArray(manifest.services).map((s) => String(asRecord(s).name));
+      expect(services.sort()).toEqual([...DAEMON_SERVICE_NAMES].sort());
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("unknown /v1 routes are answered by the API (404 JSON), not Restate", async () => {
+    const worker = await startApiWorker(apiEnv());
+    try {
+      const res = await fetch(`${worker.url}/v1/nope`);
+      expect(res.status).toBe(404);
+      expect(res.headers.get("x-restate-server")).toBeNull();
+      const body = asRecord(await res.json());
+      expect(body.ok).toBe(false);
+      expect(typeof body.code).toBe("string");
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("without opts.api, /v1/health falls through to the Restate handler", async () => {
+    const server = serveLocal(createWorkerFetch({ exec: unreachableExecutor() }, "1.0.0"));
+    try {
+      const res = await fetch(`${baseUrl(server)}/v1/health`);
+      // Restate's own catch-all answer, not the API's JSON health body.
+      expect(res.headers.get("x-restate-server")).toContain("restate-sdk");
+      expect(res.headers.get("content-type")).not.toContain("application/json");
+      expect(await res.text()).not.toContain("apiVersion");
+      const hz = await fetch(`${baseUrl(server)}/healthz`);
+      expect(await hz.json()).toEqual({ ok: true, version: "1.0.0", services: [...DAEMON_SERVICE_NAMES] });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("an API-mounted fetch handler still serves /discover and refuses non-GET /healthz via Restate", async () => {
+    const env = apiEnv();
+    const server = serveLocal(createWorkerFetch({ exec: unreachableExecutor(), api: { runtime: env.runtime } }, "1.0.0"));
+    try {
+      const disc = await fetch(`${baseUrl(server)}/discover`, { headers: { accept: MANIFEST_ACCEPT } });
+      expect(disc.status).toBe(200);
+      const manifest = asRecord(await disc.json());
+      expect(manifest.protocolMode).toBe("REQUEST_RESPONSE");
+      const post = await fetch(`${baseUrl(server)}/healthz`, { method: "POST" });
+      expect(post.status).not.toBe(200);
+      await post.body?.cancel();
     } finally {
       await server.stop(true);
     }
@@ -343,5 +571,7 @@ describe("daemon barrel", () => {
     expect(typeof daemon.createSessionObject).toBe("function");
     expect(typeof daemon.createRunWorkflow).toBe("function");
     expect(typeof daemon.createHarnessService).toBe("function");
+    expect(typeof daemon.createHttpApiHandler).toBe("function");
+    expect(daemon.HTTP_API_PREFIX).toBe("/v1/");
   });
 });
