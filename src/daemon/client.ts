@@ -138,9 +138,9 @@ export interface DaemonHealth {
   services?: string[];
 }
 
-async function fetchWithin(url: string, signal: AbortSignal): Promise<Response | null> {
+async function fetchWithin(doFetch: typeof globalThis.fetch, url: string, signal: AbortSignal): Promise<Response | null> {
   try {
-    return await fetch(url, { signal });
+    return await doFetch(url, { signal });
   } catch {
     return null;
   }
@@ -155,13 +155,18 @@ function isRecord(v: unknown): v is Record<string, unknown> {
  * shared `timeoutMs` deadline. Never throws: an unreachable, slow, or
  * malformed endpoint reads as unhealthy.
  */
-export async function probeDaemonHealth(ingressUrl: string, workerUrl: string, timeoutMs = 300): Promise<DaemonHealth> {
+export async function probeDaemonHealth(
+  ingressUrl: string,
+  workerUrl: string,
+  timeoutMs = 300,
+  doFetch: typeof globalThis.fetch = globalThis.fetch,
+): Promise<DaemonHealth> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const [workerRes, restateRes] = await Promise.all([
-      fetchWithin(`${trimBase(workerUrl)}/healthz`, controller.signal),
-      fetchWithin(`${trimBase(ingressUrl)}/restate/health`, controller.signal),
+      fetchWithin(doFetch, `${trimBase(workerUrl)}/healthz`, controller.signal),
+      fetchWithin(doFetch, `${trimBase(ingressUrl)}/restate/health`, controller.signal),
     ]);
 
     let worker = false;
