@@ -165,7 +165,7 @@ Rules that keep routing honest:
 
 - **Explicit args win.** Caller `model`/`effort`/`kind`/`readOnly`/`serviceTier` beat the target's defaults, which beat the profile's. An unknown profile name is refused (`unknown_profile`), never replaced with `default`. `task` is a legacy alias; `profile` wins.
 - **Health beats weight.** The gate ranks by billing tier (prepaid first), then non-tight, then probe health, and only then by weight. Weights cannot move prepaid work onto a metered key.
-- **Weighted-deficit routing is deterministic.** With `routingMode: "weighted"` (or `"auto"` plus any explicit weight), equally healthy targets are ordered by `targetShare - actualShare`, where `actualShare` comes from recent *committed* selections. Only `dispatch(adapter:"auto")` (after a successful spawn) and `sdd route --commit` commit; `gate` and `ensemble` never do. Weight `0` takes a target out of auto-routing.
+- **Weighted-deficit routing is deterministic.** With `routingMode: "weighted"` (or `"auto"` plus any explicit weight), equally healthy targets are ordered by `targetShare - actualShare`, where `actualShare` comes from recent *committed* selections. Only `dispatch(adapter:"auto")` (after a successful spawn) `sdd route --commit`, and `POST /v1/gate` with `commit: true` commit; the `gate` tool and `ensemble` never do. Weight `0` takes a target out of auto-routing.
 - **agy tier-suffixed models pin effort.** `gemini-helium-low`, `gemini-4-neon-high`, and other agy models ending `-low|-medium|-high|-xhigh` carry no `effort`. Passing `effort` against one is an error; choose the model with the tier you want.
 - **Fallbacks use their own target.** When `fallback` moves a job, the primary's `model` and `serviceTier` never cross harnesses.
 

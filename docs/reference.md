@@ -125,7 +125,7 @@ Health still comes first. The gate ranks healthy candidates by billing tier (pre
 
 **Exclude.** `exclude` drops targets by bare adapter name (`agy`), `adapter:model` (`codex:gpt-6-luna`), or full target key. A target key is `adapter`, plus `#kind` for a non-default kind, plus `:model` when set (for example `agy#vision:gemini-4-carbon-high`).
 
-**Route commits.** Only a committed selection counts toward `actualShare`. `dispatch` with `adapter: "auto"` commits the winning target after the job spawns successfully. `sdd route --commit` commits from the CLI. The `gate` MCP tool, `sdd gate`, plain `sdd route`, and `ensemble` never commit.
+**Route commits.** Only a committed selection counts toward `actualShare`. `dispatch` with `adapter: "auto"` commits the winning target after the job spawns successfully. `sdd route --commit` commits from the CLI, and `POST /v1/gate` commits only with `commit: true`. The `gate` MCP tool, `sdd gate`, plain `sdd route`, and `ensemble` never commit.
 
 #### Using profiles on `dispatch` and `ensemble`
 
@@ -307,10 +307,10 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/health` | `GET` | `{ok, apiVersion: "v1", version, services, endpoints}` |
 | `/v1/adapters` | `GET` | `list_adapters` (kinds, capabilities, `modalities`, `PATH` presence) |
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
-| `/v1/gate` | `POST` | `gate` (read-only, never commits a route) |
+| `/v1/gate` | `POST` | `gate`, plus optional `cachedOnly` and `commit`. Read-only by default; `commit: true` appends the chosen route to `route-history.jsonl` when the decision allows (unlike the MCP `gate` tool, which never commits) |
 | `/v1/decide` | `POST` | `decide` (in-process, fail-closed budget). A body that names a local path (`requestPath`, `outputPath`, a media `path`) must give an absolute `cwd` |
 | `/v1/dispatch` | `POST` | `dispatch`, plus optional `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
-| `/v1/jobs` | `GET` | `list_jobs` (the worker's in-memory jobs only, no `jobs.jsonl` history); optional `?state=running\|done\|failed` |
+| `/v1/jobs` | `GET` | `list_jobs` (the worker's live jobs plus settled history it loaded from `jobs.jsonl` at startup; jobs another process spawned after that are not seen); optional `?state=running\|done\|failed` |
 | `/v1/jobs/:id` | `GET` | `status` + `result` (one job report) |
 | `/v1/jobs/:id/wait` | `POST` | `wait` (`timeoutMs`, max `600000`) |
 | `/v1/jobs/:id/cancel` | `POST` | `cancel` |
