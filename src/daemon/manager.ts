@@ -724,8 +724,8 @@ async function waitHealthy(r: Resolved, what: string, pid: number, logPath: stri
 }
 
 // Resolve explicit directories before the worker changes to its state directory.
-function workerPluginDirs(env: Env): string | undefined {
-  return env.SDD_PLUGIN_DIRS?.split(delimiter).map(s => s.trim()).filter(Boolean)
+function workerDirs(value: string | undefined): string | undefined {
+  return value?.split(delimiter).map(s => s.trim()).filter(Boolean)
     .map(path => resolve(path)).join(delimiter);
 }
 
@@ -793,8 +793,10 @@ async function startLocked(r: Resolved): Promise<StartDaemonResult> {
       r,
       workerDaemonEnv({ host: config.host, workerPort: config.workerPort, restateUrl: config.ingressUrl, restateAdminUrl: config.adminUrl }),
     );
-    const pluginDirs = workerPluginDirs(r.env);
-    if (pluginDirs) wEnv.SDD_PLUGIN_DIRS = pluginDirs;
+    for (const key of ["SDD_PLUGIN_DIRS", "SDD_ADAPTER_DIRS"]) {
+      const dirs = workerDirs(r.env[key]);
+      if (dirs !== undefined) wEnv[key] = dirs;
+    }
     const worker = deps.spawn({ argv: wArgv, env: wEnv, cwd: paths.stateDir, logPath: paths.workerLog });
     pidFile.worker = { pid: worker.pid, argv: wArgv, startedAt: new Date(deps.now()).toISOString() };
     spawned.push(pidFile.worker);
@@ -1004,8 +1006,8 @@ async function installLocked(r: Resolved, opts: LaunchAgentOptions): Promise<Lau
       restateAdminUrl: config.adminUrl,
       logPath: paths.workerLog,
       workingDirectory: paths.stateDir,
-      pluginDirs: workerPluginDirs(r.env),
-      adapterDirs: r.env.SDD_ADAPTER_DIRS,
+      pluginDirs: workerDirs(r.env.SDD_PLUGIN_DIRS),
+      adapterDirs: workerDirs(r.env.SDD_ADAPTER_DIRS),
       configHome: r.env.XDG_CONFIG_HOME,
       ...(pathEnv !== undefined ? { path: pathEnv } : {}),
     }),

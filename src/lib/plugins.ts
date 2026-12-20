@@ -41,9 +41,10 @@ export function defaultPluginDirs(): string[] {
 const filename = "sdd-plugin.json";
 
 function checkPath(root: string, path: string): string {
-  const real = realpathSync(path);
+  const real = realpathSync(resolve(path));
   if (real !== root && !real.startsWith(root + sep)) throw new Error(`outside bundle: ${path}`);
   const stat = statSync(real);
+  if (process.getuid && stat.uid !== process.getuid()) throw new Error(`not owned by current user: ${path}`);
   if (stat.mode & 0o022) throw new Error(`group/world writable: ${path}`);
   if (!stat.isDirectory() && !stat.isFile()) throw new Error(`invalid file: ${path}`);
   return real;
@@ -61,8 +62,9 @@ function checkTree(root: string, path = root): void {
 }
 
 function loadBundle(dir: string, reserved: Set<string>): Plugins {
-  if (lstatSync(dir).isSymbolicLink()) throw new Error("bundle directory is a symlink");
-  const root = realpathSync(dir);
+  const normalized = resolve(dir);
+  if (lstatSync(normalized).isSymbolicLink()) throw new Error("bundle directory is a symlink");
+  const root = realpathSync(normalized);
   checkTree(root);
   const data = manifest.parse(JSON.parse(readFileSync(checkPath(root, join(root, filename)), "utf8")));
   for (const name of Object.keys(data.profiles)) {

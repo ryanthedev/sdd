@@ -146,3 +146,10 @@ test("user profile overrides preserve plugin targets and do not mutate defaults"
   expect(plugins.profiles.smoke?.readOnly).toBeUndefined();
   expect(plugins.billingTier.offline).toBe("metered");
 });
+
+test("a trailing slash cannot bypass bundle symlink rejection", () => {
+  const alias = join(root, "alias");
+  symlinkSync(dir, alias);
+  expect(discoverPlugins([dir + "/"]).adapters).toHaveLength(1);
+  expect(discoverPlugins([alias + "/"]).adapters).toEqual([]);
+});

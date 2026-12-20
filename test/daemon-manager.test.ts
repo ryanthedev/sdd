@@ -699,3 +699,13 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
     expect(world.commands.filter((c) => c[1] === "bootout")).toHaveLength(0);
   });
 });
+
+test("worker resolves relative adapter directories before changing working directory", async () => {
+  const options = opts();
+  const env = { ...options.env, SDD_ADAPTER_DIRS: "adapters:/absolute:./more" };
+  const expected = join(process.cwd(), "adapters") + ":/absolute:" + join(process.cwd(), "more");
+  const { workerPlist } = await installLaunchAgents({ ...options, env });
+  expect(readFileSync(workerPlist, "utf8")).toContain(`<string>${expected}</string>`);
+  await startDaemon({ ...options, env });
+  expect(world.spawns[1]?.env.SDD_ADAPTER_DIRS).toBe(expected);
+});

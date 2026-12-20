@@ -480,7 +480,7 @@ Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, 
 
 ## Adapter plugin bundles
 
-Install a trusted bundle in `~/.config/sdd/plugins/<name>/` (or under `$XDG_CONFIG_HOME/sdd/plugins/`). SDD never searches the current project for plugins. To opt into other locations, set `SDD_PLUGIN_DIRS` to a PATH-style list of bundle directories or directories containing bundles. Use absolute paths for daemon deployments. Reinstall the worker LaunchAgent after changing its environment.
+Install a trusted bundle in `~/.config/sdd/plugins/<name>/` (or under `$XDG_CONFIG_HOME/sdd/plugins/`). SDD never searches the current project for plugins. To opt into other locations, set `SDD_PLUGIN_DIRS` to a PATH-style list of bundle directories or directories containing bundles. The daemon resolves relative entries in `SDD_PLUGIN_DIRS` and `SDD_ADAPTER_DIRS` from the directory where you start it or install the LaunchAgent. Reinstall the worker LaunchAgent after changing its environment.
 
 For example, put an adapter module named `acme.ts` that exports `name = "acme"` next to this `sdd-plugin.json`:
 
@@ -500,7 +500,7 @@ For example, put an adapter module named `acme.ts` that exports `name = "acme"` 
 ```
 
 - **Discovery order.** SDD loads built-ins, `SDD_ADAPTER_DIRS`, the user adapters directory, the user plugins directory, then `SDD_PLUGIN_DIRS`. Later external names win. SDD visits sibling bundles in sorted order. Built-in adapter and core profile names are reserved. Invalid bundles are skipped as a unit with a stderr diagnostic.
-- **Trust.** Modules run in the host process with the user's privileges. Review the code and probe commands before installation. Keep the bundle self-contained, use relative module paths, and remove group and world write permissions from directories and files. SDD rejects symlinked bundle directories and links that resolve outside the bundle.
+- **Trust.** Modules run in the host process with the user's privileges. Review the code and probe commands before installation. Keep the bundle self-contained, use relative module paths, and remove group and world write permissions from directories and files. On systems with `getuid`, the current user must own the bundle directory and its files and subdirectories. SDD rejects symlinked bundle directories and links that resolve outside the bundle.
 - **Environment.** The bundle allowlist overrides module allowlists. When neither is set, adapters get the standard base environment and user-authorized `SDD_EXTRA_ENV` only. This filtering applies to child processes. It does not sandbox module code.
 - **Routing.** Only `name` is required. Profiles use the router target format. Plugin adapters default to `metered`, the only accepted plugin tier. To authorize a different tier, set e.g. `{"billingTier":{"acme":"local"}}` in your own `router.json`. User profile settings also take precedence.
 - **Checks.** Run `sdd list-adapters`, `sdd profiles --json` and `sdd preflight`. Plugin checks resolve a binary on PATH and probe its first dotted version using `--version` by default. Their results appear under `plugins` and never change the video gate's `ok` or exit status.
