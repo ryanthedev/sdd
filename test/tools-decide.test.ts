@@ -224,6 +224,24 @@ describe("decide input handling", () => {
     expect(g.calls.length).toBe(0);
   });
 
+  test("a request file outside the cwd is refused unread", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "sdd-decide-req-outside-"));
+    try {
+      writeFileSync(join(outside, "req.json"), JSON.stringify({ questions, items: items(1) }));
+      let reads = 0;
+      const g = gem();
+      const r = await tool([g], { readText: () => { reads += 1; return "{}"; } }).handler({ requestPath: join(outside, "req.json") });
+      expect(structured(r).code).toBe("invalid_request_path");
+      expect(text(r)).toContain("inside the cwd");
+      const dotdot = await tool([g]).handler({ requestPath: "../req.json" });
+      expect(structured(dotdot).code).toBe("invalid_request_path");
+      expect(reads).toBe(0);
+      expect(g.calls.length).toBe(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   test("request JSON cannot lift media containment", async () => {
     const g = gem();
     const r = await tool([g]).handler({ questions, items: items(1), requestPath: undefined });

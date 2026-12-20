@@ -22,7 +22,7 @@
  * user's real ledger.
  */
 import { readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   type DecisionBatchOpts,
@@ -35,7 +35,7 @@ import {
   parseDecisionRequest,
   runDecisionBatch,
 } from "../decisions/index.ts";
-import { resolveContainedPath } from "../lib/path-barricade.ts";
+import { realpathOrNearest, resolveContainedPath } from "../lib/path-barricade.ts";
 import type { Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule, type ToolResult } from "./shared.ts";
 
@@ -79,7 +79,7 @@ export const inputShape = {
     .string()
     .min(1)
     .optional()
-    .describe("Path to a decision request JSON file (cwd-relative or absolute). Relative media paths resolve against its directory. Exclusive with inline questions/items."),
+    .describe("Path to a decision request JSON file inside the cwd (cwd-relative or absolute). Relative media paths resolve against its directory. Exclusive with inline questions/items."),
   provider: z
     .enum(PROVIDERS)
     .optional()
@@ -151,6 +151,22 @@ function skippedText(skipped: readonly DecisionRouteSkip[]): string {
 
 const ZERO_USAGE: DecisionUsage = { calls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 };
 
+/**
+ * Barricade `requestPath` and keep it inside the cwd (realpath containment, as
+ * for `outputPath`): its directory becomes an extra media root, so a request
+ * file outside the cwd would widen media containment. Throws TypeError.
+ */
+function resolveRequestPath(raw: string, cwd: string): string {
+  const base = resolve(cwd);
+  const resolved = resolveContainedPath("decide", raw, base, "requestPath");
+  const abs = isAbsolute(resolved) ? resolved : resolve(base, resolved);
+  const rel = relative(realpathOrNearest(base), realpathOrNearest(abs));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new TypeError(`decide: requestPath must be a file inside the cwd: ${raw}`);
+  }
+  return abs;
+}
+
 type RawLoad = { ok: true; raw: Record<string, unknown>; baseDir?: string } | { ok: false; code: string; error: string };
 
 function loadRaw(args: Input, cwd: string, readText: (path: string) => string): RawLoad {
@@ -161,7 +177,7 @@ function loadRaw(args: Input, cwd: string, readText: (path: string) => string): 
   if (args.requestPath !== undefined) {
     let path: string;
     try {
-      path = resolveContainedPath("decide", args.requestPath, cwd, "requestPath");
+      path = resolveRequestPath(args.requestPath, cwd);
     } catch (e) {
       return { ok: false, code: "invalid_request_path", error: friendlyMessage(e) };
     }
