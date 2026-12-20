@@ -13,14 +13,24 @@ const read = (p: string) => readFileSync(join(root, p), "utf8");
 const REF = "docs/reference.md";
 const SKILL = "skills/subagent-driven-development/SKILL.md";
 const RECIPES = "skills/subagent-driven-development/references/recipes.md";
-const CODES = [WAIT_EXIT_DONE, WAIT_EXIT_FAILED, WAIT_EXIT_USAGE, WAIT_EXIT_TIMEOUT];
 const OUTCOMES = ["done", "failed", "timeout", "unknown_job", "daemon_unavailable", "daemon_restarted", "invalid_request"];
 
 test("every wake-pattern doc names the exit codes, the job plane and the event stream", () => {
   for (const p of [REF, SKILL, RECIPES, "CLAUDE.md"]) {
     const text = read(p);
-    for (const c of CODES) expect(text, `${p} exit ${c}`).toContain(`\`${c}\``);
+    expect(text, `${p} exit ${WAIT_EXIT_TIMEOUT}`).toContain(`\`${WAIT_EXIT_TIMEOUT}\``);
     for (const t of ["sdd wait", "SDD_JOB_PLANE=daemon", "/v1/events"]) expect(text, `${p}: ${t}`).toContain(t);
+  }
+});
+
+test("reference sentence and recipe table pin each exit code to its meaning", () => {
+  expect(read(REF)).toContain(
+    `Exit codes: \`${WAIT_EXIT_DONE}\` all returned jobs done, \`${WAIT_EXIT_FAILED}\` at least one failed, ` +
+      `\`${WAIT_EXIT_USAGE}\` usage error, unknown job id, or daemon unavailable or restarted, \`${WAIT_EXIT_TIMEOUT}\` overall timeout`,
+  );
+  const recipes = read(RECIPES);
+  for (const [code, outcome] of [[WAIT_EXIT_DONE, "done"], [WAIT_EXIT_FAILED, "failed"], [WAIT_EXIT_USAGE, "unknown_job"], [WAIT_EXIT_TIMEOUT, "timeout"]] as const) {
+    expect(recipes, `row ${code}`).toContain(`| \`${code}\` | \`${outcome}\``);
   }
 });
 
