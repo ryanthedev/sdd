@@ -25,9 +25,10 @@
  *   (zero tokens, no model call) via `limits.ts`'s `"cli-stdout"` transport and
  *   parses weekly usage meters (`all models`, `Fable`, etc.) into UsageSnapshot.
  */
+import { dirname, resolve } from "node:path";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
 import type { FlatAdapterModule, LimitsProbe } from "./types.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "claude";
@@ -37,6 +38,7 @@ export const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
 export const supportsReadOnly = true;
+export const modalities = { image: true, pdf: true } as const;
 
 /**
  * Curated CLI aliases documented by `claude --help` (`--model`). Full model IDs
@@ -51,6 +53,13 @@ export const models: readonly ModelInfo[] = [
 ];
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
+  for (const key of ["audio", "video"] as const) {
+    const files = opts[key];
+    if (files !== undefined && (!Array.isArray(files) || files.length > 0)) {
+      throw new TypeError(`claude: opts.${key} unsupported. Claude Code has no native audio/video ingestion. Use agy or whisper.`);
+    }
+  }
+  const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
   const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
 
@@ -77,8 +86,13 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     }
     argv.push("--effort", effort);
   }
-  if (addDir !== undefined) {
-    argv.push("--add-dir", addDir);
+  const directories = new Set<string>();
+  if (addDir !== undefined) directories.add(resolve(addDir));
+  for (const image of images) directories.add(resolve(dirname(image)));
+  for (const directory of directories) argv.push("--add-dir", directory);
+
+  if (images.length > 0) {
+    prompt += `\n\nAttached image file(s) to inspect:\n- ${images.join("\n- ")}`;
   }
 
   // Structural flag order: `-p` and prompt are ALWAYS last.
@@ -257,6 +271,7 @@ const _check: FlatAdapterModule = {
   name,
   effortLevels,
   supportsReadOnly,
+  modalities,
   models,
   readLimits,
   parseLimits,

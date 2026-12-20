@@ -76,6 +76,7 @@ test("claude is discovered via directory scan with effortLevels, supportsReadOnl
   expect(found).toBeDefined();
   expect(found!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max"]);
   expect(found!.supportsReadOnly).toBe(true);
+  expect(found!.modalities).toEqual({ image: true, pdf: true });
   expect(found!.models?.map((m) => m.id)).toEqual(["opus", "sonnet", "fable", "haiku"]);
   expect(found!.readLimits).toEqual({
     transport: "cli-stdout",
@@ -83,4 +84,37 @@ test("claude is discovered via directory scan with effortLevels, supportsReadOnl
     args: ["-p", "/usage", "--no-session-persistence", "--output-format", "text"],
   });
   expect(typeof found!.parseLimits).toBe("function");
+});
+
+test("claude grants each image directory once and lists absolute paths in the final prompt", () => {
+  const argv = claude.buildArgs("compare", {
+    cwd: "/tmp/work",
+    addDir: "refs",
+    images: ["refs/a.png", "/tmp/screens/b c.png", "/tmp/screens/d.jpg"],
+  });
+  expect(argv.slice(3)).toEqual([
+    "--add-dir",
+    "/tmp/work/refs",
+    "--add-dir",
+    "/tmp/screens",
+    "-p",
+    "compare\n\nAttached image file(s) to inspect:\n- /tmp/work/refs/a.png\n- /tmp/screens/b c.png\n- /tmp/screens/d.jpg",
+  ]);
+});
+
+test("claude validates every image path", () => {
+  expect(() => claude.buildArgs("p", { cwd: "/tmp/work", images: ["ok.png", "../escape.png"] }))
+    .toThrow(/opts\.images\[1\]/);
+});
+
+test("claude leaves argv unchanged for empty media lists", () => {
+  expect(claude.buildArgs("p", { images: [], audio: [], video: [] })).toEqual(claude.buildArgs("p", {}));
+});
+
+test("claude rejects audio and video with guidance", () => {
+  for (const opts of [{ audio: ["clip.wav"] }, { video: ["clip.mp4"] }]) {
+    const build = () => claude.buildArgs("p", opts);
+    expect(build).toThrow(TypeError);
+    expect(build).toThrow(/Claude Code has no native audio\/video ingestion.*agy or whisper/);
+  }
 });
