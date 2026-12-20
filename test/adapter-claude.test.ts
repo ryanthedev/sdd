@@ -76,6 +76,7 @@ test("claude is discovered via directory scan with effortLevels, supportsReadOnl
   expect(found).toBeDefined();
   expect(found!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max"]);
   expect(found!.supportsReadOnly).toBe(true);
+  expect(found!.supportsSessions).toBe(true);
   expect(found!.modalities).toEqual({ image: true, pdf: true });
   expect(found!.models?.map((m) => m.id)).toEqual(["opus", "sonnet", "fable", "haiku"]);
   expect(found!.readLimits).toEqual({
@@ -117,4 +118,45 @@ test("claude rejects audio and video with guidance", () => {
     expect(build).toThrow(TypeError);
     expect(build).toThrow(/Claude Code has no native audio\/video ingestion.*agy or whisper/);
   }
+});
+
+test("claude persists new, resumed, and forked sessions with JSON output before -p", () => {
+  for (const [opts, flags] of [
+    [{ stateful: true }, []],
+    [{ sessionId: "new" }, ["--session-id", "new"]],
+    [{ resumeSessionId: "old" }, ["--resume", "old"]],
+    [{ resumeSessionId: "old", forkSession: true }, ["--resume", "old", "--fork-session"]],
+    [{ resumeSessionId: "old", forkSession: true, sessionId: "new" },
+      ["--resume", "old", "--fork-session", "--session-id", "new"]],
+  ] as const) {
+    expect(claude.buildArgs("review", opts)).toEqual([
+      "claude", "--dangerously-skip-permissions", ...flags, "--output-format", "json", "-p", "review",
+    ]);
+  }
+  expect(claude.buildArgs("p", { stateful: false })).toEqual(claude.buildArgs("p", {}));
+});
+
+test("claude rejects invalid IDs and conflicting sessions", () => {
+  for (const key of ["sessionId", "resumeSessionId"]) {
+    for (const value of ["", "  ", "--help", "a\nb", "x\0", "x\x7f", "x\x85", 42, null]) {
+      expect(() => claude.buildArgs("p", { [key]: value })).toThrow(TypeError);
+    }
+  }
+  expect(() => claude.buildArgs("p", { sessionId: "new", resumeSessionId: "old" })).toThrow(TypeError);
+});
+
+test("claude checks the inner review and keeps the session ID even on failure", () => {
+  const review = "VERDICT: ok\n## Findings\nNone.";
+  const parse = (result: string, is_error = false, code = 0) =>
+    claude.parseResult(JSON.stringify({ session_id: "abc", result, is_error }), "", code);
+  expect(parse(review)).toMatchObject({ status: "done", summary: review, vendorSessionId: "abc" });
+  for (const failure of [parse(review, true), parse(review, false, 1), parse("VERDICT: ok"), parse("## Findings")]) {
+    expect(failure).toMatchObject({ status: "failed", vendorSessionId: "abc" });
+  }
+});
+
+test("claude preserves plain reviews starting with braces and ignores unrelated JSON", () => {
+  const raw = "{example}\nVERDICT: ok\n## Findings\nNone.\n";
+  expect(claude.parseResult(raw, "", 0)).toEqual({ status: "done", summary: raw.trim(), raw, artifacts: [] });
+  expect(claude.parseResult(JSON.stringify({ result: raw }), "", 0).status).toBe("failed");
 });
