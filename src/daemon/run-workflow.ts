@@ -22,7 +22,12 @@ import {
   type WorkflowSharedContext,
 } from "@restatedev/restate-sdk/fetch";
 import { DEFAULT_ENGINE_CONCURRENCY } from "../decisions/engine.ts";
-import { DEFAULT_MAX_COST_USD } from "../decisions/schema.ts";
+import {
+  DecisionSchemaError,
+  DEFAULT_MAX_COST_USD,
+  validateCanonicalDecisionItems,
+  validateCanonicalDecisionQuestions,
+} from "../decisions/schema.ts";
 import type { DecisionItem, DecisionQuestion, DecisionRequest, DecisionResponse } from "../decisions/types.ts";
 import { DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor, type EvaluateDecisionOptions } from "./executor.ts";
 import {
@@ -116,6 +121,17 @@ export interface WaitSignalWorkflowStep extends RunWorkflowStepBase {
   timeoutMs?: number;
 }
 
+/**
+ * Durable typed-decision step executed inside `ctx.run(step.key, ...)`.
+ *
+ * Partial-failure policy: a `decide` step is marked `"done"` only when every
+ * item succeeds and the batch is not stopped early (`failed === 0`,
+ * `skipped === 0`, `stopped === undefined`). Any failed item, skipped item, or
+ * early stop (e.g. `"budget"`, `"deadline"`, `"fatal"`, `"circuit"`) marks the
+ * step `"failed"` while preserving the partial `DecisionResponse` in
+ * `status.outputs[key].decision`. Downstream steps execute on incomplete
+ * decisions only when `continueOnError: true`.
+ */
 export interface DecideWorkflowStep extends RunWorkflowStepBase {
   kind: "decide";
   questions: DecisionQuestion[];
@@ -375,40 +391,41 @@ function validateInput(input: RunWorkflowInput): void {
         }
         break;
       case "decide":
-        if (!Array.isArray(step.questions) || step.questions.length === 0) {
-          throw new TerminalError(`RunWorkflow: decide step "${step.key}" requires a non-empty questions array`, {
+        try {
+          validateCanonicalDecisionQuestions(step.questions);
+          validateCanonicalDecisionItems(step.items);
+        } catch (err) {
+          if (err instanceof DecisionSchemaError) {
+            throw new TerminalError(`RunWorkflow: decide step "${step.key}": ${err.message}`, { errorCode: 400 });
+          }
+          throw err;
+        }
+        if (step.provider !== undefined && (typeof step.provider !== "string" || step.provider.trim() === "")) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" provider must be a non-empty string`, {
             errorCode: 400,
           });
         }
-        for (let qIdx = 0; qIdx < step.questions.length; qIdx++) {
-          const q = step.questions[qIdx];
-          if (!q || typeof q.id !== "string" || q.id.trim() === "" || typeof q.instructions !== "string" || q.instructions.trim() === "") {
-            throw new TerminalError(
-              `RunWorkflow: decide step "${step.key}" question at index ${qIdx} requires non-empty id and instructions`,
-              { errorCode: 400 },
-            );
-          }
-        }
-        if (!Array.isArray(step.items) || step.items.length === 0) {
-          throw new TerminalError(`RunWorkflow: decide step "${step.key}" requires a non-empty items array`, {
+        if (step.model !== undefined && (typeof step.model !== "string" || step.model.trim() === "")) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" model must be a non-empty string`, {
             errorCode: 400,
           });
         }
-        for (let itemIdx = 0; itemIdx < step.items.length; itemIdx++) {
-          const item = step.items[itemIdx];
-          if (!item || typeof item.id !== "string" || item.id.trim() === "" || !Array.isArray(item.parts) || item.parts.length === 0) {
-            throw new TerminalError(
-              `RunWorkflow: decide step "${step.key}" item at index ${itemIdx} requires a non-empty id and parts array`,
-              { errorCode: 400 },
-            );
-          }
+        if (step.cwd !== undefined && (typeof step.cwd !== "string" || step.cwd.trim() === "")) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" cwd must be a non-empty string`, {
+            errorCode: 400,
+          });
         }
-        if (step.maxCostUsd !== undefined && (!Number.isFinite(step.maxCostUsd) || step.maxCostUsd <= 0)) {
+        if (step.allowFallback !== undefined && typeof step.allowFallback !== "boolean") {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" allowFallback must be a boolean`, {
+            errorCode: 400,
+          });
+        }
+        if (step.maxCostUsd !== undefined && (typeof step.maxCostUsd !== "number" || !Number.isFinite(step.maxCostUsd) || step.maxCostUsd <= 0)) {
           throw new TerminalError(`RunWorkflow: decide step "${step.key}" maxCostUsd must be positive`, {
             errorCode: 400,
           });
         }
-        if (step.concurrency !== undefined && (!Number.isInteger(step.concurrency) || step.concurrency < 1)) {
+        if (step.concurrency !== undefined && (typeof step.concurrency !== "number" || !Number.isInteger(step.concurrency) || step.concurrency < 1)) {
           throw new TerminalError(`RunWorkflow: decide step "${step.key}" concurrency must be a positive integer`, {
             errorCode: 400,
           });
@@ -790,13 +807,27 @@ async function executeDecideStep(
 
   const response = outcome.response;
   const summary = formatDecisionSummary(response);
-  if (response.summary.ok === 0 && (response.summary.failed > 0 || response.summary.skipped > 0)) {
-    const firstFailed = response.results.find((r) => !r.ok);
-    const reason = firstFailed && !firstFailed.ok
-      ? `${firstFailed.errorCode ? `${firstFailed.errorCode}: ` : ""}${firstFailed.error}`
-      : response.summary.stopped
-        ? `stopped: ${response.summary.stopped}`
-        : "all decision items failed";
+  const { items: totalItems, ok: okCount, failed: failedCount, skipped: skippedCount, stopped } = response.summary;
+  // Partial-failure policy: a decide step succeeds only when every item
+  // succeeded and the batch was not stopped early. Any failed item, skipped
+  // item, or early stop marks the step failed (preserving partial results in
+  // `decision`) so downstream steps never run on incomplete decisions unless
+  // `continueOnError: true`.
+  if (failedCount > 0 || skippedCount > 0 || stopped !== undefined) {
+    const firstFailed = response.results.find((r) => !r.ok && r.skipped !== true) ?? response.results.find((r) => !r.ok);
+    const firstDetail =
+      firstFailed && !firstFailed.ok
+        ? `${firstFailed.errorCode ? `${firstFailed.errorCode}: ` : ""}${firstFailed.error}`
+        : undefined;
+    let reason: string;
+    if (stopped !== undefined) {
+      reason = `decision batch stopped (${stopped}): ${okCount}/${totalItems} ok, ${failedCount} failed, ${skippedCount} skipped`;
+    } else if (okCount === 0) {
+      reason = firstDetail ?? "all decision items failed";
+    } else {
+      const counts = `decision batch partially failed (${okCount}/${totalItems} ok, ${failedCount} failed, ${skippedCount} skipped)`;
+      reason = firstDetail ? `${counts}: ${firstDetail}` : counts;
+    }
     return {
       kind: "decide",
       status: "failed",

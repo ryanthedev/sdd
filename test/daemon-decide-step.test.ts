@@ -464,6 +464,253 @@ describe("RunWorkflow decide step validation", () => {
       await expect(handlers.run(harness.createContext(), input)).rejects.toThrow(TerminalError);
     }
   });
+
+  test("rejects malformed parts and question variants from JSON with TerminalError before ctx.run", async () => {
+    const { exec, decisionCalls } = makeFakeExecutor();
+    const handlers = createRunWorkflowHandlers(exec);
+
+    const validQuestion = { id: "is_urgent", type: "boolean", instructions: "Is it urgent?" };
+    const validItem = { id: "i1", parts: [{ type: "text", text: "ok" }] };
+
+    const malformedPayloads: Array<{ label: string; raw: Record<string, unknown> }> = [
+      // Malformed parts (previously passed validation and threw TypeError in interpolateDecisionItems)
+      {
+        label: "parts containing null",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [null] }] }] },
+      },
+      {
+        label: "text part missing text field",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "text" }] }] }] },
+      },
+      {
+        label: "text part with non-string text",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "text", text: 42 }] }] }] },
+      },
+      {
+        label: "json part with primitive data",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "json", data: "not-an-object" }] }] }] },
+      },
+      {
+        label: "json part with array containing non-object",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "json", data: [{ ok: true }, 123] }] }] }] },
+      },
+      {
+        label: "unsupported part type",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "binary", data: "abc" }] }] }] },
+      },
+      {
+        label: "media part missing source",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion], items: [{ id: "i1", parts: [{ type: "image" }] }] }] },
+      },
+      {
+        label: "media part with non-https uri",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [{ id: "i1", parts: [{ type: "image", source: { kind: "uri", uri: "file:///etc/passwd" } }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "media part with YouTube uri",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [{ id: "i1", parts: [{ type: "video", source: { kind: "uri", uri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" } }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "media part with invalid base64 data",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [{ id: "i1", parts: [{ type: "pdf", source: { kind: "data", data: "not base64 ***" } }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "non-image part with resolution",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [{ id: "i1", parts: [{ type: "pdf", source: { kind: "path", path: "doc.pdf" }, resolution: "high" }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "image part with invalid resolution",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [{ id: "i1", parts: [{ type: "image", source: { kind: "path", path: "pic.png" }, resolution: "extreme" }] }],
+            },
+          ],
+        },
+      },
+      {
+        label: "duplicate item id",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [validItem, { id: "i1", parts: [{ type: "text", text: "dup" }] }],
+            },
+          ],
+        },
+      },
+      // Malformed question variants
+      {
+        label: "null question element",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [null], items: [validItem] }] },
+      },
+      {
+        label: "invalid question id characters",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [{ id: "bad id!", type: "boolean", instructions: "ok?" }], items: [validItem] }] },
+      },
+      {
+        label: "duplicate question id",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [validQuestion, { ...validQuestion }], items: [validItem] }] },
+      },
+      {
+        label: "unknown question type",
+        raw: { steps: [{ kind: "decide", key: "d1", questions: [{ id: "q1", type: "freeform", instructions: "describe" }], items: [validItem] }] },
+      },
+      {
+        label: "boolean question with non-string trueDescription",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [{ id: "q1", type: "boolean", instructions: "ok?", trueDescription: 123 }],
+              items: [validItem],
+            },
+          ],
+        },
+      },
+      {
+        label: "choice question with fewer than two options",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [{ id: "q1", type: "choice", instructions: "pick", options: [{ label: "only", description: "" }] }],
+              items: [validItem],
+            },
+          ],
+        },
+      },
+      {
+        label: "choice question with duplicate option labels",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [
+                {
+                  id: "q1",
+                  type: "choice",
+                  instructions: "pick",
+                  options: [
+                    { label: "bug", description: "a" },
+                    { label: "bug", description: "b" },
+                  ],
+                },
+              ],
+              items: [validItem],
+            },
+          ],
+        },
+      },
+      {
+        label: "choice question with non-string option description",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [
+                {
+                  id: "q1",
+                  type: "choice",
+                  instructions: "pick",
+                  options: [
+                    { label: "a", description: "ok" },
+                    { label: "b", description: null },
+                  ],
+                },
+              ],
+              items: [validItem],
+            },
+          ],
+        },
+      },
+      {
+        label: "score question with missing rubric",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [{ id: "q1", type: "score", instructions: "rate" }],
+              items: [validItem],
+            },
+          ],
+        },
+      },
+      {
+        label: "non-boolean allowFallback",
+        raw: {
+          steps: [
+            {
+              kind: "decide",
+              key: "d1",
+              questions: [validQuestion],
+              items: [validItem],
+              allowFallback: "yes",
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const { label, raw } of malformedPayloads) {
+      const harness = new FakeWorkflowHarness();
+      const deserialized: RunWorkflowInput = JSON.parse(JSON.stringify(raw));
+      try {
+        await handlers.run(harness.createContext(), deserialized);
+        throw new Error(`expected TerminalError for ${label}`);
+      } catch (err) {
+        expect(err, label).toBeInstanceOf(TerminalError);
+        expect(harness.runLog, label).toHaveLength(0);
+      }
+    }
+    expect(decisionCalls).toHaveLength(0);
+  });
 });
 
 describe("RunWorkflow decide step execution, interpolation, and replay safety", () => {
@@ -755,6 +1002,170 @@ describe("RunWorkflow decide step failure handling & continueOnError", () => {
     expect(r2.status).toBe("failed");
     expect(r2.error).toBe("bad decision config");
   });
+
+  test("partial failure (1 ok, 1 failed) fails step and blocks downstream steps unless continueOnError is true", async () => {
+    const partialResponse = makeDecisionResponse({
+      results: [
+        makeDecisionResponse().results[0]!,
+        { id: "item-2", ok: false, error: "upstream 503", errorCode: "transient" },
+      ],
+      summary: { items: 2, ok: 1, failed: 1, skipped: 0 },
+    });
+
+    const { exec, dispatches } = makeFakeExecutor({
+      onEvaluateDecision: async () => ({
+        ok: true,
+        dryRun: false,
+        response: partialResponse,
+        byProvider: [
+          {
+            provider: partialResponse.provider,
+            model: partialResponse.model,
+            items: 2,
+            ok: 1,
+            failed: 1,
+            usage: partialResponse.usage,
+          },
+        ],
+        skipped: [],
+      }),
+    });
+    const handlers = createRunWorkflowHandlers(exec);
+
+    // Default (continueOnError omitted / false): fail workflow, preserve partial decision output, block downstream step.
+    const h1 = new FakeWorkflowHarness();
+    const stopped = await handlers.run(h1.createContext(), {
+      steps: [
+        {
+          kind: "decide",
+          key: "triage",
+          questions: SAMPLE_QUESTIONS,
+          items: [
+            { id: "item-1", parts: [{ type: "text", text: "first" }] },
+            { id: "item-2", parts: [{ type: "text", text: "second" }] },
+          ],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "Verdict:\n{{steps.triage.summary}}" },
+      ],
+    });
+    expect(stopped.status).toBe("failed");
+    expect(stopped.currentStep).toBe("triage");
+    expect(stopped.error).toContain("partially failed (1/2 ok, 1 failed, 0 skipped)");
+    expect(stopped.error).toContain("transient: upstream 503");
+    expect(stopped.outputs["triage"]?.status).toBe("failed");
+    expect(stopped.outputs["triage"]?.decision).toEqual(partialResponse);
+    expect(stopped.outputs["after"]).toBeUndefined();
+    expect(dispatches).toHaveLength(0);
+
+    // With continueOnError: true: step stays marked failed with partial output, downstream step executes.
+    const h2 = new FakeWorkflowHarness();
+    const continued = await handlers.run(h2.createContext(), {
+      steps: [
+        {
+          kind: "decide",
+          key: "triage",
+          continueOnError: true,
+          questions: SAMPLE_QUESTIONS,
+          items: [
+            { id: "item-1", parts: [{ type: "text", text: "first" }] },
+            { id: "item-2", parts: [{ type: "text", text: "second" }] },
+          ],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "Verdict:\n{{steps.triage.summary}}" },
+      ],
+    });
+    expect(continued.status).toBe("done");
+    expect(continued.completedSteps).toEqual(["triage", "after"]);
+    expect(continued.outputs["triage"]?.status).toBe("failed");
+    expect(continued.outputs["triage"]?.decision).toEqual(partialResponse);
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]?.prompt).toContain("item-1: is_urgent=true");
+    expect(dispatches[0]?.prompt).toContain("item-2: failed (transient: upstream 503)");
+  });
+
+  test("batch stopped by cost limit (1 ok, 2 skipped) fails step and blocks downstream steps unless continueOnError is true", async () => {
+    const budgetStoppedResponse = makeDecisionResponse({
+      results: [
+        makeDecisionResponse().results[0]!,
+        { id: "item-2", ok: false, error: "skipped: the batch's budget cap was reached", skipped: true },
+        { id: "item-3", ok: false, error: "skipped: the batch's budget cap was reached", skipped: true },
+      ],
+      summary: { items: 3, ok: 1, failed: 0, skipped: 2, stopped: "budget" },
+    });
+
+    const { exec, dispatches } = makeFakeExecutor({
+      onEvaluateDecision: async () => ({
+        ok: true,
+        dryRun: false,
+        response: budgetStoppedResponse,
+        byProvider: [
+          {
+            provider: budgetStoppedResponse.provider,
+            model: budgetStoppedResponse.model,
+            items: 1,
+            ok: 1,
+            failed: 0,
+            usage: budgetStoppedResponse.usage,
+          },
+        ],
+        skipped: [],
+      }),
+    });
+    const handlers = createRunWorkflowHandlers(exec);
+
+    // Default (continueOnError false): fail workflow and do not run downstream step on incomplete batch.
+    const h1 = new FakeWorkflowHarness();
+    const stopped = await handlers.run(h1.createContext(), {
+      steps: [
+        {
+          kind: "decide",
+          key: "triage",
+          continueOnError: false,
+          maxCostUsd: 0.01,
+          questions: SAMPLE_QUESTIONS,
+          items: [
+            { id: "item-1", parts: [{ type: "text", text: "a" }] },
+            { id: "item-2", parts: [{ type: "text", text: "b" }] },
+            { id: "item-3", parts: [{ type: "text", text: "c" }] },
+          ],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "Followup: {{steps.triage.summary}}" },
+      ],
+    });
+    expect(stopped.status).toBe("failed");
+    expect(stopped.currentStep).toBe("triage");
+    expect(stopped.error).toBe("decision batch stopped (budget): 1/3 ok, 0 failed, 2 skipped");
+    expect(stopped.outputs["triage"]?.status).toBe("failed");
+    expect(stopped.outputs["triage"]?.decision).toEqual(budgetStoppedResponse);
+    expect(stopped.outputs["after"]).toBeUndefined();
+    expect(dispatches).toHaveLength(0);
+
+    // With continueOnError: true: workflow continues with partial decision preserved.
+    const h2 = new FakeWorkflowHarness();
+    const continued = await handlers.run(h2.createContext(), {
+      steps: [
+        {
+          kind: "decide",
+          key: "triage",
+          continueOnError: true,
+          maxCostUsd: 0.01,
+          questions: SAMPLE_QUESTIONS,
+          items: [
+            { id: "item-1", parts: [{ type: "text", text: "a" }] },
+            { id: "item-2", parts: [{ type: "text", text: "b" }] },
+            { id: "item-3", parts: [{ type: "text", text: "c" }] },
+          ],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "Followup:\n{{steps.triage.summary}}" },
+      ],
+    });
+    expect(continued.status).toBe("done");
+    expect(continued.completedSteps).toEqual(["triage", "after"]);
+    expect(continued.outputs["triage"]?.status).toBe("failed");
+    expect(continued.outputs["triage"]?.decision?.summary.stopped).toBe("budget");
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]?.prompt).toContain("item-2: failed (skipped: the batch's budget cap was reached)");
+  });
 });
 
 describe("createRuntimeExecutor.evaluateDecision wiring", () => {
@@ -836,5 +1247,104 @@ describe("createRuntimeExecutor.evaluateDecision wiring", () => {
     const ledgerEntry = JSON.parse(ledgerRaw);
     expect(ledgerEntry.adapter).toBe("gemini-decisions");
     expect(ledgerEntry.kind).toBe("decision");
+  });
+
+  test("marks workflow failed when real runDecisionBatch stops mid-batch on maxCostUsd", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sdd-decide-budget-"));
+    dirs.push(dir);
+    const ledgerPath = join(dir, "ledger.jsonl");
+    const budgetPath = join(dir, "budget.json");
+    const cooldownPath = join(dir, "cooldowns.json");
+    writeFileSync(
+      budgetPath,
+      JSON.stringify({
+        "gemini-decisions": { dailyUsd: 10, monthlyUsd: 100 },
+      }),
+    );
+
+    const fakeProvider: DecisionProvider = {
+      name: "gemini-decisions",
+      defaultModel: "gemini-2.5-flash",
+      models: ["gemini-2.5-flash"],
+      modalities: { json: true, image: true },
+      pricing: { "gemini-2.5-flash": { inputPerMTokUsd: 0.15, outputPerMTokUsd: 0.6 } },
+      supportsCaching: false,
+      maxQuestionsPerRequest: 20,
+      isConfigured: () => true,
+      async evaluateItem({ item }) {
+        // First item consumes the full 0.05 USD per-job cap so item-2 must be skipped.
+        return {
+          id: item.id,
+          ok: true,
+          answers: {
+            is_urgent: { type: "boolean", probability: 0.9, answer: true, confidence: 0.8 },
+          },
+          usage: { calls: 1, inputTokens: 100, outputTokens: 10, costUsd: 0.05 },
+          seconds: 0.05,
+        };
+      },
+    };
+
+    const rt = createRuntime({ ledgerPath, budgetPath, cooldownPath });
+    const runtimeExec = createRuntimeExecutor(rt, { now: () => 1_700_000_000_000 });
+    const dispatches: HarnessDispatchInput[] = [];
+    const exec: DaemonExecutor = {
+      ...runtimeExec,
+      executeHarness: async (input) => {
+        dispatches.push(input);
+        return {
+          jobId: "job-1",
+          adapter: input.adapter,
+          kind: "default",
+          status: "done",
+          summary: "ran",
+          artifacts: [],
+          logPath: "/tmp/fake.log",
+          exitCode: 0,
+          startedAtMs: 1_000,
+          finishedAtMs: 1_010,
+        };
+      },
+      evaluateDecision: (req, evalOpts) =>
+        runtimeExec.evaluateDecision!(req, {
+          ...evalOpts,
+          providers: [fakeProvider],
+        }),
+    };
+
+    const handlers = createRunWorkflowHandlers(exec);
+    const harness = new FakeWorkflowHarness();
+    const final = await handlers.run(harness.createContext(), {
+      cwd: dir,
+      steps: [
+        {
+          kind: "decide",
+          key: "triage",
+          provider: "gemini",
+          maxCostUsd: 0.05,
+          concurrency: 1,
+          questions: [{ id: "is_urgent", type: "boolean", instructions: "Urgent?" }],
+          items: [
+            { id: "item-1", parts: [{ type: "text", text: "first item" }] },
+            { id: "item-2", parts: [{ type: "text", text: "second item" }] },
+          ],
+        },
+        { kind: "dispatch", key: "after", adapter: "claude", prompt: "should not run" },
+      ],
+    });
+
+    expect(final.status).toBe("failed");
+    expect(final.currentStep).toBe("triage");
+    expect(final.error).toBe("decision batch stopped (budget): 1/2 ok, 0 failed, 1 skipped");
+    expect(final.outputs["triage"]?.status).toBe("failed");
+    expect(final.outputs["triage"]?.decision?.summary).toEqual({
+      items: 2,
+      ok: 1,
+      failed: 0,
+      skipped: 1,
+      stopped: "budget",
+    });
+    expect(final.outputs["after"]).toBeUndefined();
+    expect(dispatches).toHaveLength(0);
   });
 });
