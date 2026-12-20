@@ -6,7 +6,8 @@
  * etc. are caught from the JobStore call) into a clean MCP result.
  */
 import { z } from "zod";
-import type { AdapterModalities, DispatchOpts } from "../types.ts";
+import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
+import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
@@ -213,28 +214,6 @@ export const inputShape = {
 
 export type DispatchInput = z.output<z.ZodObject<typeof inputShape>>;
 type Input = DispatchInput;
-
-type MediaModality = "image" | "audio" | "video";
-
-/** Media modalities the caller attached (non-empty `images`/`audio`/`video`), in a stable order. */
-function requestedModalities(args: Pick<Input, "images" | "audio" | "video">): MediaModality[] {
-  const out: MediaModality[] = [];
-  if (args.images !== undefined && args.images.length > 0) out.push("image");
-  if (args.audio !== undefined && args.audio.length > 0) out.push("audio");
-  if (args.video !== undefined && args.video.length > 0) out.push("video");
-  return out;
-}
-
-/**
- * Requested modalities the RESOLVED capability does NOT consume. Checked per
- * kind, not per harness: agy's default kind reads attachments but its `image`
- * kind ignores them, so an adapter-wide check would let a dispatch succeed
- * without ever processing the media. Absent flag = unsupported.
- */
-function missingModalities(unit: WorkUnit, wanted: readonly MediaModality[]): MediaModality[] {
-  const declared: AdapterModalities = unit.modalities ?? {};
-  return wanted.filter((m) => declared[m] !== true);
-}
 
 /** `adapter` or `adapter#kind` for every capability that consumes all of `wanted`. */
 function supportingTargets(adapters: readonly Adapter[], wanted: readonly MediaModality[]): string[] {

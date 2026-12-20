@@ -85,7 +85,17 @@ const cap = {
   parseResult(stdout) { return { status: "done", summary: stdout, artifacts: [], raw: stdout }; },
 };
 export const name = "dx-multi";
-export const capabilities = { default: cap, image: cap };
+export const capabilities = {
+  default: {
+    ...cap,
+    modalities: { image: true, audio: true, video: true },
+    buildArgs(prompt, { images, audio, video, outputPath, outputDir }) {
+      return [${JSON.stringify(BUN)}, "-e", "process.stdout.write(process.argv[1])",
+        JSON.stringify({ images, audio, video, outputPath, outputDir })];
+    },
+  },
+  image: cap,
+};
 export const defaultKind = "default";
 `;
 
@@ -300,6 +310,14 @@ describe("createRuntimeExecutor", () => {
     expect(activeCooldown("dx-quota")).toBeDefined();
   });
 
+  test("executeHarness forwards media and destinations to the compatible capability", async () => {
+    const ex = createRuntimeExecutor(newRuntime({ "dx-multi.ts": MULTI_ADAPTER }));
+    const media = { images: ["i.png"], audio: ["a.wav"], video: ["v.mp4"], outputPath: "out.png", outputDir: "frames" };
+    const out = await ex.executeHarness({ adapter: "dx-multi", prompt: "p", ...media });
+    expect(out.status).toBe("done");
+    expect(JSON.parse(out.summary)).toEqual(media);
+  });
+
   test("bad input throws a typed non-retryable DaemonExecutorError", async () => {
     const rt = newRuntime({ "dx-multi.ts": MULTI_ADAPTER, "dx-quota.ts": QUOTA_ADAPTER });
     const ex = createRuntimeExecutor(rt);
@@ -315,6 +333,7 @@ describe("createRuntimeExecutor", () => {
     expect(await codeOf(ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "video" }))).toBe("unknown_kind");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", resumeSessionId: "x" }))).toBe("unsupported_session");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", readOnly: true }))).toBe("unsupported_read_only");
+    expect(await codeOf(ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "image", audio: ["a.wav"] }))).toBe("unsupported_modality");
     const img = await ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "image" });
     expect(img.kind).toBe("image");
   });

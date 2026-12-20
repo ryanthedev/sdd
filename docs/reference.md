@@ -76,7 +76,7 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
 | `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `readOnly`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`) |
 | `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath` (inside the cwd); optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}`; a dry run also returns `estimate` and `budget`. See [Decision providers](#decision-providers-decide) |
-| `workflow` | Durable multi-step run on the daemon (`action: start \| status \| signal`, `runId`, `steps` of `dispatch`/`session_turn`/`sleep`/`wait_signal`, `signalName` + `payload`). Daemon stopped: every action returns `daemon_unavailable` (`sdd daemon is not running — run sdd daemon start`) |
+| `workflow` | Durable multi-step run on the daemon (`action: start \| status \| signal`, `runId`, `steps` of `dispatch`/`session_turn`/`sleep`/`wait_signal`/`decide`, `signalName` + `payload`). Daemon stopped: every action returns `daemon_unavailable` (`sdd daemon is not running — run sdd daemon start`) |
 
 ### Quota, cooldowns, and pacing
 
@@ -319,7 +319,7 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/ensemble` | `POST` | `ensemble` requires absolute `cwd` |
 | `/v1/sessions/:id/turn` | `POST` | `session` `turn` (always durable) |
 | `/v1/sessions/:id` | `GET`, `DELETE` | `session` `status` / `close` |
-| `/v1/workflows/:id/start` | `POST` | `workflow` `start` (the same four step kinds; no `decide` step) |
+| `/v1/workflows/:id/start` | `POST` | `workflow` `start` (all five step kinds). Local media in a `decide` step requires an absolute step or workflow `cwd`. The step value takes precedence. An absent or relative effective root returns 400 `cwd_required` |
 | `/v1/workflows/:id` | `GET` | `workflow` `status` |
 | `/v1/workflows/:id/signal` | `POST` | `workflow` `signal` (`{name, payload?}`) |
 
@@ -396,14 +396,15 @@ A workflow is an ordered list of steps that runs on `RunWorkflow` and survives r
 
 | Step `kind` | Fields | Does |
 |---|---|---|
-| `dispatch` | `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `serviceTier`, `timeoutMs`, `onQuota`, `fallback`, `maxQuotaWaitMs` | One durable harness run. `onQuota: "wait"` sleeps until the reported reset (else 3 min) and retries, for at most `maxQuotaWaitMs` (default 6 h) in total |
+| `dispatch` | `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `images`, `audio`, `video`, `outputPath`, `outputDir`, `serviceTier`, `timeoutMs`, `onQuota`, `fallback`, `maxQuotaWaitMs` | One durable harness run. Unsupported inputs fail before spawn with `unsupported_modality`. Quota fallbacks keep attachments and output destinations and use their own model and service tier. `onQuota: "wait"` sleeps until the reported reset (else 3 min) and retries, for at most `maxQuotaWaitMs` (default 6 h) in total |
 | `session_turn` | `sessionId`, `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `timeoutMs`, `onQuota`, `fallback` (no `allowHandoff`; use `onQuota: "fallback"`) | One turn on a durable `Session` |
 | `sleep` | `ms` | Durable timer |
+| `decide` | `questions`, `items`, `provider`, `model`, `maxCostUsd`, `concurrency`, `cwd`, `allowFallback` | Run a typed decision batch and retain the result in `outputs[key].decision` |
 | `wait_signal` | `signalName`, `timeoutMs` | Park (`status: "waiting_signal"`) until a caller sends that signal |
 
 Prompts may reference `{{steps.<key>.summary}}` (an earlier step's summary) and `{{signals.<name>}}` (a signal payload). A failed step stops the run unless it sets `continueOnError: true`. `workflow(action:"status", runId)` returns `status` (`pending`, `running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`), `currentStep`, `completedSteps`, `waitingFor`, per-step `outputs`, and `error`. `workflow(action:"signal", runId, signalName, payload)` resolves a waiting step.
 
-**`decide` steps (RunWorkflow only).** The `RunWorkflow` service also runs a `decide` step: `{ key, kind: "decide", questions, items, provider?, model?, maxCostUsd?, concurrency?, cwd?, allowFallback?, continueOnError? }`. It runs one decision batch inside a journaled `ctx.run`, so a replay never bills twice. Text parts may use `{{steps.<key>.summary}}` and `{{signals.<name>}}`. The step takes the normalized shape: choice `options` are `{label, description}` objects and media parts carry `source: {kind: "path" | "uri" | "data", ...}`. It is `done` only when every item succeeds and the batch did not stop early. Otherwise it is `failed`, with the partial results kept in `outputs[<key>].decision`. The MCP `workflow` tool's step schema does not accept `kind: "decide"` yet, so submit such a run through the daemon client (`submitRun` in `src/daemon/client.ts`).
+**`decide` steps.** The `RunWorkflow` service also runs a `decide` step: `{ key, kind: "decide", questions, items, provider?, model?, maxCostUsd?, concurrency?, cwd?, allowFallback?, continueOnError? }`. It runs one decision batch inside a journaled `ctx.run`, so a replay never bills twice. Text parts may use `{{steps.<key>.summary}}` and `{{signals.<name>}}`. The step takes the normalized shape: choice `options` are `{label, description}` objects and media parts carry `source: {kind: "path" | "uri" | "data", ...}`. It is `done` only when every item succeeds and the batch did not stop early. Otherwise it is `failed`, with the partial results kept in `outputs[<key>].decision`.
 
 There is no in-process fallback: with the daemon stopped, every `workflow` action returns `daemon_unavailable`. A workflow exists to survive restarts, and an in-memory one would not.
 

@@ -174,7 +174,7 @@ function fakeProvider(calls: string[]): DecisionProvider {
   };
 }
 
-const QUESTIONS = [{ id: "q", type: "boolean", instructions: "Is it good?" }];
+const QUESTIONS = [{ id: "q", type: "boolean" as const, instructions: "Is it good?" }];
 
 function decideEnv(): { env: Env; h: ReturnType<typeof api>; calls: string[] } {
   const env = newEnv();
@@ -718,6 +718,25 @@ describe("sessions and workflows", () => {
     expect(signal.status).toBe(200);
     expect(signal.body).toEqual({ ok: true, runId: "r1", signal: "approve" });
     expect(calls.signals).toEqual([{ runId: "r1", signal: { name: "approve", payload: { yes: true } } }]);
+  });
+
+  test("workflow local decision media requires an absolute effective cwd before submission", async () => {
+    const calls = newDaemonCalls();
+    const h = api(newEnv(), { daemon: fakeDaemon(calls) });
+    const url = "/v1/workflows/r1/start";
+    const part = { type: "image", source: { kind: "path", path: "img.png" } } as const;
+    const step = { key: "d", kind: "decide" as const, questions: QUESTIONS, items: [{ id: "a", parts: [part] }] };
+    const dispatch = { key: "p", kind: "dispatch" as const, prompt: "p", images: ["img.png"], outputDir: "out" };
+    const steps = [dispatch, step];
+    const missing = await call(h, post(url, { steps }));
+    expect(missing.status).toBe(400);
+    expect(missing.body.code).toBe("cwd_required");
+    expect((await call(h, post(url, { cwd: "/tmp", steps: [{ ...step, cwd: "." }] }))).status).toBe(400);
+    expect((await call(h, post(url, { cwd: "/tmp", steps: [{ ...step, typo: true }] }))).status).toBe(400);
+    expect(calls.submits).toEqual([]);
+    expect((await call(h, post(url, { steps, cwd: "/tmp" }))).status).toBe(202);
+    expect(calls.submits).toEqual([{ runId: "r1", input: { steps, cwd: "/tmp" } }]);
+    expect((await call(h, post(url, { steps: [{ ...step, cwd: "/tmp" }] }))).status).toBe(202);
   });
 
   test("validation happens before any daemon call", async () => {

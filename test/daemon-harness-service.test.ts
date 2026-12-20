@@ -260,6 +260,7 @@ describe("HarnessService.dispatch", () => {
   });
 
   test("fallback: routes excluding the failed adapter, never inherits the primary's model, commits the routed win", async () => {
+    const media = { images: ["i.png"], audio: ["a.wav"], video: ["v.mp4"], outputPath: "out.png", outputDir: "frames" };
     const { exec, calls } = makeExec({
       ...scripted({ codex: [quotaOut("codex")], claude: [out("claude")] }),
       async route(req) {
@@ -270,6 +271,7 @@ describe("HarnessService.dispatch", () => {
     const res = await createHarnessServiceHandlers(exec).dispatch(f.ctx(), {
       adapter: "codex",
       prompt: "p",
+      ...media,
       model: "gpt-x",
       serviceTier: "priority",
       effort: "high",
@@ -280,7 +282,7 @@ describe("HarnessService.dispatch", () => {
       exclude: ["agy"],
     });
     expect(calls.route).toEqual([{ exclude: ["codex", "agy"], profile: "code" }]);
-    expect(calls.execute[1]).toEqual({ adapter: "claude", prompt: "p", model: "opus", readOnly: true });
+    expect(calls.execute[1]).toEqual({ adapter: "claude", prompt: "p", model: "opus", readOnly: true, ...media });
     expect(res).toMatchObject({ quotaShifts: ["codex"], attempts: 2 });
     expect(res.output.adapter).toBe("claude");
     expect(calls.commits).toEqual([{ profile: "code", target: { adapter: "claude", model: "opus" } }]);

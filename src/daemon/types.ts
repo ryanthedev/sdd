@@ -11,6 +11,7 @@
  * merge, so the services and their tests can depend on it without side effects.
  */
 
+import { type DispatchMedia } from "../lib/modalities.ts";
 import type { DecisionItem, DecisionQuestion, DecisionResponse } from "../decisions/types.ts";
 
 /** What a durable step does when its harness reports a quota/rate-limit wall. */
@@ -113,7 +114,7 @@ export interface QuotaPoolObjectState {
 // ── Harness dispatch ────────────────────────────────────────────────────────
 
 /** One fully-resolved harness invocation (adapter already chosen). */
-export interface HarnessDispatchInput {
+export interface HarnessDispatchInput extends DispatchMedia {
   adapter: string;
   prompt: string;
   kind?: string;

@@ -24,6 +24,7 @@
  * port declared here; `createHarnessService` adapts the real Restate `Context`
  * onto it, which is what lets the tests drive every handler with a fake.
  */
+import { dispatchMedia } from "../lib/modalities.ts";
 import {
   CancelledError,
   RestatePromise,
@@ -188,6 +189,7 @@ function fallbackInput(base: HarnessDispatchInput, target: RouteTarget): Harness
   return {
     adapter: target.adapter,
     prompt: base.prompt,
+    ...dispatchMedia(base),
     ...(kind !== undefined ? { kind } : {}),
     ...(target.model !== undefined ? { model: target.model } : {}),
     ...(target.effort !== undefined ? { effort: target.effort } : {}),

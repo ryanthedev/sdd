@@ -531,6 +531,7 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
   });
 
   test("onQuota: 'fallback' shifts to explicit fallback adapter on quota exhaustion", async () => {
+    const media = { images: ["i.png"], audio: ["a.wav"], video: ["v.mp4"], outputPath: "out.png", outputDir: "frames" };
     const { exec, dispatches, cooldowns } = createMockExecutor({
       async executeHarness(input) {
         if (input.adapter === "claude") {
@@ -554,6 +555,9 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
           key: "code",
           adapter: "claude",
           prompt: "write feature",
+          ...media,
+          model: "primary",
+          serviceTier: "priority",
           onQuota: "fallback",
           fallback: ["codex"],
         },
@@ -562,6 +566,8 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
 
     expect(res.status).toBe("done");
     expect(res.outputs.code?.summary).toBe("handled by codex");
+    expect(dispatches[0]).toMatchObject({ ...media, model: "primary", serviceTier: "priority" });
+    expect(dispatches[1]).toEqual({ adapter: "codex", prompt: "write feature", ...media });
     expect(dispatches.map((d) => d.adapter)).toEqual(["claude", "codex"]);
     expect(cooldowns).toHaveLength(1);
     expect(harness.sleeps).toEqual([]);

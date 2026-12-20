@@ -2,7 +2,7 @@
  * workflow — durable multi-step runs on the sdd daemon's `RunWorkflow`.
  *
  * `start` submits an ordered list of steps (`dispatch`, `session_turn`,
- * `sleep`, `wait_signal`) under a run id (idempotent per id), `status` reads
+ * `sleep`, `wait_signal`, `decide`) under a run id (idempotent per id), `status` reads
  * the live progress, `signal` resolves a `wait_signal` step. All three route
  * through `createDaemonClient().runWorkflow(runId)`. There is no in-process
  * fallback: a workflow's whole point is surviving restarts, so with the daemon
@@ -19,7 +19,7 @@ export const name = "workflow";
 export const title = "Run a durable multi-step workflow";
 export const description =
   "Durable multi-step workflow on the sdd daemon (requires `sdd daemon start`). action=start submits ordered steps " +
-  "(dispatch | session_turn | sleep | wait_signal) under runId (generated if omitted) and returns immediately; " +
+  "(dispatch | session_turn | sleep | wait_signal | decide) under runId (generated if omitted) and returns immediately; " +
   "prompts may reference {{steps.<key>.summary}} and {{signals.<name>}}. action=status reports progress and step " +
   "outputs. action=signal resolves a wait_signal step with signalName + payload.";
 
@@ -41,6 +41,11 @@ const dispatchStep = z.object({
   effort: effort.optional(),
   cwd: z.string().optional(),
   readOnly: z.boolean().optional(),
+  images: z.array(z.string().min(1)).optional(),
+  audio: z.array(z.string().min(1)).optional(),
+  video: z.array(z.string().min(1)).optional(),
+  outputPath: z.string().min(1).optional(),
+  outputDir: z.string().min(1).optional(),
   serviceTier: z.string().min(1).optional(),
   timeoutMs: z.number().int().positive().optional(),
   onQuota: onQuota.optional(),
@@ -74,7 +79,53 @@ const waitSignalStep = z.object({
   timeoutMs: z.number().int().positive().optional(),
 });
 
-export const stepSchema = z.discriminatedUnion("kind", [dispatchStep, sessionTurnStep, sleepStep, waitSignalStep]);
+// Durable steps use canonical decision objects. Path resolution belongs inside the journaled step.
+const questionBase = { id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), instructions: z.string().min(1) };
+const question = z.discriminatedUnion("type", [
+  z.strictObject({
+    ...questionBase,
+    type: z.literal("boolean"),
+    trueDescription: z.string().optional(),
+    falseDescription: z.string().optional(),
+  }),
+  z.strictObject({
+    ...questionBase,
+    type: z.literal("choice"),
+    options: z.array(z.strictObject({ label: z.string().min(1), description: z.string() })).min(2),
+  }),
+  z.strictObject({ ...questionBase, type: z.literal("score"), rubric: z.string().min(1) }),
+]);
+
+const source = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("path"), path: z.string().min(1) }),
+  z.strictObject({ kind: z.literal("uri"), uri: z.string().min(1) }),
+  z.strictObject({ kind: z.literal("data"), data: z.string().min(1) }),
+]);
+const media = { source, mimeType: z.string().min(1).optional() };
+const jsonObject = z.record(z.string(), z.unknown());
+const part = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text"), text: z.string() }),
+  z.strictObject({ type: z.literal("json"), data: z.union([jsonObject, z.array(jsonObject)]) }),
+  z.strictObject({ type: z.literal("image"), ...media, resolution: z.enum(["low", "medium", "high", "ultra_high"]).optional() }),
+  z.strictObject({ type: z.literal("audio"), ...media }),
+  z.strictObject({ type: z.literal("video"), ...media }),
+  z.strictObject({ type: z.literal("pdf"), ...media }),
+]);
+
+export const decideStep = z.strictObject({
+  ...stepBase,
+  kind: z.literal("decide"),
+  questions: z.array(question).min(1),
+  items: z.array(z.strictObject({ id: z.string().min(1), parts: z.array(part).min(1) })).min(1),
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  maxCostUsd: z.number().positive().optional(),
+  concurrency: z.number().int().positive().optional(),
+  cwd: z.string().min(1).optional(),
+  allowFallback: z.boolean().optional(),
+});
+
+export const stepSchema = z.discriminatedUnion("kind", [dispatchStep, sessionTurnStep, sleepStep, waitSignalStep, decideStep]);
 
 export const inputShape = {
   action: z.enum(["start", "status", "signal"]).describe("start | status | signal."),

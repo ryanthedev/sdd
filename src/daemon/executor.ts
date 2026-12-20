@@ -18,6 +18,7 @@
  * `buildHandoffPrompt` (cross-harness session handoff transcript) and
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
+import { dispatchMedia, missingModalities, requestedModalities } from "../lib/modalities.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { runDecisionBatch, type DecisionBatchOpts, type DecisionBatchOutcome } from "../decisions/engine.ts";
 import type { DecisionRequest } from "../decisions/types.ts";
@@ -75,6 +76,7 @@ export type DaemonExecutorErrorCode =
   | "unknown_kind"
   | "unsupported_session"
   | "unsupported_read_only"
+  | "unsupported_modality"
   | "unsupported_effort"
   | "dispatch_failed";
 
@@ -173,6 +175,13 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       const adapter = requireAdapter(input.adapter);
       const unit = resolveWorkUnit(adapter, input.kind);
       if ("error" in unit) throw new DaemonExecutorError("unknown_kind", unit.error);
+      const missing = missingModalities(unit, requestedModalities(input));
+      if (missing.length > 0) {
+        throw new DaemonExecutorError(
+          "unsupported_modality",
+          `adapter "${adapter.name}#${unit.kind}" does not accept ${missing.join(", ")} input`,
+        );
+      }
       const wantsSession = input.stateful === true || input.resumeSessionId !== undefined;
       if (wantsSession && adapter.supportsSessions !== true) {
         throw new DaemonExecutorError("unsupported_session", `adapter "${adapter.name}" does not support resumable sessions`);
@@ -198,6 +207,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       }
 
       const dispatchOpts: DispatchOpts = {
+        ...dispatchMedia(input),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),

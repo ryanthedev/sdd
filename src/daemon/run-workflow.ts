@@ -11,6 +11,7 @@
  * `ctx.date.now`). No direct I/O, timers, or wall-clock calls occur outside
  * those boundaries.
  */
+import { dispatchMedia, type DispatchMedia } from "../lib/modalities.ts";
 import {
   handlers,
   TerminalError,
@@ -81,7 +82,7 @@ interface RunWorkflowStepBase {
   continueOnError?: boolean;
 }
 
-export interface DispatchWorkflowStep extends RunWorkflowStepBase {
+export interface DispatchWorkflowStep extends RunWorkflowStepBase, DispatchMedia {
   kind: "dispatch";
   prompt: string;
   /** Explicit adapter name, or omitted / `"auto"` to route by `profile`. */
@@ -545,6 +546,7 @@ function daemonExecutorErrorCodeToStatus(code: DaemonExecutorErrorCode): number 
       return 400;
     case "unsupported_session":
     case "unsupported_read_only":
+    case "unsupported_modality":
     case "unsupported_effort":
       return 422;
     case "dispatch_failed":
@@ -658,16 +660,18 @@ function buildDispatchInput(
   prompt: string,
   target: RouteTarget,
   defaultCwd: string | undefined,
+  attempt: "primary" | "fallback",
 ): HarnessDispatchInput {
   const cwd = step.cwd ?? defaultCwd;
   const kind = step.dispatchKind ?? target.kind;
-  const model = step.model ?? target.model;
+  const model = attempt === "primary" ? step.model ?? target.model : target.model;
   const effort = step.effort ?? target.effort;
   const readOnly = step.readOnly ?? target.readOnly;
-  const serviceTier = step.serviceTier ?? target.serviceTier;
+  const serviceTier = attempt === "primary" ? step.serviceTier ?? target.serviceTier : target.serviceTier;
   return {
     adapter: target.adapter,
     prompt,
+    ...dispatchMedia(step),
     ...(kind !== undefined ? { kind } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
@@ -761,7 +765,7 @@ async function executeDispatchStep(
     }
   }
 
-  let dispatchInput = buildDispatchInput(step, prompt, currentTarget, input.cwd);
+  let dispatchInput = buildDispatchInput(step, prompt, currentTarget, input.cwd, "primary");
   let output = await executeHarnessMemoized(ctx, exec, step.key, dispatchInput);
 
   if (output.status === "failed" && isQuotaError(output.errorCode)) {
@@ -814,7 +818,6 @@ async function executeDispatchStep(
             exec.route({
               ...(step.profile !== undefined ? { profile: step.profile } : {}),
               exclude: [...tried],
-              ...(step.model !== undefined ? { model: step.model } : {}),
               ...(step.dispatchKind !== undefined ? { kind: step.dispatchKind } : {}),
             }),
           );
@@ -828,7 +831,7 @@ async function executeDispatchStep(
         if (nextTarget === null) break;
         tried.add(nextTarget.adapter);
         currentTarget = nextTarget;
-        dispatchInput = buildDispatchInput(step, prompt, nextTarget, input.cwd);
+        dispatchInput = buildDispatchInput(step, prompt, nextTarget, input.cwd, "fallback");
         output = await executeHarnessMemoized(ctx, exec, `${step.key}:fallback:${nextTarget.adapter}`, dispatchInput);
         attempt += 1;
       }

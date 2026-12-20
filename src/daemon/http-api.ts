@@ -304,12 +304,13 @@ export type SessionTurnHttpRequest = z.output<typeof sessionTurnRequestSchema>;
  * nested field (`readonly` for `readOnly`) is a 400, never silently dropped
  * before the request reaches the daemon.
  */
-const [dispatchStepVariant, sessionTurnStepVariant, sleepStepVariant, waitSignalStepVariant] = stepSchema.options;
+const [dispatchStepVariant, sessionTurnStepVariant, sleepStepVariant, waitSignalStepVariant, decideStepVariant] = stepSchema.options;
 export const strictStepSchema = z.discriminatedUnion("kind", [
   dispatchStepVariant.strict(),
   sessionTurnStepVariant.strict(),
   sleepStepVariant.strict(),
   waitSignalStepVariant.strict(),
+  decideStepVariant.strict(),
 ]);
 
 export const workflowStartRequestSchema = z
@@ -1011,6 +1012,15 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     for (const step of args.steps) {
       if (seen.has(step.key)) throw new HttpError(400, "invalid_request", `duplicate step key "${step.key}"`);
       seen.add(step.key);
+      if (step.kind === "decide") {
+        const cwd = step.cwd ?? args.cwd;
+        const usesLocalPaths = step.items.some((item) =>
+          item.parts.some((part) => "source" in part && part.source.kind === "path"),
+        );
+        if (usesLocalPaths && (!cwd || !isAbsolute(cwd))) {
+          throw new HttpError(400, "cwd_required", `decide step "${step.key}" requires an absolute step or workflow cwd for local media`);
+        }
+      }
     }
     const daemon = requireDaemon();
     const input: RunWorkflowInput = {
