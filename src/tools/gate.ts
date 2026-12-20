@@ -120,6 +120,7 @@ async function warmSnapshot(
         !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" && Number.isFinite(w.usedPercent))) {
       return null;
     }
+    if (!Number.isFinite(state.pollIntervalMs) || state.pollIntervalMs <= 0) return null;
     const age = Date.now() - pool.probedAtMs;
     if (!Number.isFinite(age) || age < 0 || age > state.pollIntervalMs) return null;
     const snapshot: UsageSnapshot = {
@@ -138,11 +139,8 @@ async function warmSnapshot(
       individualLimit: null,
       resetCredits: null,
     };
-    const untilMs = pool.cooldownUntilMs ?? 0;
-    const daemonCooldown = untilMs > (state.cooldown?.untilMs ?? 0)
-      ? { untilMs, reason: pool.reason }
-      : state.cooldown;
-    return { snapshot, daemonCooldown };
+    // The snapshot may retain a cleared cooldown or a model-specific window reset.
+    return { snapshot, daemonCooldown: state.cooldown };
   } catch {
     // Restate is optional. An unavailable or unreadable pool is a cache miss.
     return null;
