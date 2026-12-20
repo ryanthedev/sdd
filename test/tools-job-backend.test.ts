@@ -166,6 +166,7 @@ describe("buildDaemonDispatchRequest", () => {
         adapter: "plain",
         prompt: "p",
         cwd: "proj",
+        params: { cwd: "nested", outputPath: "../opaque" },
         outputPath: "out/a.png",
         outputDir: "out",
         cookies: "cookies.txt",
@@ -187,6 +188,7 @@ describe("buildDaemonDispatchRequest", () => {
     expect(req.audio).toEqual([join(proj, "media/a.wav")]);
     expect(req.video).toEqual([join(proj, "media/a.mp4")]);
     expect(req.callerDepth).toBe(3);
+    expect(req.params).toEqual({ cwd: "nested", outputPath: "../opaque" });
     expect(req.idempotencyKey).toBe("k-fresh");
     expect(req.prompt).toBe("p");
   });

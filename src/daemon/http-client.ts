@@ -8,6 +8,8 @@ import type {
   SessionTurnResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
 } from "./http-api.ts";
 
+export type { AdapterCapabilityReport, AdapterReport, AdaptersResponse, DispatchRequest, WorkflowStartRequest } from "./http-api.ts";
+
 interface ToolResponse {
   ok: true;
   message: string;

@@ -115,6 +115,8 @@ export interface QuotaPoolObjectState {
 
 /** One fully-resolved harness invocation (adapter already chosen). */
 export interface HarnessDispatchInput extends DispatchMedia {
+  params?: Record<string, unknown>;
+  idempotencyKey?: string;
   adapter: string;
   prompt: string;
   kind?: string;

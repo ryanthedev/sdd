@@ -31,7 +31,8 @@
 import { isAbsolute } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
-import type { AdapterModalities } from "../types.ts";
+import { capabilityReports } from "../tools/list-adapters.ts";
+import type { AdapterModalities, ParamSchema } from "../types.ts";
 import { loadRouterConfig } from "../lib/credit-policy.ts";
 import type { JobEvent } from "../lib/jobs.ts";
 import { log } from "../lib/log.ts";
@@ -127,6 +128,7 @@ export interface HealthResponse {
 }
 
 export interface AdapterCapabilityReport {
+  paramSchema?: ParamSchema;
   kind: string;
   modalities: AdapterModalities;
 }
@@ -440,6 +442,7 @@ class HttpError extends Error {
 const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   invalid_request: 400,
   invalid_input: 400,
+  invalid_params: 400,
   conflicting_args: 400,
   missing_request: 400,
   invalid_request_path: 400,
@@ -482,7 +485,11 @@ function zodMessage(e: z.ZodError): string {
 
 function parseWith<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
   const parsed = schema.safeParse(value);
-  if (!parsed.success) throw new HttpError(400, "invalid_request", zodMessage(parsed.error));
+  if (!parsed.success) {
+    const paramsIssue = parsed.error.issues.some(({ path }) => path[0] === "params" ||
+      (path[0] === "steps" && path[2] === "params"));
+    throw new HttpError(400, paramsIssue ? "invalid_params" : "invalid_request", zodMessage(parsed.error));
+  }
   return parsed.data;
 }
 
@@ -858,7 +865,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
         binaryPresent: binaryPresent(bin),
         kinds: Object.keys(a.capabilities),
         ...(a.defaultKind !== undefined ? { defaultKind: a.defaultKind } : {}),
-        capabilities: Object.entries(a.capabilities).map(([kind, c]) => ({ kind, modalities: { ...(c.modalities ?? {}) } })),
+        capabilities: capabilityReports(a),
         modalities: { ...(a.modalities ?? {}) },
         supportsReadOnly: a.supportsReadOnly === true,
         ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),

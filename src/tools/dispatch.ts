@@ -5,7 +5,9 @@
  * (unknown-adapter is caught earlier here; bad cwd, a malformed adapter argv,
  * etc. are caught from the JobStore call) into a clean MCP result.
  */
+import { dispatchParams } from "./params.ts";
 import { z } from "zod";
+import { validateDispatchParams } from "../lib/json-schema.ts";
 import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
 import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
@@ -39,6 +41,7 @@ export const inputShape = {
     .string()
     .min(1)
     .describe('Adapter name as reported by list_adapters (e.g. "codex"), or "auto" to pick the healthiest prepaid adapter via the credit router.'),
+  params: dispatchParams,
   prompt: z.string().min(1).describe("The work-unit prompt sent to the harness."),
   kind: z
     .string()
@@ -370,6 +373,8 @@ export function createDispatchTool(
         // it would run cannot take the attached media.
         const explicitUnit = resolveWorkUnit(adapter, resolved.kind);
         if (!("error" in explicitUnit)) {
+          const error = validateDispatchParams(args.params, explicitUnit.paramSchema);
+          if (error) return err(error, { code: "invalid_params" });
           const missing = missingModalities(explicitUnit, wantedModalities);
           if (missing.length > 0) return refuseModality(explicitUnit, missing);
         }
@@ -428,6 +433,7 @@ export function createDispatchTool(
       }
 
       const opts: DispatchOpts = {
+        ...(args.params !== undefined ? { params: args.params } : {}),
         ...(callerDepth !== undefined ? { callerDepth } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
@@ -459,6 +465,8 @@ export function createDispatchTool(
       if ("error" in unit) return err(unit.error, { code: "unknown_kind" });
       // Backstop on the unit that will actually run: no route may hand media to
       // a capability that would drop it.
+      const paramsError = validateDispatchParams(args.params, unit.paramSchema);
+      if (paramsError) return err(paramsError, { code: "invalid_params" });
       const unitMissing = missingModalities(unit, wantedModalities);
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 

@@ -543,6 +543,36 @@ describe("POST /v1/decide", () => {
 // ── Dispatch / jobs ─────────────────────────────────────────────────────────
 
 describe("POST /v1/dispatch and /v1/jobs", () => {
+  test("capability params are advertised, validated and kept nested", async () => {
+    const env = newEnv();
+    const schema = { required: ["cwd"], properties: { cwd: { type: "string" } } };
+    writeFileSync(join(env.dir, "adapters", "paid.ts"),
+      PLAIN_ADAPTER("paid").replace("buildArgs(prompt)", "buildArgs(prompt, opts)")
+        .replace('"VERDICT: ok " + prompt', "opts.params.cwd") +
+      `export const paramSchema = ${JSON.stringify(schema)};`);
+    const h = api(env);
+    const args = { adapter: "paid", prompt: "hi", cwd: env.dir };
+    for (const extra of [
+      { adapter: "plain", params: {} },
+      {},
+      { params: [] },
+      { params: { ["__proto__"]: 1, cwd: "x" } },
+      { params: { cwd: false } },
+    ]) {
+      const response = await call(h, post("/v1/dispatch", { ...args, ...extra }));
+      expect(response.status).toBe(400);
+      expect(response.body.code).toBe("invalid_params");
+    }
+    expect(env.rt.jobStore.list()).toHaveLength(0);
+    const listed = await call(h, get("/v1/adapters"));
+    expect(arr(listed.body.adapters)).toContainEqual(expect.objectContaining({
+      name: "paid", capabilities: [{ kind: "default", modalities: {}, paramSchema: schema }],
+    }));
+    const result = await call(h, post("/v1/dispatch", { ...args, params: { cwd: "nested" }, wait: true }));
+    expect(result.status).toBe(200);
+    expect(env.rt.jobStore.get(String(result.body.jobId))?.result?.summary).toBe("nested");
+  });
+
   test("async dispatch → 202 with jobId; wait: true → 200 with the terminal job", async () => {
     const env = newEnv();
     const h = api(env);
@@ -726,7 +756,10 @@ describe("sessions and workflows", () => {
     const url = "/v1/workflows/r1/start";
     const part = { type: "image", source: { kind: "path", path: "img.png" } } as const;
     const step = { key: "d", kind: "decide" as const, questions: QUESTIONS, items: [{ id: "a", parts: [part] }] };
-    const dispatch = { key: "p", kind: "dispatch" as const, prompt: "p", images: ["img.png"], outputDir: "out" };
+    const dispatch = {
+      key: "p", kind: "dispatch" as const, prompt: "p", images: ["img.png"], outputDir: "out",
+      params: { cwd: "opaque", nested: { count: 1 } },
+    };
     const steps = [dispatch, step];
     const missing = await call(h, post(url, { steps }));
     expect(missing.status).toBe(400);

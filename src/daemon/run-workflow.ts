@@ -83,6 +83,7 @@ interface RunWorkflowStepBase {
 }
 
 export interface DispatchWorkflowStep extends RunWorkflowStepBase, DispatchMedia {
+  params?: Record<string, unknown>;
   kind: "dispatch";
   prompt: string;
   /** Explicit adapter name, or omitted / `"auto"` to route by `profile`. */
@@ -543,6 +544,7 @@ function daemonExecutorErrorCodeToStatus(code: DaemonExecutorErrorCode): number 
   switch (code) {
     case "unknown_adapter":
     case "unknown_kind":
+    case "invalid_params":
       return 400;
     case "unsupported_session":
     case "unsupported_read_only":
@@ -672,6 +674,7 @@ function buildDispatchInput(
     adapter: target.adapter,
     prompt,
     ...dispatchMedia(step),
+    ...(step.params !== undefined ? { params: step.params } : {}),
     ...(kind !== undefined ? { kind } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
@@ -695,11 +698,15 @@ async function executeHarnessMemoized(
   ctx: RunWorkflowCtx,
   exec: DaemonExecutor,
   runName: string,
+  stepKey: string,
+  attempt: number,
   dispatchInput: HarnessDispatchInput,
 ): Promise<HarnessDispatchOutput> {
   return ctx.run(runName, async () => {
     try {
-      return await exec.executeHarness(dispatchInput);
+      // Encode the tuple so separators in user-supplied keys cannot collide.
+      const idempotencyKey = JSON.stringify(["RunWorkflow", ctx.key, stepKey, attempt]);
+      return await exec.executeHarness({ ...dispatchInput, idempotencyKey });
     } catch (err) {
       if (err instanceof DaemonExecutorError) {
         throw new TerminalError(err.message, { errorCode: 400 });
@@ -766,7 +773,7 @@ async function executeDispatchStep(
   }
 
   let dispatchInput = buildDispatchInput(step, prompt, currentTarget, input.cwd, "primary");
-  let output = await executeHarnessMemoized(ctx, exec, step.key, dispatchInput);
+  let output = await executeHarnessMemoized(ctx, exec, step.key, step.key, 0, dispatchInput);
 
   if (output.status === "failed" && isQuotaError(output.errorCode)) {
     if (onQuota === "wait") {
@@ -794,7 +801,7 @@ async function executeDispatchStep(
         persistStatus(ctx, state);
 
         attempt += 1;
-        output = await executeHarnessMemoized(ctx, exec, `${step.key}:attempt:${attempt}`, dispatchInput);
+        output = await executeHarnessMemoized(ctx, exec, `${step.key}:attempt:${attempt}`, step.key, attempt, dispatchInput);
       }
     } else if (onQuota === "fallback") {
       const tried = new Set<string>([dispatchInput.adapter]);
@@ -832,7 +839,7 @@ async function executeDispatchStep(
         tried.add(nextTarget.adapter);
         currentTarget = nextTarget;
         dispatchInput = buildDispatchInput(step, prompt, nextTarget, input.cwd, "fallback");
-        output = await executeHarnessMemoized(ctx, exec, `${step.key}:fallback:${nextTarget.adapter}`, dispatchInput);
+        output = await executeHarnessMemoized(ctx, exec, `${step.key}:fallback:${nextTarget.adapter}`, step.key, attempt + 1, dispatchInput);
         attempt += 1;
       }
     }

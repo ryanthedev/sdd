@@ -367,7 +367,9 @@ export function buildDaemonDispatchRequest(
   env: { cwd: string; sddDepth: string | undefined; newKey: () => string },
 ): DispatchRequest {
   const cwd = resolve(env.cwd, args.cwd ?? ".");
-  const out: DispatchRequest = { ...args, cwd };
+  // Only normalize top-level paths. Adapter params may use the same field names.
+  const { params, ...fields } = args;
+  const out: DispatchRequest = { ...fields, cwd, ...(params !== undefined ? { params } : {}) };
   if (args.isolation !== "worktree") {
     for (const field of PATH_FIELDS) {
       const v = args[field];

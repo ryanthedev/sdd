@@ -280,6 +280,21 @@ test("DaemonExecutor is satisfiable by a plain object literal (no spawn, no serv
 // ── runtime bridge ──────────────────────────────────────────────────────────
 
 describe("createRuntimeExecutor", () => {
+  test("checks the target schema and reuses a paid job on replay", async () => {
+    const paid = OK_ADAPTER.replace("dx-ok", "paid").replace("String(resume)", "opts.params.model") +
+      'export const paramSchema = { required: ["model"] };';
+    const rt = newRuntime({ "paid.ts": paid, "dx-ok.ts": OK_ADAPTER });
+    const ex = createRuntimeExecutor(rt);
+    const input = { adapter: "paid", prompt: "go", params: { model: "nested" }, idempotencyKey: "step" };
+    await expect(ex.executeHarness({ ...input, adapter: "dx-ok" })).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(ex.executeHarness({ ...input, params: {} })).rejects.toMatchObject({ code: "invalid_params" });
+    expect(rt.jobStore.list()).toHaveLength(0);
+    const first = await ex.executeHarness(input);
+    expect(first.summary).toBe("DONE go resume=nested");
+    expect((await ex.executeHarness(input)).jobId).toBe(first.jobId);
+    expect(rt.jobStore.list()).toHaveLength(1);
+  });
+
   test("executeHarness forwards the initial vendor session id", async () => {
     const ex = createRuntimeExecutor(newRuntime({ "dx-ok.ts": OK_ADAPTER }));
     const out = await ex.executeHarness({ adapter: "dx-ok", prompt: "start", stateful: true, sessionId: "initial" });

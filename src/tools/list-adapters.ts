@@ -9,6 +9,7 @@
  * `binary` field for exactly this name≠binary case.
  */
 import { z } from "zod";
+import type { Adapter } from "../adapters/types.ts";
 import type { AdapterModalities } from "../types.ts";
 import { hasModelDiscovery } from "../lib/models.ts";
 import { listAdapters, type Runtime } from "./runtime.ts";
@@ -25,6 +26,14 @@ export const inputShape = {};
 
 const MODALITY_KEYS: readonly (keyof AdapterModalities)[] = ["image", "pdf", "audio", "video"];
 
+export function capabilityReports(adapter: Adapter) {
+  return Object.entries(adapter.capabilities).map(([kind, capability]) => ({
+    kind,
+    modalities: { ...capability.modalities },
+    ...(capability.paramSchema !== undefined ? { paramSchema: capability.paramSchema } : {}),
+  }));
+}
+
 export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShape> {
   return {
     name,
@@ -36,6 +45,7 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         name: a.name,
         binaryPresent: Bun.which(a.binary ?? a.name) !== null,
         kinds: Object.keys(a.capabilities),
+        capabilities: capabilityReports(a),
         ...(a.effortLevels !== undefined ? { effortLevels: [...a.effortLevels] } : {}),
         ...(a.supportsReadOnly !== undefined ? { supportsReadOnly: a.supportsReadOnly } : {}),
         ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),

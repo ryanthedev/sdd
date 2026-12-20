@@ -493,6 +493,9 @@ describe("RunWorkflow multi-step checkpointing and template interpolation", () =
     expect(result.completedSteps).toEqual(["step-1", "step-2"]);
     // step-1 ran only ONCE across both attempts; step-2 ran twice
     expect(dispatches.map((d) => d.prompt)).toEqual(["step-1", "step-2", "step-2"]);
+    expect(dispatches[1]?.idempotencyKey).toBeString();
+    expect(dispatches[1]?.idempotencyKey).toBe(dispatches[2]?.idempotencyKey);
+    expect(dispatches[0]?.idempotencyKey).not.toBe(dispatches[1]?.idempotencyKey);
     expect(harness.runLog).toEqual(["step-1", "step-2", "step-1", "step-2"]);
   });
 });
@@ -500,7 +503,7 @@ describe("RunWorkflow multi-step checkpointing and template interpolation", () =
 describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => {
   test("onQuota: 'wait' records cooldown, sleeps durably, and retries to completion", async () => {
     let attempts = 0;
-    const { exec, cooldowns } = createMockExecutor({
+    const { exec, cooldowns, dispatches } = createMockExecutor({
       async executeHarness(input) {
         attempts += 1;
         if (attempts === 1) {
@@ -523,6 +526,7 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
     });
 
     expect(res.status).toBe("done");
+    expect(dispatches[0]?.idempotencyKey).not.toBe(dispatches[1]?.idempotencyKey);
     expect(res.outputs.build?.summary).toBe("recovered after wait");
     expect(cooldowns).toHaveLength(1);
     expect(cooldowns[0]?.adapter).toBe("claude");
@@ -555,6 +559,7 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
           key: "code",
           adapter: "claude",
           prompt: "write feature",
+          params: { model: "nested" },
           ...media,
           model: "primary",
           serviceTier: "priority",
@@ -567,7 +572,10 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
     expect(res.status).toBe("done");
     expect(res.outputs.code?.summary).toBe("handled by codex");
     expect(dispatches[0]).toMatchObject({ ...media, model: "primary", serviceTier: "priority" });
-    expect(dispatches[1]).toEqual({ adapter: "codex", prompt: "write feature", ...media });
+    expect(dispatches[1]).toEqual({ adapter: "codex", prompt: "write feature", ...media,
+      params: { model: "nested" }, idempotencyKey: JSON.stringify(["RunWorkflow", harness.key, "code", 1]) });
+    expect(dispatches[0]?.params).toEqual({ model: "nested" });
+    expect(dispatches[0]?.idempotencyKey).toBe(JSON.stringify(["RunWorkflow", harness.key, "code", 0]));
     expect(dispatches.map((d) => d.adapter)).toEqual(["claude", "codex"]);
     expect(cooldowns).toHaveLength(1);
     expect(harness.sleeps).toEqual([]);

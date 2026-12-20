@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
-import { isJsonObject, validateJsonSchema, validateParams } from "./json-schema.ts";
+import { validateDispatchParams, validateJsonSchema } from "./json-schema.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -424,12 +424,8 @@ export class JobStore {
     this.#assertValidAdapter(adapter);
     if (typeof prompt !== "string") throw new TypeError("dispatch: prompt must be a string");
 
-    if (opts.params !== undefined || adapter.paramSchema !== undefined) {
-      const params = opts.params === undefined ? {} : opts.params;
-      if (!isJsonObject(params)) throw new TypeError("dispatch: params must be a plain JSON object");
-      const error = validateParams(params, adapter.paramSchema ?? {}, "$.params");
-      if (error) throw new TypeError(`dispatch: ${error}`);
-    }
+    const paramsError = validateDispatchParams(opts.params, adapter.paramSchema);
+    if (paramsError) throw new TypeError(`dispatch: ${paramsError}`);
 
     const baseCwd = this.#resolveCwd(opts.cwd);
     const key = opts.idempotencyKey;

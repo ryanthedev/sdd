@@ -18,6 +18,7 @@
  * `buildHandoffPrompt` (cross-harness session handoff transcript) and
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
+import { validateDispatchParams } from "../lib/json-schema.ts";
 import { dispatchMedia, missingModalities, requestedModalities } from "../lib/modalities.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { runDecisionBatch, type DecisionBatchOpts, type DecisionBatchOutcome } from "../decisions/engine.ts";
@@ -76,6 +77,7 @@ export type DaemonExecutorErrorCode =
   | "unknown_kind"
   | "unsupported_session"
   | "unsupported_read_only"
+  | "invalid_params"
   | "unsupported_modality"
   | "unsupported_effort"
   | "dispatch_failed";
@@ -175,6 +177,8 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       const adapter = requireAdapter(input.adapter);
       const unit = resolveWorkUnit(adapter, input.kind);
       if ("error" in unit) throw new DaemonExecutorError("unknown_kind", unit.error);
+      const paramsError = validateDispatchParams(input.params, unit.paramSchema);
+      if (paramsError) throw new DaemonExecutorError("invalid_params", paramsError);
       const missing = missingModalities(unit, requestedModalities(input));
       if (missing.length > 0) {
         throw new DaemonExecutorError(
@@ -208,6 +212,8 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       const dispatchOpts: DispatchOpts = {
         ...dispatchMedia(input),
+        ...(input.params !== undefined ? { params: input.params } : {}),
+        ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),

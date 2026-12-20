@@ -9,6 +9,7 @@
  * stopped every action returns an actionable error instead of degrading.
  */
 import { randomUUID } from "node:crypto";
+import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import type { RunWorkflowInput, RunWorkflowStatus } from "../daemon/run-workflow.ts";
 import { defaultDaemonAccess, offlineReason, probeDaemon, type DaemonWorkflowPort } from "./daemon-access.ts";
@@ -33,6 +34,7 @@ const stepBase = {
 const dispatchStep = z.object({
   ...stepBase,
   kind: z.literal("dispatch"),
+  params: dispatchParams,
   prompt: z.string(),
   adapter: z.string().min(1).optional(),
   profile: z.string().min(1).optional(),

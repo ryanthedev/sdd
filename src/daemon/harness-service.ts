@@ -190,6 +190,7 @@ function fallbackInput(base: HarnessDispatchInput, target: RouteTarget): Harness
     adapter: target.adapter,
     prompt: base.prompt,
     ...dispatchMedia(base),
+    ...(base.params !== undefined ? { params: base.params } : {}),
     ...(kind !== undefined ? { kind } : {}),
     ...(target.model !== undefined ? { model: target.model } : {}),
     ...(target.effort !== undefined ? { effort: target.effort } : {}),

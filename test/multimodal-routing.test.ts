@@ -650,3 +650,32 @@ export const defaultKind = "default";
     expect(payload(refused).supporting).not.toContain("multi#gen");
   });
 });
+
+test("auto and fallback validate params on the selected capability before spawn", async () => {
+  const f = setup({ disabled: ["agy"] });
+  writeFileSync(join(f.dir, "adapters", "agy.ts"), adapterSrc("agy", realAgy.modalities) +
+    'export const paramSchema = { required: ["model"] };');
+  const tool = createDispatchTool(f.rt);
+  const args = { prompt: "p", cwd: f.dir, params: { model: "nested" } };
+  const auto = await tool.handler({ ...args, adapter: "auto" });
+  expect(payload(auto).code).toBe("invalid_params");
+  const fallback = await tool.handler({ ...args, adapter: "agy", fallback: ["codex"] });
+  expect(payload(fallback).code).toBe("invalid_params");
+  expect(f.calls).toHaveLength(0);
+});
+
+test("list_adapters reports schemas only on the capabilities that declare them", async () => {
+  const f = setup();
+  writeFileSync(join(f.dir, "adapters", "multi.ts"), adapterSrc("multi", undefined) + `
+    const base = { buildArgs, injectContract, parseResult };
+    export const capabilities = { free: base, paid: { ...base, paramSchema: { required: ["n"] } } };
+  `);
+  const list = await createListAdaptersTool(f.rt).handler({});
+  expect(payload(list).adapters).toContainEqual(expect.objectContaining({
+    name: "multi",
+    capabilities: [
+      { kind: "free", modalities: {} },
+      { kind: "paid", modalities: {}, paramSchema: { required: ["n"] } },
+    ],
+  }));
+});

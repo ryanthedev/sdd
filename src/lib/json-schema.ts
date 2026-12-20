@@ -72,6 +72,16 @@ export function validateParams(value: unknown, schema: Record<string, unknown>, 
   return error ? `${path}: ${error}` : validateJsonSchema(value, schema, path);
 }
 
+/** Omitted params still need to satisfy any required capability fields. */
+export function validateDispatchParams(params: unknown, schema: Record<string, unknown> | undefined): string | null {
+  if (params === undefined && schema === undefined) return null;
+  const value = params === undefined ? {} : params;
+  if (!isJsonObject(value)) return "params must be a plain JSON object";
+  const error = validateParams(value, schema ?? {}, "$.params");
+  if (error) return error;
+  return schema === undefined ? "this capability does not declare a paramSchema" : null;
+}
+
 function matchesJsonType(value: unknown, typeName: string): boolean {
   switch (typeName) {
     case "null":
