@@ -129,10 +129,15 @@ export interface ConcurrentStep<T> {
 }
 
 /** The slice of a Restate service context the handlers need. */
+/** Retry bound for one `ctx.run`; exhaustion surfaces as a `TerminalError`. */
+export interface StepRetryOptions {
+  maxAttempts?: number;
+}
+
 export interface HarnessServiceContext {
-  run<T>(name: string, action: () => Promise<T>): PromiseLike<T>;
+  run<T>(name: string, action: () => Promise<T>, opts?: StepRetryOptions): PromiseLike<T>;
   /** Run every step as its own `ctx.run`, concurrently, through a Restate combinator. */
-  runAllSettled<T>(steps: readonly ConcurrentStep<T>[], opts?: { maxAttempts?: number }): PromiseLike<PromiseSettledResult<T>[]>;
+  runAllSettled<T>(steps: readonly ConcurrentStep<T>[], opts?: StepRetryOptions): PromiseLike<PromiseSettledResult<T>[]>;
   sleep(ms: number, name?: string): PromiseLike<void>;
   readonly date: { now(): PromiseLike<number> };
   /** Concurrent `QuotaPool.getState` (shared handler) per adapter; a failed read settles rejected. */
@@ -278,12 +283,21 @@ interface RecoveryOptions {
   pollIntervalMs: number;
   fallback?: string[];
   profile?: string;
-  /** Adapters a routed or explicit fallback must never pick. */
-  exclude: readonly string[];
+  /**
+   * Adapters a routed or explicit fallback must never pick. Every replacement
+   * this recovery selects is ADDED to the set, so a caller sharing one set
+   * across several recoveries (ensemble members) never hands the same
+   * replacement out twice.
+   */
+  exclude: Set<string>;
+  /** Retry bound applied to every recovery `ctx.run` (unbounded when absent). */
+  retry?: StepRetryOptions;
 }
 
 interface Recovered {
   output: HarnessDispatchOutput;
+  /** Model of the input that produced `output` (the dispatched fallback target's, after a shift). */
+  model?: string;
   quotaShifts: string[];
   quotaWaitedMs: number;
   attempts: number;
@@ -295,10 +309,11 @@ async function recordWall(
   exec: DaemonExecutor,
   name: string,
   output: HarnessDispatchOutput,
+  retry: StepRetryOptions | undefined,
 ): Promise<number> {
   const nowMs = await ctx.date.now();
   const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
-  const cooldown = await ctx.run(name, () => exec.recordCooldown(output.adapter, output.summary, hintMs ?? undefined));
+  const cooldown = await ctx.run(name, () => exec.recordCooldown(output.adapter, output.summary, hintMs ?? undefined), retry);
   return cooldown.untilMs;
 }
 
@@ -315,16 +330,17 @@ async function recoverFromQuota(
   opts: RecoveryOptions,
 ): Promise<Recovered> {
   let output = first;
-  let input = firstInput;
+  let model = firstInput.model;
   let attempts = 1;
   let quotaWaitedMs = 0;
   const quotaShifts: string[] = [];
-  if (!quotaLimited(output) || opts.policy === "fail") return { output, quotaShifts, quotaWaitedMs, attempts };
+  const done = (): Recovered => ({ output, ...(model !== undefined ? { model } : {}), quotaShifts, quotaWaitedMs, attempts });
+  if (!quotaLimited(output) || opts.policy === "fail") return done();
 
   if (opts.policy === "wait") {
     let n = 0;
     while (quotaLimited(output) && quotaWaitedMs < opts.maxQuotaWaitMs) {
-      const untilMs = await recordWall(ctx, exec, `${prefix}:cooldown:${n}`, output);
+      const untilMs = await recordWall(ctx, exec, `${prefix}:cooldown:${n}`, output, opts.retry);
       const nowMs = await ctx.date.now();
       const waitMs = parseQuotaWaitMs(output.summary, untilMs, nowMs) ?? opts.pollIntervalMs;
       const sleepMs = Math.min(waitMs, opts.maxQuotaWaitMs - quotaWaitedMs);
@@ -332,19 +348,18 @@ async function recoverFromQuota(
       await ctx.sleep(sleepMs, `${prefix}:quota-wait:${n}`);
       quotaWaitedMs += sleepMs;
       n += 1;
-      const retryInput = input;
-      output = await ctx.run(`${prefix}:attempt:${n}`, () => executeOnce(exec, retryInput));
+      output = await ctx.run(`${prefix}:attempt:${n}`, () => executeOnce(exec, firstInput), opts.retry);
       attempts += 1;
     }
-    return { output, quotaShifts, quotaWaitedMs, attempts };
+    return done();
   }
 
   // fallback
-  const tried = new Set<string>([input.adapter]);
-  const never = new Set<string>(opts.exclude);
+  const tried = new Set<string>([firstInput.adapter]);
+  const never = opts.exclude;
   let n = 0;
   while (quotaLimited(output)) {
-    await recordWall(ctx, exec, `${prefix}:cooldown:${n}`, output);
+    await recordWall(ctx, exec, `${prefix}:cooldown:${n}`, output, opts.retry);
     quotaShifts.push(output.adapter);
 
     let next: RouteTarget | null = null;
@@ -356,9 +371,10 @@ async function recoverFromQuota(
       const req: RouteRequest = {
         exclude: [...new Set([...tried, ...never])],
         ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
-        ...(input.kind !== undefined ? { kind: input.kind } : {}),
+        // Derived from the caller's input, never a previous hop's target-specific kind.
+        ...(firstInput.kind !== undefined ? { kind: firstInput.kind } : {}),
       };
-      const decision = await ctx.run(`${prefix}:fallback-route:${n}`, () => routeOnce(exec, req));
+      const decision = await ctx.run(`${prefix}:fallback-route:${n}`, () => routeOnce(exec, req), opts.retry);
       const candidate = targetFromDecision(decision);
       if (candidate !== null && !tried.has(candidate.adapter) && !never.has(candidate.adapter)) {
         next = candidate;
@@ -368,18 +384,20 @@ async function recoverFromQuota(
     if (next === null) break;
 
     tried.add(next.adapter);
-    const nextInput = fallbackInput(input, next);
-    input = nextInput;
-    output = await ctx.run(`${prefix}:fallback:${n}:${next.adapter}`, () => executeOnce(exec, nextInput));
+    never.add(next.adapter);
+    // Every hop starts from the caller's input, so an earlier target's kind/readOnly never leaks forward.
+    const nextInput = fallbackInput(firstInput, next);
+    output = await ctx.run(`${prefix}:fallback:${n}:${next.adapter}`, () => executeOnce(exec, nextInput), opts.retry);
+    model = nextInput.model;
     attempts += 1;
     if (output.status === "done" && routedProfile !== undefined) {
       // Only a real, routed, successful dispatch commits route history.
       const commit = { profile: routedProfile, target: next };
-      await ctx.run(`${prefix}:commit:${n}`, () => exec.recordRouteCommit(commit));
+      await ctx.run(`${prefix}:commit:${n}`, () => exec.recordRouteCommit(commit), opts.retry);
     }
     n += 1;
   }
-  return { output, quotaShifts, quotaWaitedMs, attempts };
+  return done();
 }
 
 // ── Handler logic ───────────────────────────────────────────────────────────
@@ -419,14 +437,15 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
 
       const first = harnessInput(input);
       const output = await ctx.run("dispatch", () => executeOnce(exec, first));
-      return recoverFromQuota(ctx, exec, "dispatch", first, output, {
+      const { model: _model, ...recovered } = await recoverFromQuota(ctx, exec, "dispatch", first, output, {
         policy,
         maxQuotaWaitMs,
         pollIntervalMs: config.pollIntervalMs,
-        exclude,
+        exclude: new Set(exclude),
         ...(fallback !== undefined ? { fallback } : {}),
         ...(input.profile !== undefined ? { profile: input.profile } : {}),
       });
+      return recovered;
     },
 
     async ensemble(ctx, input) {
@@ -482,7 +501,10 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
       );
 
       // Phase 2: sequential, in member order — deterministic on replay.
-      const memberAdapters = inputs.map((m) => m.adapter);
+      // One exclusion set shared by every member's recovery: panel members, caller
+      // exclusions, and each replacement as it is chosen (no replacement handed out twice).
+      const claimed = new Set<string>([...inputs.map((m) => m.adapter), ...(exclude ?? [])]);
+      const retry: StepRetryOptions = { maxAttempts: ENSEMBLE_MEMBER_MAX_ATTEMPTS };
       const members: EnsembleMemberResult[] = [];
       const dispatchErrors: EnsembleDispatchError[] = [];
       for (const [i, m] of inputs.entries()) {
@@ -499,8 +521,9 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
             policy,
             maxQuotaWaitMs: config.maxQuotaWaitMs,
             pollIntervalMs: config.pollIntervalMs,
-            // A fallback must not duplicate another panel member or pick an excluded adapter.
-            exclude: [...memberAdapters, ...(exclude ?? [])],
+            exclude: claimed,
+            // Same bound as the fan-out: an exhausted recovery step becomes this member's dispatch error.
+            retry,
             ...(input.profile !== undefined ? { profile: input.profile } : {}),
           });
         } catch (err) {
@@ -511,7 +534,7 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
         }
         const { output } = recovered;
         const verdict = output.status === "done" ? extractVerdict(output.summary) : undefined;
-        const model = output.adapter === m.adapter ? m.model : undefined;
+        const { model } = recovered;
         members.push({
           adapter: output.adapter,
           ...(model !== undefined ? { model } : {}),
@@ -569,13 +592,15 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
 
 // ── Restate binding ─────────────────────────────────────────────────────────
 
+function runOptions<T>(opts: StepRetryOptions | undefined): RunOptions<T> {
+  return opts?.maxAttempts !== undefined ? { maxRetryAttempts: opts.maxAttempts } : {};
+}
+
 function servicePort(ctx: Context): HarnessServiceContext {
   return {
-    run: <T>(name: string, action: () => Promise<T>) => ctx.run(name, action),
-    runAllSettled: <T>(steps: readonly ConcurrentStep<T>[], opts?: { maxAttempts?: number }) => {
-      const runOpts: RunOptions<T> = opts?.maxAttempts !== undefined ? { maxRetryAttempts: opts.maxAttempts } : {};
-      return RestatePromise.allSettled(steps.map((s) => ctx.run(s.name, s.action, runOpts)));
-    },
+    run: <T>(name: string, action: () => Promise<T>, opts?: StepRetryOptions) => ctx.run(name, action, runOptions<T>(opts)),
+    runAllSettled: <T>(steps: readonly ConcurrentStep<T>[], opts?: StepRetryOptions) =>
+      RestatePromise.allSettled(steps.map((s) => ctx.run(s.name, s.action, runOptions<T>(opts)))),
     sleep: (ms: number, name?: string) => ctx.sleep(ms, name),
     date: { now: () => ctx.date.now() },
     readQuotaPools: (adapters: readonly string[]) =>

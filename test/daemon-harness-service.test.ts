@@ -10,6 +10,7 @@ import {
   QUOTA_POOL_READ,
   type ConcurrentStep,
   type HarnessServiceContext,
+  type StepRetryOptions,
 } from "../src/daemon/harness-service.ts";
 import { emptyQuotaPoolObjectState, QUOTA_POOL_OBJECT_NAME } from "../src/daemon/quota-pool.ts";
 import type {
@@ -34,6 +35,8 @@ class FakeCtx {
   readonly sleeps: Array<{ ms: number; name?: string }> = [];
   readonly poolReads: string[][] = [];
   readonly allSettledCalls: Array<{ names: string[]; maxAttempts?: number }> = [];
+  /** Retry bound each `run` step was given, by journal name. */
+  readonly runBounds: Record<string, number | undefined> = {};
   constructor(readonly pools: Record<string, QuotaPoolObjectState> = {}) {}
 
   private record(name: string): void {
@@ -44,9 +47,21 @@ class FakeCtx {
 
   ctx(): HarnessServiceContext {
     return {
-      run: async <T>(name: string, action: () => Promise<T>): Promise<T> => {
+      run: async <T>(name: string, action: () => Promise<T>, opts?: StepRetryOptions): Promise<T> => {
         this.record(name);
-        return action();
+        this.runBounds[name] = opts?.maxAttempts;
+        if (opts?.maxAttempts === undefined) return action();
+        // Mirror Restate: retry a non-terminal error, then give up with a TerminalError.
+        let last: unknown;
+        for (let i = 0; i < opts.maxAttempts; i += 1) {
+          try {
+            return await action();
+          } catch (err) {
+            if (err instanceof TerminalError) throw err;
+            last = err;
+          }
+        }
+        throw new TerminalError(last instanceof Error ? last.message : String(last));
       },
       runAllSettled: async <T>(steps: readonly ConcurrentStep<T>[], opts?: { maxAttempts?: number }) => {
         this.allSettledCalls.push({ names: steps.map((s) => s.name), ...(opts?.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}) });
@@ -314,6 +329,24 @@ describe("HarnessService.dispatch", () => {
     expect(res.output.status).toBe("failed");
   });
 
+  test("fallback: every hop derives from the caller's input, never an earlier hop's kind/readOnly", async () => {
+    const { exec, calls } = makeExec({
+      ...scripted({ codex: [quotaOut("codex")], agy: [quotaOut("agy")], claude: [out("claude")] }),
+      async route(req) {
+        const target = req.exclude?.includes("agy") ? { adapter: "claude" } : { adapter: "agy", kind: "image", readOnly: false };
+        return { allow: true, profile: "default", adapter: target.adapter, target, reason: "ok", headroomPct: 9 };
+      },
+    });
+    const res = await createHarnessServiceHandlers(exec).dispatch(new FakeCtx().ctx(), { adapter: "codex", prompt: "p", onQuota: "fallback" });
+    expect(calls.route).toEqual([{ exclude: ["codex"] }, { exclude: ["codex", "agy"] }]);
+    expect(calls.execute.slice(1)).toEqual([
+      { adapter: "agy", prompt: "p", kind: "image", readOnly: false },
+      { adapter: "claude", prompt: "p" },
+    ]);
+    expect(res).toMatchObject({ quotaShifts: ["codex", "agy"], attempts: 3 });
+    expect(res.output.adapter).toBe("claude");
+  });
+
   test("rejects bad input and maps executor refusals to TerminalError", async () => {
     const { exec } = makeExec({
       async executeHarness() {
@@ -438,6 +471,81 @@ describe("HarnessService.ensemble", () => {
     expect(res.members[0]?.quotaShifts).toEqual(["codex"]);
     expect(res.members[0]?.verdict).toBe("ok");
     expect(f.runLog).toContain("ensemble:0:fallback:0:kimi");
+  });
+
+  test("a crashing quota recovery is bounded like the fan-out and recorded, never blocking other members", async () => {
+    let codexCalls = 0;
+    let kimiCalls = 0;
+    const { exec } = makeExec({
+      async executeHarness(input) {
+        if (input.adapter === "codex") {
+          codexCalls += 1;
+          if (codexCalls === 1) return quotaOut("codex");
+          throw new Error("retry crashed");
+        }
+        if (input.adapter === "grok") return quotaOut("grok");
+        if (input.adapter === "kimi") {
+          kimiCalls += 1;
+          throw new Error("fallback crashed");
+        }
+        return out(input.adapter, { summary: "VERDICT: approve" });
+      },
+      async route() {
+        return { allow: true, profile: "default", adapter: "kimi", target: { adapter: "kimi" }, reason: "ok", headroomPct: 9 };
+      },
+    });
+
+    // wait retry
+    const fw = new FakeCtx();
+    const waited = await createHarnessServiceHandlers(exec, { maxQuotaWaitMs: 60_000 }).ensemble(fw.ctx(), {
+      prompt: "p",
+      adapters: ["codex", "claude"],
+      quotaPolicy: "wait",
+    });
+    expect(codexCalls).toBe(1 + ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(fw.runBounds["ensemble:0:attempt:1"]).toBe(ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(fw.runBounds["ensemble:0:cooldown:0"]).toBe(ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(waited.dispatchErrors).toEqual([{ adapter: "codex", error: "retry crashed" }]);
+    expect(waited.members.map((m) => [m.adapter, m.output.status])).toEqual([["claude", "done"]]);
+
+    // fallback hop
+    const ff = new FakeCtx();
+    const fell = await createHarnessServiceHandlers(exec).ensemble(ff.ctx(), {
+      prompt: "p",
+      adapters: ["grok", "claude"],
+      quotaPolicy: "fallback",
+    });
+    expect(kimiCalls).toBe(ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(ff.runBounds["ensemble:0:fallback:0:kimi"]).toBe(ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(ff.runBounds["ensemble:0:fallback-route:0"]).toBe(ENSEMBLE_MEMBER_MAX_ATTEMPTS);
+    expect(fell.dispatchErrors).toEqual([{ adapter: "grok", error: "fallback crashed" }]);
+    expect(fell.members.map((m) => [m.adapter, m.output.status])).toEqual([["claude", "done"]]);
+  });
+
+  test("simultaneous member quota failures never get the same replacement; the replacement's model is kept", async () => {
+    const { exec, calls } = makeExec({
+      ...scripted({
+        codex: [quotaOut("codex")],
+        claude: [quotaOut("claude")],
+        kimi: [out("kimi", { summary: "VERDICT: approve" })],
+        qwen: [out("qwen", { summary: "VERDICT: reject" })],
+      }),
+      async route(req) {
+        const pick = req.exclude?.includes("kimi") ? { adapter: "qwen", model: "qwen-max" } : { adapter: "kimi", model: "k2" };
+        return { allow: true, profile: "default", adapter: pick.adapter, target: pick, reason: "ok", headroomPct: 9 };
+      },
+    });
+    const res = await createHarnessServiceHandlers(exec).ensemble(new FakeCtx().ctx(), {
+      prompt: "p",
+      adapters: ["codex", "claude"],
+      quotaPolicy: "fallback",
+    });
+    expect(calls.route).toEqual([{ exclude: ["codex", "claude"] }, { exclude: ["claude", "codex", "kimi"] }]);
+    expect(res.members.map((m) => [m.adapter, m.model, m.verdict])).toEqual([
+      ["kimi", "k2", "approve"],
+      ["qwen", "qwen-max", "reject"],
+    ]);
+    expect(res.dispatchErrors).toEqual([]);
   });
 
   test("cancellation is rethrown, never recorded as a member error", async () => {
