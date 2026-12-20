@@ -51,6 +51,7 @@ afterEach(async () => {
 
 const OK_ADAPTER = `
 export const name = "dx-ok";
+export const binary = ${JSON.stringify(BUN)};
 export const supportsSessions = true;
 export const supportsReadOnly = true;
 export const effortLevels = ["low", "high"];
@@ -307,8 +308,25 @@ describe("createRuntimeExecutor", () => {
     expect(await codeOf(ex.executeHarness({ adapter: "nope", prompt: "p" }))).toBe("unknown_adapter");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "video" }))).toBe("unknown_kind");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", resumeSessionId: "x" }))).toBe("unsupported_session");
+    expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", readOnly: true }))).toBe("unsupported_read_only");
     const img = await ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "image" });
     expect(img.kind).toBe("image");
+  });
+
+  test("effort outside the adapter's declared levels is refused, never dropped", async () => {
+    const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER });
+    const ex = createRuntimeExecutor(rt);
+    await expect(ex.executeHarness({ adapter: "dx-ok", prompt: "p", effort: "max" })).rejects.toMatchObject({ code: "unsupported_effort" });
+    expect((await ex.executeHarness({ adapter: "dx-ok", prompt: "p", effort: "high", readOnly: true })).status).toBe("done");
+  });
+
+  test("explicit effort on a tier-pinned agy model is refused before any spawn", async () => {
+    const rt = createRuntime({ jobStoreOptions: { logDir: freshDir("sdd-daemon-logs-") } }); // real src/adapters
+    runtimes.push(rt);
+    await expect(
+      createRuntimeExecutor(rt).executeHarness({ adapter: "agy", prompt: "p", model: "gemini-helium-low", effort: "high" }),
+    ).rejects.toMatchObject({ code: "unsupported_effort" });
+    expect(rt.jobStore.list()).toHaveLength(0);
   });
 
   test("probeLimits normalizes a live snapshot, and reports unknown / meterless / cooled-down pools honestly", async () => {
@@ -366,13 +384,19 @@ describe("createRuntimeExecutor", () => {
   test("route is read-only and returns a JSON-safe decision", async () => {
     const routeHistoryPath = join(freshDir("sdd-daemon-rh-"), "route-history.jsonl");
     const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER }, { routeHistoryPath });
-    const d = await createRuntimeExecutor(rt).route({ adapter: "dx-ok", candidates: ["dx-ok"], allowMetered: true });
+    const ex = createRuntimeExecutor(rt);
+    const d = await ex.route({ adapter: "dx-ok", candidates: ["dx-ok"], allowMetered: true, panel: 1 });
     expect(d.adapter).toBe("dx-ok");
     expect(d.profile).toBe("default");
-    expect(typeof d.allow).toBe("boolean");
-    expect(typeof d.reason).toBe("string");
+    expect(d.allow).toBe(true);
+    expect(d.target?.adapter).toBe("dx-ok");
+    expect(d.panel?.map((t) => t.adapter)).toEqual(["dx-ok"]);
     expect(JSON.parse(JSON.stringify(d))).toEqual(d);
     expect(existsSync(routeHistoryPath)).toBe(false);
+
+    const unknown = await ex.route({ profile: "no-such-profile" });
+    expect(unknown.allow).toBe(false);
+    expect(unknown.reason).toContain("unknown profile");
   });
 
   test("listAdapters summarizes discovered harnesses", async () => {

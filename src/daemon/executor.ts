@@ -22,7 +22,7 @@ import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.t
 import { activeCooldown, parseResetDurationMs, recordCooldown } from "../lib/cooldown.ts";
 import { appendQuotaSample, appendRouteSelection } from "../lib/credit-policy.ts";
 import { readAdapterLimits } from "../lib/limits.ts";
-import type { ProfileTarget, ResolvedTargetOptions } from "../lib/task-profiles.ts";
+import { agyModelPinsEffort, type ProfileTarget, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import { runGate } from "../tools/gate.ts";
 import { findAdapter, listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { DispatchOpts, UsageSnapshot } from "../types.ts";
@@ -43,7 +43,12 @@ import type {
 // ── Port ────────────────────────────────────────────────────────────────────
 
 export interface DaemonExecutor {
-  /** Current health of one harness's credit pool. Never throws for probe failures. */
+  /**
+   * Current health of one harness's credit pool (meter + cooldown only). Never
+   * throws for probe failures. Narrower than `route`, which also weighs pacing,
+   * disabled targets, binary presence and spend caps — `route` is the authority
+   * on whether to dispatch; this answers "is the wall still up?" while waiting.
+   */
   probeLimits(adapter: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
   /** Run one harness invocation to a terminal state and return its outcome. */
   executeHarness(input: HarnessDispatchInput): Promise<HarnessDispatchOutput>;
@@ -57,7 +62,13 @@ export interface DaemonExecutor {
   listAdapters(): Promise<AdapterSummary[]>;
 }
 
-export type DaemonExecutorErrorCode = "unknown_adapter" | "unknown_kind" | "unsupported_session" | "dispatch_failed";
+export type DaemonExecutorErrorCode =
+  | "unknown_adapter"
+  | "unknown_kind"
+  | "unsupported_session"
+  | "unsupported_read_only"
+  | "unsupported_effort"
+  | "dispatch_failed";
 
 /**
  * A NON-retryable executor failure (bad input, not a transient fault). Services
@@ -157,6 +168,25 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       const wantsSession = input.stateful === true || input.resumeSessionId !== undefined;
       if (wantsSession && adapter.supportsSessions !== true) {
         throw new DaemonExecutorError("unsupported_session", `adapter "${adapter.name}" does not support resumable sessions`);
+      }
+      // Same refusals the dispatch tool's compatibility check applies: a caller
+      // requirement is never silently dropped on a harness that can't honor it.
+      if (input.readOnly === true && adapter.supportsReadOnly !== true) {
+        throw new DaemonExecutorError("unsupported_read_only", `adapter "${adapter.name}" does not enforce readOnly`);
+      }
+      if (input.effort !== undefined) {
+        if (adapter.effortLevels && !adapter.effortLevels.includes(input.effort)) {
+          throw new DaemonExecutorError(
+            "unsupported_effort",
+            `adapter "${adapter.name}" does not accept effort "${input.effort}" — accepts: ${adapter.effortLevels.join(", ")}`,
+          );
+        }
+        if (agyModelPinsEffort(adapter.name, input.model)) {
+          throw new DaemonExecutorError(
+            "unsupported_effort",
+            `agy model ${JSON.stringify(input.model)} already pins its effort tier; pass a model with the wanted tier instead of effort "${input.effort}"`,
+          );
+        }
       }
 
       const dispatchOpts: DispatchOpts = {
