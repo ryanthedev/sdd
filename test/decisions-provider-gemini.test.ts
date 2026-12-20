@@ -468,6 +468,91 @@ describe("errors", () => {
   });
 });
 
+describe("review regressions", () => {
+  test("a choice label or probability key outside the question's options is a bad_response", async () => {
+    const badChoice = stubFetch(() =>
+      json(200, { ...GOOD_REPLY, answers: { ...GOOD_REPLY.answers, color: { choice: "green", probabilities: { green: 0.9, red: 0.1 } } } }),
+    );
+    const r1 = failed(await provider(badChoice.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM }));
+    expect(r1.errorCode).toBe("bad_response");
+    const badKey = stubFetch(() =>
+      json(200, { ...GOOD_REPLY, answers: { ...GOOD_REPLY.answers, color: { choice: "red", probabilities: { red: 0.7, purple: 0.3 } } } }),
+    );
+    const r2 = failed(await provider(badKey.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM }));
+    expect(r2.errorCode).toBe("bad_response");
+  });
+
+  test("a 200 choice reply that echoes the API key is rejected and never serializes the key", async () => {
+    const qs: DecisionQuestion[] = [{ id: "c", type: "choice", instructions: "?", options: [{ label: KEY, description: "" }, { label: "no", description: "" }] }];
+    const s = stubFetch(() => json(200, { answers: { c: { choice: KEY, probabilities: { [KEY]: 0.9, no: 0.1 } } }, usage: { total_input_tokens: 5 } }));
+    const r = failed(await provider(s.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: qs, item: TEXT_ITEM }));
+    expect(r.errorCode).toBe("bad_response");
+    expect(JSON.stringify(r)).not.toContain(KEY);
+    // A JSON-escaped echo the raw text check cannot see is caught after parsing.
+    const escaped = `\\u0041${KEY.slice(1)}`;
+    const s2 = stubFetch(() => json(200, `{"answers":{"c":{"choice":"${escaped}","probabilities":{"${escaped}":0.9,"no":0.1}}},"usage":{"total_input_tokens":5}}`));
+    const r2 = failed(await provider(s2.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: qs, item: TEXT_ITEM }));
+    expect(r2.errorCode).toBe("bad_response");
+    expect(JSON.stringify(r2)).not.toContain(KEY);
+  });
+
+  test("a 2xx body read that fails after an abort or timeout is cancelled/timeout, still charged unknown", async () => {
+    const ctl = new AbortController();
+    const abortingBody: GeminiFetch = async () =>
+      new Response(
+        new ReadableStream({
+          pull(c) {
+            ctl.abort();
+            c.error(new Error("body aborted"));
+          },
+        }),
+        { status: 200 },
+      );
+    const r1 = failed(await provider(abortingBody).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM, signal: ctl.signal }));
+    expect(r1.errorCode).toBe("cancelled");
+    expect(r1.retryable).toBe(false);
+    expect(r1.usage?.unknownCalls).toBe(1);
+    expect(r1.usage?.costUsd).toBe(UNKNOWN_COST_CHARGE_USD);
+
+    const stallingBody: GeminiFetch = async (_url, init) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            init.signal.addEventListener("abort", () => c.error(init.signal.reason));
+          },
+        }),
+        { status: 200 },
+      );
+    const r2 = failed(await provider(stallingBody, KEY, { timeoutMs: 20 }).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: QUESTIONS, item: TEXT_ITEM }));
+    expect(r2.errorCode).toBe("timeout");
+    expect(r2.retryable).toBe(true);
+    expect(r2.usage?.unknownCalls).toBe(1);
+  });
+
+  test("an abort between request chunks returns cancelled without sending or billing the next chunk", async () => {
+    const n = 1001; // GEMINI_MAX_QUESTIONS_PER_REQUEST + 1 → two chunks
+    const qs: DecisionQuestion[] = Array.from({ length: n }, (_, i) => ({
+      id: `q${i}`,
+      type: "boolean" as const,
+      instructions: "?",
+      trueDescription: "yes",
+      falseDescription: "no",
+    }));
+    const ctl = new AbortController();
+    const s = stubFetch((call) => {
+      ctl.abort();
+      const sent = call.body.questions;
+      const ids = isRecord(sent) ? Object.keys(sent) : [];
+      return json(200, { answers: Object.fromEntries(ids.map((id) => [id, { noul: 0.5 }])), usage: { total_input_tokens: 10, total_output_tokens: 0 } });
+    });
+    const r = failed(await provider(s.fetch).evaluateItem({ model: GEMINI_DECISION_MODEL, questions: qs, item: TEXT_ITEM, signal: ctl.signal }));
+    expect(r.errorCode).toBe("cancelled");
+    expect(s.calls.length).toBe(1);
+    expect(r.usage?.calls).toBe(1);
+    expect(r.usage?.unknownCalls).toBeUndefined();
+  });
+});
+
 describe("prototype-named ids and labels", () => {
   test('"__proto__" as a question id and a choice label survives the request and the reply', async () => {
     const qs: DecisionQuestion[] = [
@@ -509,6 +594,12 @@ describe("key resolution", () => {
       }),
     ).toBeNull();
     expect(resolveGeminiApiKey({ env: { GEMINI_API_KEY: "" }, envFile: "/x/.env", readText: () => "" })).toBeNull();
+  });
+
+  test("an empty GEMINI_API_KEY= never captures the next line's value", () => {
+    expect(resolveGeminiApiKey({ env: {}, envFile: "/x/.env", readText: () => "GEMINI_API_KEY=\nOTHER_SECRET=abcdef\n" })).toBeNull();
+    expect(resolveGeminiApiKey({ env: {}, envFile: "/x/.env", readText: () => "GEMINI_API_KEY= \t\nabcdef\n" })).toBeNull();
+    expect(resolveGeminiApiKey({ env: {}, envFile: "/x/.env", readText: () => "GEMINI_API_KEY = \t'spaced'\n" })).toBe("spaced");
   });
 
   test("the .env path honours XDG_CONFIG_HOME and reads that file, not the cwd's", () => {

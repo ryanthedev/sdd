@@ -112,7 +112,9 @@ export function geminiEnvFilePath(env: Readonly<Record<string, string | undefine
   return join(xdg !== undefined && xdg.length > 0 ? xdg : join(homedir(), ".config"), "sdd", ".env");
 }
 
-const ENV_LINE_RE = /^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*["']?([^"'\s#]+)["']?\s*(?:#.*)?$/m;
+// Horizontal whitespace only ([ \t]): `\s` would match a newline, so an empty
+// `GEMINI_API_KEY=` could capture the NEXT line's value as the key.
+const ENV_LINE_RE = /^[ \t]*(?:export[ \t]+)?GEMINI_API_KEY[ \t]*=[ \t]*["']?([^"'\s#]+)["']?[ \t]*(?:#.*)?$/m;
 
 /** Resolve GEMINI_API_KEY: the env first, then the user-level sdd `.env`. Never throws. */
 export function resolveGeminiApiKey(sources: GeminiKeySources = {}): string | null {
@@ -386,8 +388,15 @@ export function parseGeminiAnswer(q: DecisionQuestion, raw: unknown): DecisionAn
   const probabilities = probabilityRecord(raw.probabilities);
   if (probabilities === null) return `question "${q.id}": ${q.type} answer has no valid probabilities`;
   if (q.type === "choice") {
-    if (typeof raw.choice !== "string" || !Object.hasOwn(probabilities, raw.choice)) {
-      return `question "${q.id}": choice answer's label is missing or not among its probabilities`;
+    const allowed = new Set(q.options.map((o) => o.label));
+    if (typeof raw.choice !== "string" || !allowed.has(raw.choice)) {
+      return `question "${q.id}": choice answer's label is missing or not one of the question's options`;
+    }
+    if (!Object.hasOwn(probabilities, raw.choice)) {
+      return `question "${q.id}": choice answer's label is not among its probabilities`;
+    }
+    for (const label of Object.keys(probabilities)) {
+      if (!allowed.has(label)) return `question "${q.id}": choice probabilities carry a label that is not one of the question's options`;
     }
     const a: ChoiceDecisionAnswer = { type: "choice", choice: raw.choice, probabilities, confidence };
     return a;
@@ -444,6 +453,9 @@ function usageOf(data: Record<string, unknown>, price: DecisionModelPricing): De
 type CallOutcome =
   | { ok: true; answers: Array<[string, DecisionAnswer]>; usage: DecisionUsage }
   | { ok: false; error: string; errorCode: DecisionErrorCode; retryable: boolean; usage: DecisionUsage; retryAfterMs?: number };
+
+/** Read through a call so TypeScript does not keep an earlier `aborted` check's narrowing. */
+const isAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
 
 function chunk<T>(xs: readonly T[], n: number): T[][] {
   const out: T[][] = [];
@@ -513,7 +525,14 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
       text = await res.text();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (res.status >= 200 && res.status <= 299) return fail("bad_response", false, `could not read the response body (HTTP ${res.status}): ${msg}`, unknownUsage());
+      if (res.status >= 200 && res.status <= 299) {
+        // The request reached the server (2xx): bill it at the unknown charge whatever the cause.
+        if (signal?.aborted === true) return fail("cancelled", false, "response body read aborted by the caller", unknownUsage());
+        if (timeout.aborted || (e instanceof Error && e.name === "TimeoutError")) {
+          return fail("timeout", true, `response body not read within ${timeoutMs} ms`, unknownUsage());
+        }
+        return fail("bad_response", false, `could not read the response body (HTTP ${res.status}): ${msg}`, unknownUsage());
+      }
       const c = classifyGeminiHttpError(res.status, "");
       return fail(c.code, c.retryable, `HTTP ${res.status} (body unreadable)`);
     }
@@ -527,6 +546,9 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
       const wait = geminiRetryAfterMs(res.headers, text);
       return !out.ok && wait !== null ? { ...out, retryAfterMs: wait } : out;
     }
+
+    // A 2xx reply that echoes the key must never reach a result (answers are serialized verbatim).
+    if (text.includes(key)) return fail("bad_response", false, "response echoed the API key; discarded", unknownUsage());
 
     let data: unknown;
     try {
@@ -544,6 +566,8 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
       if (typeof a === "string") return fail("bad_response", false, a, usage);
       pairs.push([q.id, a]);
     }
+    // Backstop for an escaped echo (e.g. `\u0041Iza…`) that the raw-text check cannot see.
+    if (JSON.stringify(pairs).includes(key)) return fail("bad_response", false, "response echoed the API key; discarded", usage);
     return { ok: true, answers: pairs, usage };
   }
 
@@ -600,6 +624,8 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
       let usage: DecisionUsage = ZERO_USAGE;
       const answers: Array<[string, DecisionAnswer]> = [];
       for (const qs of chunk(input.questions, GEMINI_MAX_QUESTIONS_PER_REQUEST)) {
+        // An abort between chunks stops here: the unsent chunks are never dispatched nor billed.
+        if (isAborted(input.signal)) return failItem("cancelled", false, "cancelled: aborted between request chunks", usage);
         const r = await callOnce(key, input.model, price, qs, blocks, input.signal);
         usage = addUsage(usage, r.usage);
         if (!r.ok) return failItem(r.errorCode, r.retryable, r.error, usage, r.retryAfterMs);
