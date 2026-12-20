@@ -9,6 +9,7 @@
  *                       "options": [label | {label, description?}],   (choice)
  *                       "rubric": "..." } ],                          (score)
  *       "items": [ {"id", "parts": [ {"type":"text","text"} |
+ *                    {"type":"json","data":object | object[]} |
  *                    {"type":"image"|"audio"|"video"|"pdf", "path"|"uri"|"data",
  *                     "mimeType"?, "resolution"? (image only)} ]} ],
  *       "provider"?, "model"?, "maxCostUsd"?, "dryRun"?, "concurrency"?, "resolution"? }
@@ -310,8 +311,13 @@ function parsePart(b: unknown, policy: PathPolicy, defaultResolution: DecisionIm
     if (typeof b.text !== "string") fail(`${label} text part needs a "text" string`);
     return { type: "text", text: b.text };
   }
+  if (b.type === "json") {
+    const data = b.data;
+    if (isRecord(data) || (Array.isArray(data) && data.every(isRecord))) return { type: "json", data };
+    fail(`${label} json part needs an object or array of objects in "data"`);
+  }
   const type = Object.hasOwn(MEDIA_TYPE_ALIASES, b.type) ? MEDIA_TYPE_ALIASES[b.type] : undefined;
-  if (type === undefined) fail(`${label} has unsupported type "${b.type}" (text, image, audio, video, pdf)`);
+  if (type === undefined) fail(`${label} has unsupported type "${b.type}" (text, json, image, audio, video, pdf)`);
   const source = parseSource(b, policy, label);
   const rawMime = b.mimeType ?? b.mime_type;
   if (rawMime !== undefined && !nonEmptyString(rawMime)) fail(`${label} mimeType must be a non-empty string`);
@@ -432,8 +438,8 @@ export function requiredModalities(req: DecisionRequest): DecisionModalities {
 }
 
 /** Required modalities the provider does not declare (empty = compatible). */
-export function missingModalities(required: DecisionModalities, supported: DecisionModalities): DecisionMediaType[] {
-  const kinds: DecisionMediaType[] = ["image", "audio", "video", "pdf"];
+export function missingModalities(required: DecisionModalities, supported: DecisionModalities): (keyof DecisionModalities)[] {
+  const kinds: (keyof DecisionModalities)[] = ["json", "image", "audio", "video", "pdf"];
   return kinds.filter((k) => required[k] === true && supported[k] !== true);
 }
 
@@ -479,6 +485,7 @@ function sourceBytes(source: DecisionMediaSource, sizeOf: (p: string) => number)
 
 function partTokens(p: DecisionPart, sizeOf: (path: string) => number): number {
   const r = ESTIMATE_RULES;
+  if (p.type === "json") return Math.ceil(JSON.stringify(p.data).length / r.charsPerToken);
   if (p.type === "text") return Math.ceil(p.text.length / r.charsPerToken);
   // Images are a flat token charge, but a local file must still exist to be sent.
   if (p.type === "image") {
