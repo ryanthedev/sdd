@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,11 +54,13 @@ function makeSubprocessEnv(extra: Record<string, string> = {}): Record<string, s
 async function runCliSubprocess(
   args: string[],
   env: Record<string, string>,
+  cwd?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([BUN, "run", CLI_PATH, ...args], {
     stdout: "pipe",
     stderr: "pipe",
     env,
+    ...(cwd !== undefined ? { cwd } : {}),
   });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -194,6 +196,26 @@ describe("sdd daemon CLI", () => {
     });
     expect(err.code).toBe(1);
     expect(err.stderr).toContain("sdd daemon start: restate-server exited early");
+
+    const partialPollingResult: StartDaemonResult = {
+      ...startResult,
+      quotaPolling: [
+        { adapter: "claude", ok: true },
+        { adapter: "codex", ok: false, error: "ingress 503" },
+        { adapter: "agy", ok: true },
+      ],
+    };
+    const partialHuman = await runCliInProcess(["daemon", "start"], {
+      startDaemon: async () => partialPollingResult,
+    });
+    expect(partialHuman.code).toBe(1);
+    expect(partialHuman.stdout).toContain("codex (failed: ingress 503)");
+
+    const partialJson = await runCliInProcess(["daemon", "start", "--json"], {
+      startDaemon: async () => partialPollingResult,
+    });
+    expect(partialJson.code).toBe(1);
+    expect(JSON.parse(partialJson.stdout)).toEqual(partialPollingResult);
   });
 
   test("daemon stop delegates to stopDaemon for stopped, not-running, --json, and error paths", async () => {
@@ -514,6 +536,33 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     expect(failedRes.code).toBe(1);
     expect(failedRes.stdout).toContain("turn #2 [failed]");
     expect(failedRes.stdout).toContain("Error:     quota");
+  });
+
+  test("sdd session turn resolves relative --cwd against the CLI working directory before dispatch", async () => {
+    const fake = startFakeDaemon();
+    const callerRepo = freshDir("sdd-caller-repo-");
+    const nestedDir = join(callerRepo, "packages", "app");
+    mkdirSync(nestedDir, { recursive: true });
+    const expectedCallerRepo = realpathSync(callerRepo);
+    const expectedNestedDir = realpathSync(nestedDir);
+
+    const dotRes = await runCliSubprocess(
+      ["session", "turn", "sess-1", "inspect repo", "--cwd", ".", "--json"],
+      fake.env,
+      callerRepo,
+    );
+    expect(dotRes.code).toBe(0);
+    expect(fake.calls).toHaveLength(1);
+    expect((fake.calls[0]?.body as { cwd?: string }).cwd).toBe(expectedCallerRepo);
+
+    const relRes = await runCliSubprocess(
+      ["session", "turn", "sess-1", "inspect nested", "--cwd", "./packages/app", "--json"],
+      fake.env,
+      callerRepo,
+    );
+    expect(relRes.code).toBe(0);
+    expect(fake.calls).toHaveLength(2);
+    expect((fake.calls[1]?.body as { cwd?: string }).cwd).toBe(expectedNestedDir);
   });
 
   test("sdd session status and close route through the running daemon", async () => {

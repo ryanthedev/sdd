@@ -17,6 +17,7 @@
  *   sdd workflow status <runId> [--json]
  *   sdd signal <runId> <signalName> [jsonPayload] [--json]
  */
+import { resolve } from "node:path";
 import {
   createDaemonClient,
   defaultDaemonConfig,
@@ -730,7 +731,11 @@ function formatDaemonStart(result: StartDaemonResult): string {
     lines.push(`  Deployed:  ${result.registration.services.join(", ")}${idSuffix}`);
   }
   if (result.quotaPolling && result.quotaPolling.length > 0) {
-    lines.push(`  Polling:   ${result.quotaPolling.map((q) => (q.ok ? q.adapter : `${q.adapter} (failed)`)).join(", ")}`);
+    lines.push(
+      `  Polling:   ${result.quotaPolling
+        .map((q) => (q.ok ? q.adapter : q.error ? `${q.adapter} (failed: ${q.error})` : `${q.adapter} (failed)`))
+        .join(", ")}`,
+    );
   }
   return lines.join("\n");
 }
@@ -864,7 +869,8 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
     if (subcommand === "start") {
       const result = await deps.startDaemon();
       io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonStart(result)}\n`);
-      return result.status.healthy ? 0 : 1;
+      const pollingFailed = result.quotaPolling?.some((q) => !q.ok) ?? false;
+      return result.status.healthy && !pollingFailed ? 0 : 1;
     }
     if (subcommand === "stop") {
       const result = await deps.stopDaemon();
@@ -906,7 +912,7 @@ async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps
       prompt: v.prompt,
       ...(v.adapter !== undefined ? { adapter: v.adapter } : {}),
       ...(v.profile !== undefined ? { profile: v.profile } : {}),
-      ...(v.cwd !== undefined ? { cwd: v.cwd } : {}),
+      ...(v.cwd !== undefined ? { cwd: resolve(v.cwd) } : {}),
       ...(v.model !== undefined ? { model: v.model } : {}),
       ...(v.effort !== undefined ? { effort: v.effort } : {}),
       ...(v.readOnly ? { readOnly: true } : {}),
