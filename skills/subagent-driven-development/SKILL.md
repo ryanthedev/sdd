@@ -160,7 +160,7 @@ Rules that keep routing honest:
 
 ### Media inputs: `images` / `audio` / `video`
 
-`dispatch` takes `images[]`, `audio[]`, and `video[]`: arrays of file paths inside `cwd`. Each capability declares the media it reads as `modalities` (an `AdapterModalities` record: `image`, `pdf`, `audio`, `video`), and `list_adapters` shows them (`modalities: image, pdf, audio, video`).
+`dispatch` takes `images[]`, `audio[]`, and `video[]`: arrays of file paths (relative paths may not escape `cwd`; absolute paths are allowed outside credential dirs). Each capability declares the media it reads as `modalities` (an `AdapterModalities` record: `image`, `pdf`, `audio`, `video`), and `list_adapters` shows them (`modalities: image, pdf, audio, video`).
 
 | Want | Call |
 |---|---|

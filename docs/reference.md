@@ -186,7 +186,7 @@ One adapter maps to one underlying CLI. Tools that do more than one job expose e
 
 ### Input modalities (`AdapterModalities`)
 
-An adapter can accept media files alongside its text prompt. It says which ones by declaring `modalities`, an `AdapterModalities` record (`src/types.ts`) of optional boolean flags: `image`, `pdf`, `audio`, `video`. An absent flag means "not consumed". `dispatch` takes three matching media inputs, each an array of file paths (absolute or `cwd`-relative): `images[]`, `audio[]`, and `video[]`. Every path goes through the same barricade as `addDir`/`outputPath` (`cwd` containment, no leading `-`, no control characters, no credential directories) before anything spawns. There is no `pdf` dispatch input; the `pdf` flag is advertised only.
+An adapter can accept media files alongside its text prompt. It says which ones by declaring `modalities`, an `AdapterModalities` record (`src/types.ts`) of optional boolean flags: `image`, `pdf`, `audio`, `video`. An absent flag means "not consumed". `dispatch` takes three matching media inputs, each an array of file paths (absolute or `cwd`-relative): `images[]`, `audio[]`, and `video[]`. Every path goes through the same barricade as `addDir`/`outputPath` before anything spawns: no leading `-`, no control characters, no credential directories, a relative path may not escape `cwd` via `..` or a symlink, and an absolute path is allowed but may not contain `..` segments. There is no `pdf[]` dispatch input: `pdf` is declared by `claude` and `agy` but dispatch only checks `image`/`audio`/`video`.
 
 Modalities are checked against the **resolved kind's capability**, not the harness as a whole, because one harness can read attachments on one kind and ignore them on another:
 
@@ -200,11 +200,11 @@ Modalities are checked against the **resolved kind's capability**, not the harne
 | `whisper`, `shazam` | `audio` | exactly one `audio[]` file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | exactly one `video[]` file, used in place of the prompt-as-path |
 
-- **Routing skips incompatible targets.** With `adapter: "auto"` (or a `fallback`), any candidate whose resolved kind lacks a requested modality is dropped before ranking.
+- **Routing skips incompatible targets.** With `adapter: "auto"` (or a `fallback`), a candidate whose resolved kind lacks a requested modality is never picked.
 - **An explicit adapter is refused, not degraded.** Naming an adapter/kind that lacks the modality fails with `unsupported_modality`. The error's `supporting` list names every capability that would accept the request, as `adapter` (its default kind) or `adapter#kind`.
 - **Single-input harnesses take one file.** `whisper`, `shazam`, and `ffmpeg-frames` refuse more than one attachment and any media of the wrong type. Dispatch one job per file.
 
-`list_adapters` reports each adapter's harness-level `modalities` object in its structured output (`{ name, binaryPresent, kinds, ..., modalities: { image: true, ... } }`, omitted when the adapter declares none). Its text line appends `modalities: image, pdf, audio, video` (in that order, only the flags that are set), for example `agy — binary present on PATH — kinds: default, image, vision · ... · modalities: image, pdf, audio, video`. This harness-level list is the union across kinds; the table above shows which kind actually reads the media.
+`list_adapters` reports each adapter's harness-level `modalities` object in its structured output (`{ name, binaryPresent, kinds, ..., modalities: { image: true, ... } }`, omitted when the adapter declares none). Its text line appends `modalities: image, pdf, audio, video` (in that order, only the flags that are set), for example `agy — binary present on PATH — kinds: default, image, vision · ... · modalities: image, pdf, audio, video`. This harness-level list must equal the union of its kinds' modalities (a test enforces it); the table above shows which kind actually reads the media.
 
 ### What pays for what
 
