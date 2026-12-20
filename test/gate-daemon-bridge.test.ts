@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
 import { snapshotToPoolState } from "../src/daemon/executor.ts";
+import { readQuotaSamples } from "../src/lib/credit-policy.ts";
 import { clearLimitsCache } from "../src/lib/limits.ts";
 import { runGate } from "../src/tools/gate.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
@@ -63,6 +64,7 @@ test("warm Restate ingress supplies quota without a local probe", async () => {
     process.env.SDD_RESTATE_URL = server.url.href;
     const decision = await runGate(rt, args);
     expect(paths).toEqual(["/QuotaPool/codex/getState"]);
+    expect(readQuotaSamples(rt.quotaSamplesPath)[0]?.windows["5h"]?.pct).toBe(35);
     expect(decision.candidates[0]?.headroomPct).toBe(65);
     expect((await runGate(rt, { ...args, cachedOnly: true })).candidates[0]?.headroomPct).toBeNull();
     expect(paths).toHaveLength(1);
@@ -139,5 +141,34 @@ test("invalid daemon poll intervals force local quota reads", async () => {
     clearLimitsCache();
     const daemonClient = { getQuotaPoolState: async () => ({ ...warm(), pollIntervalMs }) };
     expect(await runGate(rt, { ...args, daemonClient })).toEqual(live);
+  }
+});
+
+test("harness service loads first in a fresh Bun process", () => {
+  const result = Bun.spawnSync([process.execPath, "-e", 'import "./src/daemon/harness-service.ts"'], {
+    cwd: join(import.meta.dir, ".."),
+  });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
+
+test("isolated state paths skip implicit localhost probes", async () => {
+  delete process.env.SDD_RESTATE_URL;
+  const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(Response.json(warm()));
+  try {
+    const decision = await runGate(rt, args);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(decision.candidates[0]?.headroomPct).toBe(80);
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});
+
+test("out-of-range daemon percentages fall back to local limits", async () => {
+  for (const usedPercent of [-1, 101]) {
+    const state = warm();
+    state.snapshot.windows = state.snapshot.windows.map(w => ({ ...w, usedPercent }));
+    const daemonClient = { getQuotaPoolState: async () => state };
+    const decision = await runGate(rt, { ...args, daemonClient });
+    expect(decision.candidates[0]?.headroomPct).toBe(80);
   }
 });

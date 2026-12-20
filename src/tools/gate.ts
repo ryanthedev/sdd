@@ -12,14 +12,16 @@
  * Omni Floor's `QuotaPort`.
  */
 import { z } from "zod";
-import { createDaemonClient, defaultDaemonConfig, type DaemonClient } from "../daemon/client.ts";
+import type { DaemonClient } from "../daemon/client.ts";
 import type { UsageSnapshot } from "../types.ts";
 import type { Adapter } from "../adapters/types.ts";
-import { activeCooldown, type CooldownEntry } from "../lib/cooldown.ts";
+import { activeCooldown, defaultCooldownPath, type CooldownEntry } from "../lib/cooldown.ts";
 import {
   type AdapterObservation,
   appendQuotaSample,
   appendRouteSelection,
+  defaultQuotaSamplesPath,
+  defaultRouterConfigPath,
   evaluateGate,
   type GateDecision,
   loadRouterConfig,
@@ -94,8 +96,17 @@ export type GateInput = z.output<z.ZodObject<typeof inputShape>>;
 
 type QuotaReader = Pick<DaemonClient, "getQuotaPoolState">;
 
-function localDaemon(): QuotaReader | undefined {
+async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
+  // Only production state paths share the implicit localhost daemon.
+  if (!process.env.SDD_RESTATE_URL?.trim() && (
+    rt.cooldownPath !== defaultCooldownPath() ||
+    rt.quotaSamplesPath !== defaultQuotaSamplesPath() ||
+    rt.routerConfigPath !== defaultRouterConfigPath()
+  )) return undefined;
+
   try {
+    // The daemon client imports the harness service, which itself reaches gate.
+    const { createDaemonClient, defaultDaemonConfig } = await import("../daemon/client.ts");
     return createDaemonClient(defaultDaemonConfig().ingressUrl);
   } catch {
     // Invalid daemon configuration must leave local quota reads available.
@@ -113,11 +124,12 @@ async function warmSnapshot(
   try {
     const state = await Promise.race([
       client.getQuotaPoolState(adapter, controller.signal),
-      new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null))),
+      new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null), { once: true })),
     ]);
     const pool = state?.snapshot;
     if (!pool || state.adapter !== adapter || pool.adapter !== adapter || state.limitsError || pool.error ||
-        !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" && Number.isFinite(w.usedPercent))) {
+        !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" &&
+          Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100)) {
       return null;
     }
     if (!Number.isFinite(state.pollIntervalMs) || state.pollIntervalMs <= 0) return null;
@@ -189,7 +201,7 @@ export async function runGate(
   });
 
   // Phase 1: run live (or cached-only) limits probes in parallel.
-  const daemon = args.cachedOnly || args.refresh ? undefined : args.daemonClient ?? localDaemon();
+  const daemon = args.cachedOnly || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
   const probed = await Promise.all(
     discoveredNames.map(async (adapterName) => {
       const adapter = byName.get(adapterName)!;
@@ -207,9 +219,11 @@ export async function runGate(
         adapter.parseLimits
       ) {
         if (daemon) {
-          // The daemon executor already recorded the sample at probe time.
           const warm = await warmSnapshot(daemon, adapterName);
-          if (warm) return { adapterName, adapter, binaryPresent, ...warm, limitsError };
+          if (warm) {
+            appendQuotaSample(warm.snapshot, rt.quotaSamplesPath);
+            return { adapterName, adapter, binaryPresent, ...warm, limitsError };
+          }
         }
         const lim = args.cachedOnly
           ? readCachedAdapterLimits(adapter)
