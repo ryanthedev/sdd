@@ -67,3 +67,20 @@ export function releaseReservation(path: string, id: string): void {
     db.close();
   }
 }
+
+/** A single read-only snapshot, including providers with no settled jobs yet. */
+export function readActiveReservations(path: string, now = Date.now()): Map<string, number> {
+  if (!lstatSync(path, { throwIfNoEntry: false })) return new Map();
+  const db = new Database(path, { readonly: true });
+  try {
+    const rows = db.query<{ adapter: string; usd: number }, [number]>(
+      "SELECT adapter, total(usd) AS usd FROM holds WHERE expires > ? GROUP BY adapter",
+    ).all(now);
+    return new Map(rows.map(({ adapter, usd }) => {
+      if (!Number.isFinite(usd) || usd < 0) throw new Error("Invalid spend reservations");
+      return [adapter, usd];
+    }));
+  } finally {
+    db.close();
+  }
+}

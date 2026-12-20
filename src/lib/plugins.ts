@@ -61,7 +61,7 @@ function checkTree(root: string, path = root): void {
   }
 }
 
-function loadBundle(dir: string, reserved: Set<string>): Plugins {
+function loadBundle(dir: string, reserved: Set<string>) {
   const normalized = resolve(dir);
   if (lstatSync(normalized).isSymbolicLink()) throw new Error("bundle directory is a symlink");
   const root = realpathSync(normalized);
@@ -91,7 +91,7 @@ function loadBundle(dir: string, reserved: Set<string>): Plugins {
   for (const name of Object.keys(data.billingTier)) {
     if (!Object.hasOwn(billingTier, name)) throw new Error(`unknown adapter: ${name}`);
   }
-  return { adapters, billingTier, profiles, preflight: data.preflight };
+  return { name: data.name, version: data.version, adapters, billingTier, profiles, preflight: data.preflight };
 }
 
 /** Keep executable adapter modules outside the router's configuration input. */
@@ -99,12 +99,34 @@ export function pluginDefaults({ profiles, billingTier }: Plugins) {
   return { profiles, billingTier };
 }
 
-export function discoverPlugins(dirs: readonly string[] = []): Plugins {
-  const adapters = new Map<string, Adapter>();
-  const probes = new Map<string, PluginPreflightSpec>();
-  const profiles: Plugins["profiles"] = {};
-  const billingTier: Plugins["billingTier"] = {};
-  let reserved: Set<string> | undefined;
+export interface PluginBundleReport {
+  name: string;
+  version: string | null;
+  dir: string;
+  adapters: {
+    name: string;
+    kinds: string[];
+    modalities: NonNullable<Adapter["modalities"]>;
+    hasParamSchema: boolean;
+    hasEstimateCost: boolean;
+    envAllowlist: readonly string[];
+  }[];
+  profiles: string[];
+  billingTier: Plugins["billingTier"];
+  preflight: PluginPreflightSpec[];
+}
+
+export interface PluginRejection {
+  dir: string;
+  error: string;
+}
+
+function scanPlugins(
+  dirs: readonly string[],
+  accept: (dir: string, plugin: ReturnType<typeof loadBundle>) => void,
+  reject: (dir: string, error: string) => void,
+  reserved?: Set<string>,
+): void {
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
     let bundles: string[];
@@ -115,21 +137,62 @@ export function discoverPlugins(dirs: readonly string[] = []): Plugins {
         bundles = readdirSync(dir).sort().map(name => join(dir, name)).filter(d => existsSync(join(d, filename)));
       }
     } catch (error) {
-      log("plugins: skipping", dir, String(error));
+      reject(dir, String(error));
       continue;
     }
     for (const bundle of bundles) {
       try {
         reserved ??= new Set(discoverAdapters(join(import.meta.dir, "../adapters")).map(a => a.name));
-        const plugin = loadBundle(bundle, reserved);
-        for (const adapter of plugin.adapters) adapters.set(adapter.name, adapter);
-        for (const probe of plugin.preflight) probes.set(probe.name, probe);
-        Object.assign(profiles, plugin.profiles);
-        Object.assign(billingTier, plugin.billingTier);
+        accept(bundle, loadBundle(bundle, reserved));
       } catch (error) {
-        log("plugins: skipping", bundle, String(error));
+        reject(bundle, String(error));
       }
     }
   }
-  return { profiles, billingTier, adapters: [...adapters.values()], preflight: [...probes.values()] };
+}
+
+/** Uses the same trust checks and executes the same modules as discovery. */
+export function inspectPlugins(dirs: readonly string[], reserved?: Set<string>) {
+  const plugins: PluginBundleReport[] = [];
+  const skipped: PluginRejection[] = [];
+  scanPlugins(dirs, (dir, plugin) => {
+    plugins.push({
+      dir, name: plugin.name, version: plugin.version ?? null,
+      profiles: Object.keys(plugin.profiles), billingTier: plugin.billingTier, preflight: plugin.preflight,
+      adapters: plugin.adapters.map(adapter => {
+        const capabilities = Object.values(adapter.capabilities);
+        return {
+          name: adapter.name, kinds: Object.keys(adapter.capabilities),
+          modalities: adapter.modalities ?? {},
+          hasParamSchema: capabilities.some(cap => cap.paramSchema !== undefined),
+          hasEstimateCost: capabilities.some(cap => cap.estimateCost !== undefined),
+          envAllowlist: adapter.envAllowlist ?? [],
+        };
+      }),
+    });
+  }, (dir, error) => skipped.push({ dir, error }), reserved);
+  return { dirs: [...dirs], plugins, skipped };
+}
+
+export function discoverPlugins(dirs: readonly string[] = []): Plugins {
+  return discoverPluginsWithCounts(dirs).plugins;
+}
+
+export function discoverPluginsWithCounts(dirs: readonly string[]) {
+  const counts = { loaded: 0, skipped: 0 };
+  const adapters = new Map<string, Adapter>();
+  const probes = new Map<string, PluginPreflightSpec>();
+  const profiles: Plugins["profiles"] = {};
+  const billingTier: Plugins["billingTier"] = {};
+  scanPlugins(dirs, (_, plugin) => {
+    for (const adapter of plugin.adapters) adapters.set(adapter.name, adapter);
+    for (const probe of plugin.preflight) probes.set(probe.name, probe);
+    Object.assign(profiles, plugin.profiles);
+    Object.assign(billingTier, plugin.billingTier);
+    counts.loaded++;
+  }, (dir, error) => {
+    counts.skipped++;
+    log("plugins: skipping", dir, error);
+  });
+  return { counts, plugins: { profiles, billingTier, adapters: [...adapters.values()], preflight: [...probes.values()] } };
 }

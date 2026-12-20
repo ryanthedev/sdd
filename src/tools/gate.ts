@@ -163,6 +163,13 @@ async function warmSnapshot(
   }
 }
 
+export function gateContext(rt: Runtime, plugins = discoverPlugins(rt.pluginDirs)) {
+  return {
+    config: loadRouterConfig(rt.routerConfigPath, pluginDefaults(plugins)),
+    all: listAdapters(rt, plugins.adapters),
+  };
+}
+
 export async function runGate(
   rt: Runtime,
   args: Omit<GateInput, "panel"> & {
@@ -175,12 +182,10 @@ export async function runGate(
     /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
     commit?: boolean;
   } = {},
+  { config, all } = gateContext(rt),
 ): Promise<GateDecision> {
   const probeStartMs = Date.now();
   const profileName = args.profile ?? args.task ?? "default";
-  const plugins = discoverPlugins(rt.pluginDirs);
-  const config = loadRouterConfig(rt.routerConfigPath, pluginDefaults(plugins));
-  const all = listAdapters(rt, plugins.adapters);
   const byName = new Map(all.map((a) => [a.name, a]));
 
   const profile = getTaskProfile(config.profiles, profileName);

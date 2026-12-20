@@ -9,8 +9,7 @@
  * No console.log — stdout is the JSON-RPC transport. All human-facing output
  * (banner, shutdown) goes through the stderr logger.
  */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readVersion } from "./lib/version.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { z } from "zod";
@@ -47,31 +46,7 @@ const INSTRUCTIONS =
   "second-opinion, image-gen) to CLI agent harnesses that run in the same working tree, then " +
   "collect structured {status, summary, artifacts, raw} results. Claude stays the brain and owns the diff.";
 
-/**
- * Server version comes from the plugin manifest — the single source of truth.
- * Prefer $CLAUDE_PLUGIN_ROOT when running inside Claude Code; fall back to a
- * path relative to this module for tests and manual `bun run`.
- */
-export function readVersion(): string {
-  const candidates: (string | URL)[] = [];
-  if (process.env.CLAUDE_PLUGIN_ROOT) {
-    candidates.push(join(process.env.CLAUDE_PLUGIN_ROOT, ".claude-plugin", "plugin.json"));
-  }
-  candidates.push(new URL("../.claude-plugin/plugin.json", import.meta.url));
-
-  for (const candidate of candidates) {
-    try {
-      const manifest: unknown = JSON.parse(readFileSync(candidate, "utf8"));
-      if (typeof manifest === "object" && manifest !== null) {
-        const v = (manifest as Record<string, unknown>).version;
-        if (typeof v === "string") return v;
-      }
-    } catch {
-      // try the next candidate
-    }
-  }
-  return "0.0.0";
-}
+export { readVersion };
 
 /** Type-erased registration record — mirrors oberskills/mcp's register.ts `RegisteredTool`. */
 type RegisteredTool = {
