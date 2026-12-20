@@ -73,6 +73,35 @@ export interface CooldownRecord {
   reason: string;
 }
 
+/**
+ * Durable state of one `QuotaPool` virtual object (key = adapter name). Every
+ * absent value is `null`, never `undefined`, so the JSON journal round-trips it
+ * exactly.
+ */
+export interface QuotaPoolObjectState {
+  adapter: string;
+  /** Last limits probe result, or null before the first refresh. */
+  snapshot: QuotaPoolState | null;
+  /** Error the last probe reported (`snapshot.error`), or null when it read cleanly. */
+  limitsError: string | null;
+  /** Epoch ms of the last refresh (journaled `ctx.date.now()`), or null. */
+  lastRefreshedAt: number | null;
+  /** True while the self-scheduling poll loop is meant to run. */
+  pollingActive: boolean;
+  /** Configured (clamped) poll interval, ms. */
+  pollIntervalMs: number;
+  /** Bumped on every start/stop; a pending tick carrying an older value is a no-op. */
+  pollGeneration: number;
+  /** Probe failures in a row (drives exponential backoff); reset on a clean probe. */
+  consecutiveFailures: number;
+  /** Epoch ms the next poll tick is scheduled for, or null when not polling. */
+  nextPollAtMs: number | null;
+  /** Longest cooldown recorded through this object, or null. Kept apart from `snapshot`. */
+  cooldown: CooldownRecord | null;
+  /** Epoch ms of route commits inside the rolling 24h window, ascending. */
+  routeCommits: number[];
+}
+
 // ── Harness dispatch ────────────────────────────────────────────────────────
 
 /** One fully-resolved harness invocation (adapter already chosen). */
