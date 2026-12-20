@@ -130,7 +130,7 @@ session(action:"close", sessionId:"…")
 
 - **`onQuota:"wait"`** parks the session until the harness's reset, then retries the turn once. It is the right call when only this harness will do, like a long codex conversation. A reset more than 6 h out is refused.
 - **`allowHandoff:true`** moves to another harness instead and sends it a transcript of the earlier turns. Use it when continuity matters more than the vendor.
-- **Fork, don't fan out.** Turns of one session run one at a time. To try two directions, `fork` the session and continue each seed separately.
+- **One turn at a time.** Turns of one session run one at a time. To try two directions, run two sessions (separate worktrees if they write). `fork` returns a snapshot seed of the turns so far, but no tool consumes a seed yet.
 - **From a script:** `sdd session turn <id> "<prompt>" --profile review --read-only --on-quota wait`, then `sdd session status <id>` and `sdd session close <id>`.
 
 **A workflow with an approval gate.** Implement, review, wait for a human, then finish:

@@ -8,10 +8,9 @@ description: >-
   preflight, session, workflow). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
   poll-vs-block waits, harness
-  gotchas, auth health checks, durable multi-turn sessions and workflows on the
-  optional Restate-backed sdd daemon, and recipes: quota-first routing, parallel
-  writers in git worktrees, multi-vendor ensemble reviews ranked by agreement,
-  and durable sessions/workflows with human-in-the-loop signals.
+  gotchas, auth health checks, durable sessions and workflows on the sdd
+  daemon, and recipes: quota-first routing, parallel writers in git worktrees,
+  and multi-vendor ensemble reviews ranked by agreement.
   Use when delegating a task to a CLI
   harness, getting a second opinion or ensemble review, generating an image,
   fanning out or racing implementations, or checking
@@ -227,7 +226,7 @@ Everything above runs inside the MCP server: a job dies with it, and nothing wai
 
 **Sessions.**
 - The first turn pins the harness and `cwd`; later turns resume that harness's own session.
-- Turns run one at a time per session (single-flight). Never send two turns of one session in parallel; use `fork` for a branch.
+- Turns run one at a time per session (single-flight). Never send two turns of one session in parallel. To explore two directions, run two sessions (in separate worktrees if they write). `fork` only returns a snapshot seed of the turns so far; no tool consumes a seed yet.
 - `onQuota` decides what a walled turn does:
   - `"fail"` (default) returns the failure.
   - `"wait"` parks the session durably until the reset, then retries once. A reset more than 6 h out is refused. Daemon only.

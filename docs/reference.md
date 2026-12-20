@@ -280,7 +280,7 @@ A session is a multi-turn conversation with one harness. The first `turn` routes
 
 - **`onQuota`** decides what a turn does on a quota or rate-limit wall: `"fail"` (default) returns the failed turn; `"wait"` parks the session durably (`status: "waiting_quota"`) until the reported reset (or one 3 min poll interval when none is reported), then retries once; a reset more than 6 h out is refused; `"fallback"` routes to another harness that excludes the walled one.
 - **Handoff.** `allowHandoff: true` (or `onQuota: "fallback"`) moves the conversation to another harness on a wall. A vendor session cannot cross harnesses, so the new harness gets a transcript of the earlier turns plus the new prompt; the turn reports `handoff: true` and `quotaShifts`.
-- **`fork`** returns a seed (turns, cwd, profile, adapter) for a new session; **`close`** ends one, and later turns are refused.
+- **`fork`** returns a snapshot seed (turns, cwd, profile, adapter, vendor session id); no tool consumes a seed yet. **`close`** ends a session, and later turns are refused.
 
 With the daemon running, `session` is backed by the `Session` object (`mode: "durable"`). A failed daemon call is reported, never retried in-process, because the daemon may already have run the turn. With the daemon stopped, only `turn` works: it runs in the MCP server through the same turn logic (`mode: "standalone"`), keeps state only for that server process, and refuses `onQuota: "wait"`; `status`, `fork`, and `close` return `daemon_unavailable`.
 
@@ -302,7 +302,7 @@ A workflow is an ordered list of steps that runs on `RunWorkflow` and survives r
 | Step `kind` | Fields | Does |
 |---|---|---|
 | `dispatch` | `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `serviceTier`, `timeoutMs`, `onQuota`, `fallback`, `maxQuotaWaitMs` | One durable harness run. `onQuota: "wait"` sleeps until the reported reset (else 3 min) and retries, for at most `maxQuotaWaitMs` (default 6 h) in total |
-| `session_turn` | `sessionId`, `prompt`, plus the `session` turn fields | One turn on a durable `Session` |
+| `session_turn` | `sessionId`, `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `timeoutMs`, `onQuota`, `fallback` (no `allowHandoff`; use `onQuota: "fallback"`) | One turn on a durable `Session` |
 | `sleep` | `ms` | Durable timer |
 | `wait_signal` | `signalName`, `timeoutMs` | Park (`status: "waiting_signal"`) until a caller sends that signal |
 
