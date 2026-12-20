@@ -7,7 +7,8 @@ description: >-
   wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage, gate,
   preflight, session, workflow, decide). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
-  poll-vs-block waits, harness
+  short-poll waits vs the non-blocking wake pattern (background sdd wait
+  or /v1/events) for long jobs, harness
   gotchas, auth health checks, durable sessions and workflows on the sdd
   daemon, and recipes: quota-first routing, parallel writers in git worktrees,
   and multi-vendor ensemble reviews ranked by agreement, plus typed
@@ -24,7 +25,7 @@ when_to_use: >-
   Trigger phrases: "get a second opinion", "review this with codex/agy", "have
   all the models review this", "ensemble review", "generate an image",
   "delegate this to a subagent", "fan this out", "have codex and agy both try
-  it", "run these in parallel", "audit this whole repo",
+  it", "run these in parallel", "wake me when the jobs finish", "audit this whole repo",
   "how much codex quota is left", "how much agy quota is left", "is the harness
   logged in", "keep a conversation going with codex", "wait for the quota to
   reset and continue", "run this pipeline and wait for my approval", "start the
@@ -53,18 +54,24 @@ By default every agent harness runs permissively (so it can edit the tree you ha
 
 What follows is orchestration discipline you must apply yourself — advice, not a guarantee:
 
-- **Fan out jobs that can't collide.** Reviews and second opinions against the same tree, image generation to an out-of-tree path, independent reads — dispatch several in the same turn, then `wait` on the batch. This is still the big win.
-- **Serialize jobs that write the same tree.** Sequence them deliberately: `dispatch(implement) → wait → dispatch(review)`. Never two implementation harnesses in one `cwd` at once.
+- **Fan out jobs that can't collide.** Reviews and second opinions against the same tree, image generation to an out-of-tree path, independent reads — dispatch several in the same turn, then wait on the batch (§2: short-poll `wait`, or background `sdd wait` for long jobs). This is still the big win.
+- **Serialize jobs that write the same tree.** Sequence them deliberately: `dispatch(implement) → wait (or wake, §2) → dispatch(review)`. Never two implementation harnesses in one `cwd` at once.
 - **The failure mode is real and silent.** Dispatch two harnesses into the same tree and they both run: interleaved edits, one clobbering the other's file, a review reading a half-written tree. Nothing errors. Nothing warns. You get a corrupted diff and a confident summary.
 - **When in doubt, give them separate trees.** Distinct `cwd`s (a worktree, a temp clone) make the collision structurally impossible instead of merely avoided. To run writers in parallel on purpose, including a bake-off where two harnesses attempt the same change, follow [recipe 2](references/recipes.md#2-parallel-writers-in-worktrees).
 
-## 2. Poll-by-default wait
+## 2. Waiting: poll short, wake on long jobs
 
 `wait(jobIds, timeoutMs?)` defaults to a short poll (~30s) and returns `{done, stillRunning, unknown}` — never partial results mistaken for complete ones.
 
-- Pass a larger `timeoutMs` (clamped at a 10-minute cap) when you'd rather block once than repoll — useful for a lone long-running implementation job with nothing else to do meanwhile.
-- The long block is safe under Claude Code's own ~28h `MCP_TOOL_TIMEOUT` default; other MCP clients with a shorter tool timeout should stay on the short poll (or raise their client's timeout) rather than risk a client-side cutoff mid-wait.
-- Prefer the short poll in a loop when other tool calls are worth making in between; reach for the long block only when polling adds nothing.
+- **Short jobs:** poll `wait` in a loop, making other useful tool calls in between.
+- **Long jobs: don't block your turn on MCP `wait`** ([recipe 6](references/recipes.md#6-wake-dont-block)). A long `timeoutMs` (capped at 10 min a call) holds the turn and burns context on heartbeats while the job runs. Use the non-blocking wake pattern instead:
+  1. `dispatch` × N in one turn and collect the job ids.
+  2. Start `sdd wait --json <id> [<id>...]` as a **background** command (`--any` to wake on the first finished job). Optionally add a safety timer: `--timeout-ms N`, or a separate background `sleep`, so a hung job still wakes you.
+  3. End your turn. The host re-invokes you when the background command exits; then read its JSON (`outcome`, `done`, `stillRunning`, `results`) and act on the exit code: `0` all done, `1` at least one failed (read `results`), `2` usage error, unknown id, daemon down or restarted (branch on `outcome`), `124` safety timeout with jobs still running (re-arm `sdd wait` on `stillRunning`).
+- **Or subscribe instead of waiting.** A host with a streaming HTTP client can open `GET /v1/events?jobIds=<a>,<b>` (Server-Sent Events) and wake the agent on `job.completed`. Events carry metadata only (`jobId`, `status`, `errorCode`, `seq`, `instanceId`), so fetch `GET /v1/jobs/:id` for the result. Resume with `afterSeq` + `instanceId`; on `reconcile`, refresh job state from `/v1/jobs`.
+- **Precondition: the jobs must live in the daemon.** `sdd wait` and `/v1/events` only see jobs held by the sdd daemon worker (`sdd daemon start`). Get them there by running the MCP server with `SDD_JOB_PLANE=daemon` (the six job tools then forward to the daemon) or by dispatching through `POST /v1/dispatch`. A default local-plane MCP job id is unknown to the daemon: `sdd wait` exits `2` with `outcome: "unknown_job"`. `ensemble` jobs stay local on either plane.
+- **Wake needs a host that re-invokes.** Ending the turn only works if your host wakes you when a background command exits. Without that, stay on the short-poll `wait`.
+- **No fallback after send.** On the daemon plane a dispatch is never retried or run locally. `daemon_unavailable` means no job started. `dispatch_outcome_unknown` means the job may be running: check `list_jobs` before dispatching again, because a re-dispatch gets a fresh `idempotencyKey`.
 
 ## 3. Per-harness gotchas
 
@@ -226,7 +233,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 6. Recipes: running it at full strength
 
-[`references/recipes.md`](references/recipes.md) turns the tools into five bigger moves. Read the recipe before running it; each one says what was measured and what is still a bet.
+[`references/recipes.md`](references/recipes.md) turns the tools into six bigger moves. Read the recipe before running it; each one says what was measured and what is still a bet.
 
 | Recipe | One line |
 |---|---|
@@ -235,16 +242,18 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
 | **Durable sessions and workflows** | `sdd daemon start`, then `session` for multi-turn work that resumes the same harness (and waits out or hands off on a quota wall), or `workflow` for a multi-step run that sleeps, parks on quota, or waits for a human `signal` |
 | **Typed decisions over a batch** | One `decide` batch on `gemini-decision-2` or `gpt-6-luna`: typed questions, dry-run for cost, then rank the items by probability. `sdd:decision-judge` runs it end to end |
+| **Wake, don't block** | Daemon job plane, `dispatch` × N, background `sdd wait --json <ids>` (plus an optional safety timer), end the turn; the host wakes you on exit. Or subscribe to `GET /v1/events` |
 
 Two decision-model rules hold everywhere: **rank by its probabilities, never threshold them** (`decide` reports `calibration: "native"`, but that calibration is unmeasured on your data), and **never use it to judge whether a finding is true** (untested; the reviewer's own severity and agreement outrank it).
 
 ## 7. Durable sessions and workflows: the sdd daemon
 
-Everything above runs inside the MCP server: a job dies with it, and nothing waits longer than one `wait`. The optional **sdd daemon** (Restate `restate-server` plus a Bun worker, both on `127.0.0.1`) adds work that outlives the server. Start it once with `bun run sdd daemon start` (needs `restate-server` on `PATH`), or `sdd daemon install` for LaunchAgents that survive reboot (use one or the other; `start` refuses while the LaunchAgents are serving). `sdd daemon status` shows health; `sdd daemon stop` / `uninstall` reverse them. Inspect live invocations, journals, and session state in the Restate Admin UI at `http://127.0.0.1:9070`. Architecture, ports, files, and env overrides: [`docs/reference.md`](../../docs/reference.md#durable-daemon-restate).
+On the default local job plane, jobs run inside the MCP server: a job dies with it, and nothing waits longer than one `wait`. (`SDD_JOB_PLANE=daemon` moves `dispatch` jobs into the daemon worker; §2.) The optional **sdd daemon** (Restate `restate-server` plus a Bun worker, both on `127.0.0.1`) adds work that outlives the server. Start it once with `bun run sdd daemon start` (needs `restate-server` on `PATH`), or `sdd daemon install` for LaunchAgents that survive reboot (use one or the other; `start` refuses while the LaunchAgents are serving). `sdd daemon status` shows health; `sdd daemon stop` / `uninstall` reverse them. Inspect live invocations, journals, and session state in the Restate Admin UI at `http://127.0.0.1:9070`. Architecture, ports, files, and env overrides: [`docs/reference.md`](../../docs/reference.md#durable-daemon-restate).
 
 | Want | Use |
 |---|---|
 | One bounded task, result now | `dispatch` + `wait` (no daemon needed) |
+| Long jobs you shouldn't block a turn on | `SDD_JOB_PLANE=daemon` `dispatch`, then background `sdd wait --json <ids>` and end the turn ([§2](#2-waiting-poll-short-wake-on-long-jobs)) |
 | A conversation: follow-ups that need the harness to remember earlier turns | `session(action:"turn", sessionId?, prompt, adapter\|profile, ...)`; pass the returned `sessionId` back on each turn |
 | A pipeline: implement → review → wait for approval → land, or a job that must sit out a quota reset | `workflow(action:"start", runId?, steps)`, then `workflow(action:"status")` / `workflow(action:"signal")` |
 
@@ -266,6 +275,6 @@ Everything above runs inside the MCP server: a job dies with it, and nothing wai
 - Resume a `wait_signal` step with `workflow(action:"signal", runId, signalName, payload)` or `sdd signal <runId> <signalName> '<json>'`.
 - There is no fallback without the daemon: every action returns `daemon_unavailable`.
 
-**Outside MCP: the `/v1` HTTP API.** The running worker also serves `http://127.0.0.1:9080/v1/` to loopback callers: Omni Floor, theGrid, or a script. It covers `health`, `adapters`, `profiles`, `gate`, `decide`, `dispatch` (optional `wait: true`), `jobs` (get, wait, cancel), `ensemble`, `sessions`, and `workflows`, over the same code as the tools. From TypeScript use `SddHttpClient` (`createSddHttpClient()` from `sdd/client`, i.e. `src/client.ts`). Two differences from the tools: jobs live in the worker, so an MCP job id is unknown there, and sessions/workflows return `503 daemon_unavailable` rather than falling back. Route table and client methods: [`docs/reference.md`](../../docs/reference.md#local-http-api-v1-and-sddhttpclient).
+**Outside MCP: the `/v1` HTTP API.** The running worker also serves `http://127.0.0.1:9080/v1/` to loopback callers: Omni Floor, theGrid, or a script. It covers `health`, `adapters`, `profiles`, `gate`, `decide`, `dispatch` (optional `wait: true`), `jobs` (get, wait, batch `jobs/wait`, cancel), `events` (SSE), `ensemble`, `sessions`, and `workflows`, over the same code as the tools. From TypeScript use `SddHttpClient` (`createSddHttpClient()` from `sdd/client`, i.e. `src/client.ts`). Two differences from the tools: jobs live in the worker, so a local-plane MCP job id is unknown there (run the MCP server with `SDD_JOB_PLANE=daemon` to share the worker's jobs), and sessions/workflows return `503 daemon_unavailable` rather than falling back. Route table and client methods: [`docs/reference.md`](../../docs/reference.md#local-http-api-v1-and-sddhttpclient).
 
 **Concurrency still applies.** The daemon serializes turns *within* one session, nothing else. Two sessions, two workflows, or a workflow and a `dispatch` writing the same `cwd` still collide (§1). Give writers separate worktrees. Worked examples are in [recipe 4](references/recipes.md#4-durable-sessions-and-workflows).

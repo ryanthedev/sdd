@@ -1,6 +1,6 @@
 # Recipes: running sdd at full strength
 
-Five recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
+Six recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
 
 ## Contents
 
@@ -11,6 +11,7 @@ Five recipes that combine the sdd tools into bigger moves. Each one stays honest
 | [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
 | [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work, a quota wall worth waiting out, or a human approval gate | `session` / `workflow` on the Restate-backed sdd daemon |
 | [5. Typed decisions over a batch](#5-typed-decisions-over-a-batch) | Many items to rank, filter, dedupe, or classify | One `decide` batch, dry-run first, ranked by probability |
+| [6. Wake, don't block](#6-wake-dont-block) | Jobs that run for minutes, or a fan-out you shouldn't sit on | Background `sdd wait --json <ids>` (or `GET /v1/events`), end the turn, wake on exit |
 
 ## 1. Quota-first routing
 
@@ -69,7 +70,7 @@ git -C <repo> worktree add -b sdd/<task>-codex <repo>/../<repo>-sdd-<task>-codex
 git -C <repo> worktree add -b sdd/<task>-agy   <repo>/../<repo>-sdd-<task>-agy   HEAD
 ```
 
-Then dispatch each writer with `cwd: <its worktree>` in the same turn, and `wait` on the pair.
+Then dispatch each writer with `cwd: <its worktree>` in the same turn, and wait on the pair: short-poll `wait`, or for long writers the background wake in [recipe 6](#6-wake-dont-block).
 
 - **Bake-off:** give the SAME task to two harnesses (say codex `effort:"high"` and agy), run the tests in each worktree, and keep the better diff. Two vendors attempting one hard change is the cheapest way to get a second design for free.
 - **Split work:** give DIFFERENT, independent tasks to different worktrees. Independent means disjoint files; if two tasks touch one file, expect a merge conflict, and resolving it is Claude's job.
@@ -185,3 +186,50 @@ Gotchas:
 - **Check the budget before a big batch.** `usage` does not show decision budgets. Read `budget` from a dry run, or ask the `sdd:spend-watch` subagent.
 - **Let the subagent do it.** `sdd:decision-judge` runs this whole recipe from a plain-language task and returns the ranked list.
 - **In a workflow.** The `RunWorkflow` service runs a `decide` step (so the batch is journaled and never billed twice), but the MCP `workflow` tool does not accept that step yet. From MCP, run `decide` between `workflow` calls instead.
+
+## 6. Wake, don't block
+
+An implementation job can run for many minutes. Blocking your turn on MCP `wait` for that long holds the turn, fills context with heartbeats, and leaves you unable to react to anything else. Instead, hand the wait to a background process and end the turn: the host wakes you when it exits.
+
+**Step 0: put the jobs in the daemon.** `sdd wait` and `/v1/events` see only jobs held by the sdd daemon worker.
+
+```bash
+bun run sdd daemon start          # once; or sdd daemon install for LaunchAgents
+```
+
+Then run the MCP server with `SDD_JOB_PLANE=daemon` (set it in the server's environment; `dispatch`, `status`, `result`, `wait`, `cancel` and `list_jobs` then forward to the daemon), or dispatch through `POST /v1/dispatch` from a script. The plane is opt-in only: nothing probes for a daemon, and an unknown value refuses to start.
+
+**Step 1: dispatch × N in one turn.**
+
+```
+dispatch(adapter:"auto", profile:"code", prompt:"…", cwd:"/abs/worktree-a")   → jobId A
+dispatch(adapter:"auto", profile:"code", prompt:"…", cwd:"/abs/worktree-b")   → jobId B
+```
+
+**Step 2: start the waiter in the background, then end the turn.**
+
+```bash
+bun run sdd wait --json A B                       # all done; --any wakes on the first
+bun run sdd wait --json --timeout-ms 3600000 A B  # with a safety timer
+```
+
+Run it as a background command (your host's "run in background" option), not a foreground call. Without `--timeout-ms` it waits until the jobs finish. A safety timer, either `--timeout-ms` or a separate background `sleep`, guarantees a wake even if a job hangs.
+
+**Step 3: on wake, read the JSON and branch on the exit code.** stdout is `{ok, outcome, exitCode, instanceId?, error?, done, stillRunning, unknown, results}`.
+
+| Exit | `outcome` | Do |
+|---|---|---|
+| `0` | `done` | Read `results` (each job's terminal report); continue |
+| `1` | `failed` | At least one job failed: read its `results` entry, fix or re-dispatch |
+| `2` | `unknown_job`, `daemon_unavailable`, `daemon_restarted`, `invalid_request` | Unknown id (often a local-plane job id), daemon down, or restarted (its in-memory jobs are gone). Check `list_jobs` before re-dispatching |
+| `124` | `timeout` | The safety timer fired. Re-arm `sdd wait` on `stillRunning`, or `cancel` |
+
+**Alternative: subscribe to events.** A host with a streaming HTTP client can skip the waiter process and open `GET /v1/events?jobIds=A,B` on `http://127.0.0.1:9080`. The Server-Sent Events stream sends `job.started` and `job.completed` with metadata only (`seq`, `instanceId`, `jobId`, `status`, `errorCode`), plus a keepalive comment every 15 s. Wake the agent on `job.completed`, then fetch `GET /v1/jobs/:id` for the result. To resume after a disconnect, pass the last `seq` as `afterSeq` with its `instanceId`; on `event: reconcile`, refresh state from `/v1/jobs` and drop the cursor. From TypeScript, `SddHttpClient.eventsUrl({ jobIds })` builds the URL.
+
+Gotchas:
+
+- **Local job ids are invisible.** With the default local plane, MCP `dispatch` ids live in the MCP server process; `sdd wait` exits `2` (`unknown_job`). `ensemble` jobs stay local even on the daemon plane, so wait on them with MCP `wait`.
+- **The host must re-invoke you.** Ending the turn is only safe when the host wakes you on background exit. Otherwise use the short-poll `wait`.
+- **No fallback after send.** A daemon-plane `dispatch` is never retried or run locally. `daemon_unavailable` means nothing started. `dispatch_outcome_unknown` means it may be running: check `list_jobs` first, because a second `dispatch` gets a fresh `idempotencyKey` and would start a duplicate.
+- **Loopback only.** `/v1/*` answers loopback peers whose `Host` (and `Origin`, when sent) is `127.0.0.1`, `localhost` or `[::1]`; anything else gets `403 forbidden_remote_client`. Point `--url` and SSE clients at `http://127.0.0.1:9080`.
+- **A daemon restart drops jobs.** The worker's job store is in memory. `sdd wait` reports `daemon_restarted` rather than `unknown_job` when the `instanceId` changed.
