@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "../adapters/discover.ts";
 import type { Adapter } from "../adapters/types.ts";
+import { discoverPlugins } from "../lib/plugins.ts";
 import { guardedStoreOptions } from "../lib/spend-guard.ts";
 import { JobStore, type JobStoreOptions } from "../lib/jobs.ts";
 import type { DaemonAccess } from "./daemon-access.ts";
@@ -26,6 +27,7 @@ const DEFAULT_ADAPTERS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..",
 export interface Runtime {
   jobStore: JobStore;
   adaptersDir: string;
+  pluginDirs?: readonly string[];
   /** Ledger / budget file overrides (tests). Undefined = the standard resolution in lib/ledger.ts. */
   ledgerPath?: string;
   budgetPath?: string;
@@ -61,6 +63,7 @@ export interface RuntimeOptions {
   daemon?: DaemonAccess;
   /** Override for tests — a temp dir with fixture adapter files. */
   adaptersDir?: string;
+  pluginDirs?: readonly string[];
   jobStoreOptions?: JobStoreOptions;
 }
 
@@ -69,6 +72,7 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
   return {
     jobStore,
     jobBackend: new LocalJobBackend(jobStore),
+    pluginDirs: opts.pluginDirs ?? [],
     adaptersDir: opts.adaptersDir ?? DEFAULT_ADAPTERS_DIR,
     ledgerPath: opts.ledgerPath,
     budgetPath: opts.budgetPath,
@@ -81,12 +85,12 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
   };
 }
 
-export function listAdapters(rt: Runtime): Adapter[] {
-  if (rt.adaptersDir === DEFAULT_ADAPTERS_DIR) {
-    const extras = extraAdapterDirs();
-    if (extras.length > 0) return discoverAdaptersFromDirs([rt.adaptersDir, ...extras]);
-  }
-  return discoverAdapters(rt.adaptersDir);
+export function listAdapters(rt: Runtime, pluginAdapters = discoverPlugins(rt.pluginDirs).adapters): Adapter[] {
+  const extras = rt.adaptersDir === DEFAULT_ADAPTERS_DIR ? extraAdapterDirs() : [];
+  const base = extras.length ? discoverAdaptersFromDirs([rt.adaptersDir, ...extras]) : discoverAdapters(rt.adaptersDir);
+  const adapters = new Map(base.map(a => [a.name, a]));
+  for (const adapter of pluginAdapters) adapters.set(adapter.name, adapter);
+  return [...adapters.values()];
 }
 
 export function findAdapter(rt: Runtime, name: string): Adapter | undefined {

@@ -39,6 +39,26 @@
  * under a grep for that logging object's usage.
  */
 
+import { probeEnv } from "./jobs.ts";
+import { defaultPluginDirs, discoverPlugins } from "./plugins.ts";
+
+export interface PluginPreflightSpec {
+  name: string;
+  binary: string;
+  installHint: string;
+  versionArgs?: string[];
+  minVersion?: string;
+}
+
+export function compilePluginPreflightSpec(spec: PluginPreflightSpec): ToolSpec {
+  return {
+    ...spec,
+    versionArgs: spec.versionArgs ?? ["--version"],
+    parseVersion: parseDottedVersion,
+    envAllowlist: [],
+  };
+}
+
 /** One tool's result: whether it was found, its resolved version if known, and — when something needs fixing — the exact command to run. */
 export interface PreflightToolResult {
   name: string;
@@ -51,6 +71,7 @@ export interface PreflightToolResult {
 export interface PreflightResult {
   ok: boolean;
   tools: PreflightToolResult[];
+  plugins?: PreflightToolResult[];
 }
 
 /**
@@ -70,6 +91,7 @@ export type CapabilityReq = string | string[];
  * capability probe entirely (only ffmpeg uses it).
  */
 export interface ToolSpec {
+  envAllowlist?: readonly string[];
   /** Display name, and the key callers pass in `preflight(tools)` to filter. */
   name: string;
   /** Binary name resolved via `Bun.which`. */
@@ -100,6 +122,7 @@ export interface PreflightOptions {
   PATH?: string;
   /** Overrides the tool registry `preflight` checks against. Defaults to `DEFAULT_TOOL_SPECS`. */
   specs?: ToolSpec[];
+  pluginSpecs?: readonly PluginPreflightSpec[];
   /** How long to wait for a version probe before giving up on it, in ms. Default 3000. */
   probeTimeoutMs?: number;
 }
@@ -140,8 +163,8 @@ function parseFfmpegEncoders(stdout: string): string[] {
  * still reports true (decided by PATH resolution, not this parse) — only
  * `version` stays undefined.
  */
-function parseMlxWhisperVersion(stdout: string, stderr: string): string | undefined {
-  return /(\d+\.\d+(?:\.\d+)?)/.exec(`${stdout}\n${stderr}`)?.[1];
+function parseDottedVersion(stdout: string, stderr: string): string | undefined {
+  return /(\d+(?:\.\d+)+)/.exec(`${stdout}\n${stderr}`)?.[1];
 }
 
 /** uv prints e.g. "uv 0.9.7 (abc1234 2026-06-01)" on stdout. */
@@ -162,7 +185,7 @@ export const DEFAULT_TOOL_SPECS: ToolSpec[] = [
     name: "mlx-whisper",
     binary: "mlx_whisper",
     versionArgs: ["--version"],
-    parseVersion: parseMlxWhisperVersion,
+    parseVersion: parseDottedVersion,
     installHint: "pip install -U mlx-whisper  (or: uv tool install mlx-whisper) — requires Apple Silicon + Python 3.9+",
   },
   {
@@ -228,9 +251,11 @@ async function runProbe(
   resolvedPath: string,
   args: string[],
   timeoutMs: number,
+  envAllowlist?: readonly string[],
 ): Promise<{ stdout: string; stderr: string } | undefined> {
   try {
-    const proc = Bun.spawn([resolvedPath, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const env = probeEnv(envAllowlist);
+    const proc = Bun.spawn([resolvedPath, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const collected = Promise.all([
       proc.exited,
@@ -273,7 +298,7 @@ async function runProbe(
 
 /** Best-effort version probe: runs `spec.versionArgs`, parses a version, undefined if it can't. */
 async function probeVersion(resolvedPath: string, spec: ToolSpec, timeoutMs: number): Promise<string | undefined> {
-  const out = await runProbe(resolvedPath, spec.versionArgs, timeoutMs);
+  const out = await runProbe(resolvedPath, spec.versionArgs, timeoutMs, spec.envAllowlist);
   return out ? spec.parseVersion(out.stdout, out.stderr) : undefined;
 }
 
@@ -288,7 +313,7 @@ async function probeVersion(resolvedPath: string, spec: ToolSpec, timeoutMs: num
  */
 async function probeMissingCapabilities(resolvedPath: string, spec: ToolSpec, timeoutMs: number): Promise<string[]> {
   if (!spec.capabilityArgs || !spec.parseCapabilities || !spec.requiredCapabilities) return [];
-  const out = await runProbe(resolvedPath, spec.capabilityArgs, timeoutMs);
+  const out = await runProbe(resolvedPath, spec.capabilityArgs, timeoutMs, spec.envAllowlist);
   if (!out) return [];
   const available = new Set(spec.parseCapabilities(out.stdout, out.stderr));
 
@@ -369,7 +394,11 @@ export async function preflight(tools?: string[], options: PreflightOptions = {}
   }
 
   const results = await Promise.all(selected.map((spec) => probeTool(spec, options)));
-  return { ok: results.every((r) => r.hint === undefined), tools: results };
+  const report: PreflightResult = { ok: results.every((r) => r.hint === undefined), tools: results };
+  if (options.pluginSpecs?.length) {
+    report.plugins = await Promise.all(options.pluginSpecs.map(spec => probeTool(compilePluginPreflightSpec(spec), options)));
+  }
+  return report;
 }
 
 // CLI entry: `bun run src/lib/preflight.ts`. Prints the real-environment
@@ -383,7 +412,7 @@ export async function preflight(tools?: string[], options: PreflightOptions = {}
 // so a missing `uv` is information ("the song-identification step is
 // unavailable"), never a gate failure.
 if (import.meta.main) {
-  const result = await preflight();
+  const result = await preflight(undefined, { pluginSpecs: discoverPlugins(defaultPluginDirs()).preflight });
   const optional = await preflight(undefined, { specs: OPTIONAL_TOOL_SPECS });
   const report = { ...result, optional: optional.tools };
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");

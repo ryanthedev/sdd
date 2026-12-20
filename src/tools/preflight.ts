@@ -3,6 +3,8 @@
  * manual Bash gate (`bun run src/lib/preflight.ts`) before video ingestion.
  */
 import { z } from "zod";
+import { discoverPlugins } from "../lib/plugins.ts";
+import type { Runtime } from "./runtime.ts";
 import { preflight } from "../lib/preflight.ts";
 import { ok, type ToolModule } from "./shared.ts";
 
@@ -21,14 +23,14 @@ export const inputShape = {
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
-export function createPreflightTool(): ToolModule<typeof inputShape> {
+export function createPreflightTool(rt?: Pick<Runtime, "pluginDirs">): ToolModule<typeof inputShape> {
   return {
     name,
     title,
     description,
     inputShape,
     handler: async (args: Input) => {
-      const report = await preflight(args.tools);
+      const report = await preflight(args.tools, { pluginSpecs: discoverPlugins(rt?.pluginDirs).preflight });
       const summary = report.ok
         ? `preflight ok (${report.tools.length} tool(s) ready)`
         : `preflight failed: ${report.tools

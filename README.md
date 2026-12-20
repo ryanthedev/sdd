@@ -24,7 +24,7 @@ bun run sdd --help
 
 ## Docs
 
-- **Tools, adapters, billing & CLI:** [docs/reference.md](docs/reference.md)
+- **Tools, adapters, billing & CLI:** [docs/reference.md](docs/reference.md) · [Adapter plugin bundles](docs/reference.md#adapter-plugin-bundles)
 - **HTTP API & `SddHttpClient`:** [docs/reference.md](docs/reference.md#local-http-api-v1-and-sddhttpclient)
 - **Usage & budget contract:** [docs/usage-contract.md](docs/usage-contract.md)
 - **Orchestration, non-blocking waits (`sdd wait`) & harness gotchas:** [skills/subagent-driven-development/SKILL.md](skills/subagent-driven-development/SKILL.md)

@@ -431,3 +431,10 @@ export function discoverAdaptersFromDirs(dirs: string[]): Adapter[] {
 function errMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/** Load only the entry point verified by the plugin loader. */
+export function loadAdapterFile(path: string): Adapter {
+  const result = toAdapter(require(path));
+  if ("missing" in result) throw new Error(`${path}: invalid exports: ${result.missing.join(", ")}`);
+  return result;
+}

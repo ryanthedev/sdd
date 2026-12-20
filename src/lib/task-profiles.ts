@@ -287,14 +287,19 @@ function applyLegacyOrder(p: TaskProfile | undefined, name: string, order: strin
  * DEFAULT_TASK_PROFILES. Never throws; always returns fresh copies.
  *
  * Precedence per profile name: explicit `profiles.<name>` > legacy
- * `routeOrder.<name>` > built-in default. Legacy `routeOrder` only applies to
+ * `routeOrder.<name>` > plugin or built-in default. Legacy `routeOrder` only applies to
  * `LEGACY_ROUTE_ORDER_TASKS`; it never touches fast/deep/vision/image.
  * A user profile without a usable `targets` list overrides only the scalar
  * fields (description/readOnly/kind) of the profile it is merged onto; a new
  * profile name without targets is skipped.
  */
-export function mergeTaskProfiles(raw: unknown, warnings: string[] = []): Record<string, TaskProfile> {
+export function mergeTaskProfiles(
+  raw: unknown, warnings: string[] = [], pluginProfiles: Readonly<Record<string, TaskProfile>> = {},
+): Record<string, TaskProfile> {
   const out = cloneDefaults();
+  for (const [name, profile] of Object.entries(pluginProfiles)) {
+    if (!(name in out)) out[name] = cloneProfile(profile);
+  }
   if (!isRecord(raw)) return out;
 
   if (isRecord(raw.routeOrder)) {
@@ -304,8 +309,18 @@ export function mergeTaskProfiles(raw: unknown, warnings: string[] = []): Record
     }
   }
 
-  if (isRecord(raw.profiles)) {
-    for (const [name, rp] of Object.entries(raw.profiles)) {
+  return parseTaskProfiles(raw.profiles, warnings, out);
+}
+
+/** Parse standalone profile definitions or merge them onto existing defaults. */
+export function parseTaskProfiles(
+  profiles: unknown,
+  warnings: string[],
+  defaults: Readonly<Record<string, TaskProfile>> = {},
+): Record<string, TaskProfile> {
+  const out = { ...defaults };
+  if (isRecord(profiles)) {
+    for (const [name, rp] of Object.entries(profiles)) {
       const where = `profiles.${name}`;
       if (!isRecord(rp)) {
         warnings.push(`${where}: not an object; skipped`);

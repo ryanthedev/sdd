@@ -26,7 +26,7 @@
  */
 import type { Adapter } from "../adapters/types.ts";
 import type { UsageSnapshot } from "../types.ts";
-import { buildChildEnv } from "./jobs.ts";
+import { probeEnv } from "./jobs.ts";
 import { redactSecrets } from "./review-contract.ts";
 
 /**
@@ -211,7 +211,7 @@ async function performRead(
   const raw =
     probe.transport === "cli-stdout"
       ? await runCliStdout(probe.binary, probe.args, timeoutMs, adapter.envAllowlist)
-      : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs);
+      : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, null, adapter.envAllowlist);
   if (!raw.ok) return remember(key, { ok: false, error: redactSecrets(raw.error) }, gen);
 
   // A vendor payload that shifts shape must degrade, not explode: parseLimits is
@@ -287,13 +287,15 @@ export async function requestJsonRpc(
   method: string,
   timeoutMs: number,
   params: unknown = null,
+  envAllowlist?: readonly string[],
 ): Promise<RpcResult> {
   let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
     // `detached: true` puts the child in its own process GROUP so `reap` can
     // signal its descendants as well, the same mechanism JobStore uses
     // (`src/lib/jobs.ts`).
-    child = Bun.spawn([binary, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
+    const env = probeEnv(envAllowlist);
+    child = Bun.spawn([binary, ...args], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
   } catch (e) {
     return { ok: false, error: `failed to start "${binary} ${args.join(" ")}": ${message(e)}` };
   }
@@ -404,8 +406,7 @@ export async function runCliStdout(
 ): Promise<RpcResult> {
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    const nextDepth = Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1;
-    const env = envAllowlist ? buildChildEnv(envAllowlist, nextDepth) : undefined;
+    const env = probeEnv(envAllowlist);
     child = Bun.spawn([binary, ...args], {
       stdin: "ignore",
       stdout: "pipe",

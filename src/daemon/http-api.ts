@@ -28,6 +28,7 @@
  * absolute `cwd` is REQUIRED. The daemon's own `process.cwd()` is never used as
  * the containment root for caller-supplied paths.
  */
+import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { isAbsolute } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
@@ -690,7 +691,7 @@ function jobReport(rt: Runtime, jobId: string): JobReport | undefined {
 }
 
 function profilesReport(rt: Runtime): ProfilesResponse {
-  const config = loadRouterConfig(rt.routerConfigPath);
+  const config = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs)));
   const profiles: ProfileReport[] = Object.values(config.profiles).map((p) => {
     const weights = p.targets.map((t) => effectiveWeight(t, config.weights));
     const total = weights.reduce((sum, w) => sum + (w > 0 ? w : 0), 0);

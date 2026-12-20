@@ -5,6 +5,7 @@
  * (unknown-adapter is caught earlier here; bad cwd, a malformed adapter argv,
  * etc. are caught from the JobStore call) into a clean MCP result.
  */
+import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { assessSpend, BudgetRefused } from "../lib/spend-guard.ts";
 import { dispatchParams } from "./params.ts";
 import { z } from "zod";
@@ -271,7 +272,7 @@ export function createDispatchTool(
       // explicitly named profile that doesn't exist is refused, never guessed.
       const explicitProfile = args.profile ?? args.task;
       const profileName = explicitProfile ?? "default";
-      const profiles = loadRouterConfig(rt.routerConfigPath).profiles;
+      const profiles = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs))).profiles;
       const profile: TaskProfile | undefined = getTaskProfile(profiles, profileName);
       if (explicitProfile !== undefined && !profile) {
         return err(`unknown profile "${explicitProfile}" — built-ins: ${Object.keys(profiles).join(", ")}.`, {

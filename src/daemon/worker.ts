@@ -29,6 +29,7 @@ import { appendLedger } from "../lib/ledger.ts";
 import { log } from "../lib/log.ts";
 import { defaultPidRegistryPath } from "../lib/pid-registry.ts";
 import { readVersion } from "../register.ts";
+import { defaultPluginDirs } from "../lib/plugins.ts";
 import { createRuntime } from "../tools/runtime.ts";
 import { DAEMON_SERVICE_NAMES, createDaemonClient, defaultDaemonConfig, hostUrl, trimBase } from "./client.ts";
 import { createRuntimeExecutor, type DaemonExecutor } from "./executor.ts";
@@ -266,6 +267,7 @@ async function main(): Promise<void> {
   const cfg = defaultDaemonConfig();
   const cooldownPath = defaultCooldownPath();
   const runtime = createRuntime({
+    pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),

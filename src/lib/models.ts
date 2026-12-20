@@ -13,9 +13,10 @@
  */
 import type { Adapter, ModelsProbe } from "../adapters/types.ts";
 import type { ModelInfo, ModelsSnapshot } from "../types.ts";
+import { probeEnv } from "./jobs.ts";
 import { requestJsonRpc } from "./limits.ts";
 
-export type ModelsCapableAdapter = Pick<Adapter, "name" | "models" | "readModels" | "parseModels">;
+export type ModelsCapableAdapter = Pick<Adapter, "name" | "envAllowlist" | "models" | "readModels" | "parseModels">;
 
 export type ModelsResult = { ok: true; snapshot: ModelsSnapshot } | { ok: false; error: string };
 
@@ -122,8 +123,8 @@ async function performRead(
 
   const raw =
     probe.transport === "app-server-jsonrpc"
-      ? await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, probe.params ?? {})
-      : await runCliStdout(probe.binary, probe.args, timeoutMs);
+      ? await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, probe.params ?? {}, adapter.envAllowlist)
+      : await runCliStdout(probe.binary, probe.args, timeoutMs, adapter.envAllowlist);
 
   if (!raw.ok) return remember(key, raw, gen);
 
@@ -208,10 +209,12 @@ async function runCliStdout(
   binary: string,
   args: string[],
   timeoutMs: number,
+  envAllowlist?: readonly string[],
 ): Promise<{ ok: true; result: string } | { ok: false; error: string }> {
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    child = Bun.spawn([binary, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
+    const env = probeEnv(envAllowlist);
+    child = Bun.spawn([binary, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
   } catch (e) {
     return { ok: false, error: `failed to start "${binary} ${args.join(" ")}": ${message(e)}` };
   }

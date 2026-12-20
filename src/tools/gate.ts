@@ -11,6 +11,7 @@
  * reason, ... }` is directly compatible with external control planes such as
  * Omni Floor's `QuotaPort`.
  */
+import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { z } from "zod";
 import type { DaemonClient } from "../daemon/client.ts";
 import type { UsageSnapshot } from "../types.ts";
@@ -177,8 +178,9 @@ export async function runGate(
 ): Promise<GateDecision> {
   const probeStartMs = Date.now();
   const profileName = args.profile ?? args.task ?? "default";
-  const config = loadRouterConfig(rt.routerConfigPath);
-  const all = listAdapters(rt);
+  const plugins = discoverPlugins(rt.pluginDirs);
+  const config = loadRouterConfig(rt.routerConfigPath, pluginDefaults(plugins));
+  const all = listAdapters(rt, plugins.adapters);
   const byName = new Map(all.map((a) => [a.name, a]));
 
   const profile = getTaskProfile(config.profiles, profileName);

@@ -71,6 +71,7 @@ import {
 import { formatGateDecision, runGate } from "../tools/gate.ts";
 import { createListAdaptersTool } from "../tools/list-adapters.ts";
 import { createListModelsTool } from "../tools/list-models.ts";
+import { defaultPluginDirs, discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { createRuntime } from "../tools/runtime.ts";
 import { createUsageTool } from "../tools/usage.ts";
 
@@ -1056,7 +1057,7 @@ export async function runCliCommand(
   if (cmd === "wait") return runWait(rest, io, opts.wait);
 
   if (cmd === "preflight") {
-    const report = await preflight();
+    const report = await preflight(undefined, { pluginSpecs: discoverPlugins(defaultPluginDirs()).preflight });
     io.stdout(`${JSON.stringify(report, null, 2)}\n`);
     return report.ok ? 0 : 1;
   }
@@ -1072,7 +1073,7 @@ export async function runCliCommand(
       }
     }
     const configPath = defaultRouterConfigPath();
-    const config = loadRouterConfig(configPath);
+    const config = loadRouterConfig(configPath, pluginDefaults(discoverPlugins(defaultPluginDirs())));
     const output = buildProfilesOutput(config, configPath);
     if (json) {
       io.stdout(`${JSON.stringify(output, null, 2)}\n`);
@@ -1100,6 +1101,7 @@ export async function runCliCommand(
 
   const cooldownPath = defaultCooldownPath();
   const rt = createRuntime({
+    pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),

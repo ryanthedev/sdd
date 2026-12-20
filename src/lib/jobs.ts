@@ -158,6 +158,12 @@ function envKeyMatches(key: string, patterns: readonly string[]): boolean {
   return false;
 }
 
+/** Probes inherit the same environment policy as adapter jobs. */
+export function probeEnv(allowlist?: readonly string[]): NodeJS.ProcessEnv | undefined {
+  if (!allowlist) return undefined;
+  return buildChildEnv(allowlist, Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1);
+}
+
 /** Build child environment: filtered when `allowlist` is declared, else inherited. */
 export function buildChildEnv(
   allowlist: readonly string[] | undefined,

@@ -469,7 +469,7 @@ Profile and routing flags on `sdd gate` and `sdd route`:
 
 | Flag | Effect |
 |---|---|
-| `sdd profiles [--json]` | Show the merged profiles (built-ins plus router.json) with each target's key, defaults, effective weight, and target share; `--json` adds `routingMode`, `configPath`, and global `weights` |
+| `sdd profiles [--json]` | Show the merged profiles (built-ins, plugins and router.json) with each target's key, defaults, effective weight, and target share; `--json` adds `routingMode`, `configPath`, and global `weights` |
 | `--profile <name>` | Route within a task profile. Wins over `--task`. An unknown name returns `allow: false` and exits `1` |
 | `--task default\|review\|code\|spec` | Backward-compatible alias for `--profile` |
 | `--exclude a,b` | Drop targets by adapter, `adapter:model`, or target key. Repeatable; lists accumulate |
@@ -477,6 +477,33 @@ Profile and routing flags on `sdd gate` and `sdd route`:
 | `--commit` | `sdd route` only: record the selection in route history so it counts toward weighted shares. `sdd gate --commit` is rejected |
 
 Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, and legacy route order live in `~/.config/sdd/router.json` (schema above); committed route selections persist in `~/.local/state/sdd/route-history.jsonl`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
+
+## Adapter plugin bundles
+
+Install a trusted bundle in `~/.config/sdd/plugins/<name>/` (or under `$XDG_CONFIG_HOME/sdd/plugins/`). SDD never searches the current project for plugins. To opt into other locations, set `SDD_PLUGIN_DIRS` to a PATH-style list of bundle directories or directories containing bundles. Use absolute paths for daemon deployments. Reinstall the worker LaunchAgent after changing its environment.
+
+For example, put an adapter module named `acme.ts` that exports `name = "acme"` next to this `sdd-plugin.json`:
+
+```json
+{
+  "name": "acme",
+  "version": "1.0.0",
+  "adapters": ["acme.ts"],
+  "envAllowlist": ["ACME_TOKEN"],
+  "profiles": { "acme-review": { "targets": [{ "adapter": "acme" }] } },
+  "billingTier": { "acme": "metered" },
+  "preflight": [
+    { "name": "acme", "binary": "acme", "versionArgs": ["--version"],
+      "minVersion": "1.0", "installHint": "Install the Acme CLI" }
+  ]
+}
+```
+
+- **Discovery order.** SDD loads built-ins, `SDD_ADAPTER_DIRS`, the user adapters directory, the user plugins directory, then `SDD_PLUGIN_DIRS`. Later external names win. SDD visits sibling bundles in sorted order. Built-in adapter and core profile names are reserved. Invalid bundles are skipped as a unit with a stderr diagnostic.
+- **Trust.** Modules run in the host process with the user's privileges. Review the code and probe commands before installation. Keep the bundle self-contained, use relative module paths, and remove group and world write permissions from directories and files. SDD rejects symlinked bundle directories and links that resolve outside the bundle.
+- **Environment.** The bundle allowlist overrides module allowlists. When neither is set, adapters get the standard base environment and user-authorized `SDD_EXTRA_ENV` only. This filtering applies to child processes. It does not sandbox module code.
+- **Routing.** Only `name` is required. Profiles use the router target format. Plugin adapters default to `metered`, the only accepted plugin tier. To authorize a different tier, set e.g. `{"billingTier":{"acme":"local"}}` in your own `router.json`. User profile settings also take precedence.
+- **Checks.** Run `sdd list-adapters`, `sdd profiles --json` and `sdd preflight`. Plugin checks resolve a binary on PATH and probe its first dotted version using `--version` by default. Their results appear under `plugins` and never change the video gate's `ok` or exit status.
 
 ## Custom adapters and development
 

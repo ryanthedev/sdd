@@ -27,7 +27,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import { defaultDaemonConfig, hostUrl, probeDaemonHealth, trimBase, type DaemonClientConfig, type DaemonHealth } from "./client.ts";
 import { DEFAULT_DAEMON_CONFIG, resolveDaemonConfig, type DaemonConfig } from "./types.ts";
 import { bootstrapQuotaPolling, registerDeployment, type DeploymentRegistration, type QuotaPollingBootstrapResult } from "./worker.ts";
@@ -186,6 +186,9 @@ export function buildRestateLaunchAgentPlist(opts: RestateLaunchAgentPlistOption
 }
 
 export interface WorkerLaunchAgentPlistOptions {
+  pluginDirs?: string;
+  adapterDirs?: string;
+  configHome?: string;
   /** bun executable. launchd needs an absolute path. Default `bun`. */
   bunBin?: string;
   workerEntryPath: string;
@@ -213,6 +216,9 @@ export function buildWorkerLaunchAgentPlist(opts: WorkerLaunchAgentPlistOptions)
       restateUrl: opts.restateUrl ?? hostUrl(bareHost(host), DEFAULT_DAEMON_CONFIG.restateIngressPort),
       restateAdminUrl: opts.restateAdminUrl ?? hostUrl(bareHost(host), DEFAULT_DAEMON_CONFIG.restateAdminPort),
     }),
+    ...(opts.pluginDirs ? { SDD_PLUGIN_DIRS: opts.pluginDirs } : {}),
+    ...(opts.adapterDirs ? { SDD_ADAPTER_DIRS: opts.adapterDirs } : {}),
+    ...(opts.configHome ? { XDG_CONFIG_HOME: opts.configHome } : {}),
     ...(opts.path !== undefined ? { PATH: opts.path } : {}),
   };
   return renderPlist({
@@ -717,6 +723,12 @@ async function waitHealthy(r: Resolved, what: string, pid: number, logPath: stri
   }
 }
 
+// Resolve explicit directories before the worker changes to its state directory.
+function workerPluginDirs(env: Env): string | undefined {
+  return env.SDD_PLUGIN_DIRS?.split(delimiter).map(s => s.trim()).filter(Boolean)
+    .map(path => resolve(path)).join(delimiter);
+}
+
 function childEnv(r: Resolved, extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(r.env)) if (v !== undefined) env[k] = v;
@@ -781,6 +793,8 @@ async function startLocked(r: Resolved): Promise<StartDaemonResult> {
       r,
       workerDaemonEnv({ host: config.host, workerPort: config.workerPort, restateUrl: config.ingressUrl, restateAdminUrl: config.adminUrl }),
     );
+    const pluginDirs = workerPluginDirs(r.env);
+    if (pluginDirs) wEnv.SDD_PLUGIN_DIRS = pluginDirs;
     const worker = deps.spawn({ argv: wArgv, env: wEnv, cwd: paths.stateDir, logPath: paths.workerLog });
     pidFile.worker = { pid: worker.pid, argv: wArgv, startedAt: new Date(deps.now()).toISOString() };
     spawned.push(pidFile.worker);
@@ -990,6 +1004,9 @@ async function installLocked(r: Resolved, opts: LaunchAgentOptions): Promise<Lau
       restateAdminUrl: config.adminUrl,
       logPath: paths.workerLog,
       workingDirectory: paths.stateDir,
+      pluginDirs: workerPluginDirs(r.env),
+      adapterDirs: r.env.SDD_ADAPTER_DIRS,
+      configHome: r.env.XDG_CONFIG_HOME,
       ...(pathEnv !== undefined ? { path: pathEnv } : {}),
     }),
     0o644,

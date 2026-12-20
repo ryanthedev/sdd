@@ -236,13 +236,19 @@ function stringList(v: unknown): string[] | undefined {
   return v.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
 }
 
+export interface PluginDefaults {
+  profiles: Readonly<Record<string, TaskProfile>>;
+  billingTier: Readonly<Record<string, "metered">>;
+}
+
 /** Merge a partial user config object onto DEFAULT_ROUTER_CONFIG without throwing. */
-export function mergeRouterConfig(raw: unknown): RouterConfig {
+export function mergeRouterConfig(raw: unknown, plugins?: PluginDefaults): RouterConfig {
   const explicitBillingTiers = new Set<string>();
+  const warnings: string[] = [];
   const base: RouterConfig = {
     enabled: DEFAULT_ROUTER_CONFIG.enabled,
     disabled: [...DEFAULT_ROUTER_CONFIG.disabled],
-    billingTier: { ...DEFAULT_ROUTER_CONFIG.billingTier },
+    billingTier: { ...plugins?.billingTier, ...DEFAULT_ROUTER_CONFIG.billingTier },
     explicitBillingTiers,
     pacing: {
       windowSeconds: DEFAULT_ROUTER_CONFIG.pacing.windowSeconds,
@@ -257,14 +263,12 @@ export function mergeRouterConfig(raw: unknown): RouterConfig {
       code: [...DEFAULT_ROUTER_CONFIG.routeOrder.code],
       spec: [...DEFAULT_ROUTER_CONFIG.routeOrder.spec],
     },
-    profiles: mergeTaskProfiles(null),
+    profiles: mergeTaskProfiles(raw, warnings, plugins?.profiles),
     weights: {},
     routingMode: DEFAULT_ROUTING_MODE,
   };
 
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
-  const warnings: string[] = [];
-  base.profiles = mergeTaskProfiles(raw, warnings);
   base.weights = parseGlobalWeights(raw, warnings);
   base.routingMode = parseRoutingMode(raw);
   for (const w of warnings) log(`router: ${w}`);
@@ -332,21 +336,21 @@ export function mergeRouterConfig(raw: unknown): RouterConfig {
   return base;
 }
 
-export function loadRouterConfig(configPath?: string): RouterConfig {
-  if (!configPath) return mergeRouterConfig(null);
+export function loadRouterConfig(configPath?: string, plugins?: PluginDefaults): RouterConfig {
+  if (!configPath) return mergeRouterConfig(null, plugins);
   let text: string;
   try {
     text = readFileSync(configPath, "utf8");
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
     if (code !== "ENOENT") log(`router: could not read ${configPath}, using defaults`);
-    return mergeRouterConfig(null);
+    return mergeRouterConfig(null, plugins);
   }
   try {
-    return mergeRouterConfig(JSON.parse(text));
+    return mergeRouterConfig(JSON.parse(text), plugins);
   } catch {
     log(`router: malformed JSON in ${configPath}, using defaults`);
-    return mergeRouterConfig(null);
+    return mergeRouterConfig(null, plugins);
   }
 }
 

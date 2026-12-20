@@ -33,6 +33,7 @@ import { createPreflightTool } from "./tools/preflight.ts";
 import { createResultTool } from "./tools/result.ts";
 import { governorDir } from "./lib/governor.ts";
 import { DaemonJobBackend, resolveJobPlane } from "./tools/job-backend.ts";
+import { defaultPluginDirs } from "./lib/plugins.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
 import { friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
 import { createSessionTool } from "./tools/session.ts";
@@ -111,7 +112,7 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createCheckTool(rt)),
     defineTool(createUsageTool(rt)),
     defineTool(createGateTool(rt)),
-    defineTool(createPreflightTool()),
+    defineTool(createPreflightTool(rt)),
     defineTool(createSessionTool(rt)),
     defineTool(createWorkflowTool(rt)),
     defineTool(createDecideTool(rt)),
@@ -129,6 +130,7 @@ export async function startServer(): Promise<void> {
 
   const cooldownPath = defaultCooldownPath();
   const runtime = createRuntime({
+    pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
