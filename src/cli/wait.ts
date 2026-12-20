@@ -187,20 +187,29 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
   const deadline = args.timeoutMs !== undefined ? deps.now() + args.timeoutMs : undefined;
   const remainingMs = (): number | undefined => (deadline === undefined ? undefined : deadline - deps.now());
   const pastDeadline = (): boolean => deadline !== undefined && deps.now() >= deadline;
-  /** Abort budget for one request: `cap`, strictly bounded by the time left before the deadline. */
-  const requestBudget = (cap: number): number => {
+  /**
+   * Abort budget for one request: `cap`, strictly bounded by the time left before
+   * the deadline. `boundedByDeadline` is true whenever the overall deadline is
+   * what capped this timer — so if `signal.aborted` fires a fraction of a ms
+   * before `Date.now()` ticks over `deadline` (monotonic vs wall-clock jitter on
+   * Linux), we still classify the abort as the overall timeout rather than an
+   * unavailable daemon.
+   */
+  const requestSignal = (cap: number): { ms: number; signal: AbortSignal; boundedByDeadline: boolean } => {
     const left = remainingMs();
-    return Math.max(1, left === undefined ? cap : Math.min(cap, left));
+    const boundedByDeadline = left !== undefined && left <= cap;
+    const ms = Math.max(1, left === undefined ? cap : Math.min(cap, left));
+    return { ms, signal: AbortSignal.timeout(ms), boundedByDeadline };
   };
   const healthCap = Math.max(1, Math.trunc(deps.healthTimeoutMs));
-  const health = () => client.health({ signal: AbortSignal.timeout(requestBudget(healthCap)) });
   const timedOut = (detail: string): number =>
     finish("timeout", WAIT_EXIT_TIMEOUT, `timed out after ${args.timeoutMs}ms (${detail})`);
 
   /** Re-read health after a surprise: a changed instanceId means the daemon restarted. */
   const restartCheck = async (): Promise<{ outcome: Outcome; code: number; message: string } | undefined> => {
+    const req = requestSignal(healthCap);
     try {
-      const h = await health();
+      const h = await client.health({ signal: req.signal });
       if (h.instanceId !== instanceId) {
         return {
           outcome: "daemon_restarted",
@@ -210,7 +219,7 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
       }
       return undefined;
     } catch (e) {
-      if (pastDeadline()) {
+      if (pastDeadline() || (req.boundedByDeadline && req.signal.aborted)) {
         return {
           outcome: "timeout",
           code: WAIT_EXIT_TIMEOUT,
@@ -221,26 +230,34 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
     }
   };
 
-  try {
-    instanceId = (await health()).instanceId;
-  } catch (e) {
-    if (pastDeadline()) return timedOut(`the daemon did not answer the health check: ${messageOf(e)}`);
-    return finish("daemon_unavailable", WAIT_EXIT_USAGE, `sdd daemon unavailable: ${messageOf(e)}`);
+  {
+    const req = requestSignal(healthCap);
+    try {
+      instanceId = (await client.health({ signal: req.signal })).instanceId;
+    } catch (e) {
+      if (pastDeadline() || (req.boundedByDeadline && req.signal.aborted)) {
+        return timedOut(`the daemon did not answer the health check: ${messageOf(e)}`);
+      }
+      return finish("daemon_unavailable", WAIT_EXIT_USAGE, `sdd daemon unavailable: ${messageOf(e)}`);
+    }
   }
 
   for (;;) {
-    const timeoutMs = requestBudget(chunkMs);
+    const left = remainingMs();
+    const timeoutMs = Math.max(1, left === undefined ? chunkMs : Math.min(chunkMs, left));
     // Without a deadline a chunk may overrun its own timeout by the grace; with
     // one, the abort never lands past the overall deadline.
-    const abortMs = requestBudget(timeoutMs + Math.max(0, deps.chunkGraceMs));
+    const abortReq = requestSignal(timeoutMs + Math.max(0, deps.chunkGraceMs));
     let res: JobWaitResponse;
     try {
       res = await client.waitJobs(
         { jobIds: args.jobIds, mode: args.mode, timeoutMs },
-        { signal: AbortSignal.timeout(abortMs) },
+        { signal: abortReq.signal },
       );
     } catch (e) {
-      if (pastDeadline()) return timedOut(`the daemon did not answer the last wait: ${messageOf(e)}`);
+      if (pastDeadline() || (abortReq.boundedByDeadline && abortReq.signal.aborted)) {
+        return timedOut(`the daemon did not answer the last wait: ${messageOf(e)}`);
+      }
       const refused = clientRefusal(e);
       if (refused) {
         return finish("invalid_request", WAIT_EXIT_USAGE, `daemon refused the wait (HTTP ${refused.status} ${refused.code}): ${messageOf(e)}`);
