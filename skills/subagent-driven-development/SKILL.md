@@ -140,7 +140,7 @@ For the common cases there are two plugin subagents that run the codex procedure
 
 ### Task profiles: name the job shape, let the router pick the target
 
-A **profile** is a named, ordered list of targets (adapter + `model` + `effort` + `kind` + `readOnly` + `serviceTier` + `weight`). Pass `profile` instead of hand-picking a model, and `sdd` routes to the best healthy target and applies its defaults. Built-ins: `default`, `fast`, `spec`, `code`, `review` (readOnly), `deep`, `vision`, `image`. Run `sdd profiles` (or `bun run sdd profiles --json`) to see the merged roster, effective weights, and target shares before relying on one.
+A **profile** is a named, ordered list of targets (adapter + `model` + `effort` + `kind` + `readOnly` + `serviceTier` + `weight`). Pass `profile` instead of hand-picking a model, and `sdd` routes to the best healthy target and applies its defaults. Built-ins: `default`, `fast`, `spec`, `code`, `review` (readOnly), `deep`, `vision`, `image`, and the multimodal `visual`, `audio`, `video` (readOnly; pass `images`/`audio`/`video` paths — routing skips adapters lacking that modality) and `transcribe` (whisper). Run `sdd profiles` (or `bun run sdd profiles --json`) to see the merged roster, effective weights, and target shares before relying on one.
 
 | Want | Call |
 |---|---|

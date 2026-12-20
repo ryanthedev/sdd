@@ -7,8 +7,11 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { resolveTargetOptions } from "../src/lib/task-profiles.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discoverAdapters } from "../src/adapters/discover.ts";
+import { resolveWorkUnit } from "../src/adapters/types.ts";
 import * as realAgy from "../src/adapters/agy.ts";
 import * as realClaude from "../src/adapters/claude.ts";
 import * as realCodex from "../src/adapters/codex.ts";
@@ -339,5 +342,33 @@ describe("list_adapters modalities", () => {
     expect(line("whisper")).toContain("modalities: audio");
     expect(line("plain")).toMatch(/^plain — binary present on PATH/);
     expect(line("plain")).not.toContain("modalities");
+  });
+});
+
+describe("profile specs are dispatchable on the REAL adapters", () => {
+  test("each multimodal profile target's resolved opts + its media build a valid argv", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "sdd-mm-real-"));
+    tempDirs.push(cwd);
+    for (const file of ["shot.png", "clip.wav", "clip.mp4"]) writeFileSync(join(cwd, file), "x");
+    const media: Record<string, Partial<DispatchOpts>> = {
+      visual: { images: ["shot.png"] },
+      audio: { audio: ["clip.wav"] },
+      video: { video: ["clip.mp4"] },
+    };
+    const adapters = discoverAdapters(join(import.meta.dir, "..", "src", "adapters"));
+    for (const [profileName, extra] of Object.entries(media)) {
+      const profile = DEFAULT_TASK_PROFILES[profileName];
+      if (!profile) throw new Error(`missing profile ${profileName}`);
+      for (const target of profile.targets) {
+        const adapter = adapters.find((a) => a.name === target.adapter);
+        if (!adapter) throw new Error(`real adapter ${target.adapter} not discovered`);
+        const { adapter: _a, kind, ...spec } = resolveTargetOptions(target, {}, profile);
+        expect(spec.readOnly).toBe(true);
+        const unit = resolveWorkUnit(adapter, kind);
+        if ("error" in unit) throw new Error(unit.error);
+        const argv = unit.buildArgs(unit.injectContract("describe the attachment"), { cwd, ...spec, ...extra });
+        expect(argv.length, `${profileName}/${target.adapter}`).toBeGreaterThan(0);
+      }
+    }
   });
 });
