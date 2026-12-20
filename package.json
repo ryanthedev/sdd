@@ -2,6 +2,9 @@
   "name": "sdd",
   "private": true,
   "type": "module",
+  "exports": {
+    "./client": "./src/client.ts"
+  },
   "engines": {
     "bun": ">=1.3.3"
   },

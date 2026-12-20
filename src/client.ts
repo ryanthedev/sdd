@@ -1,0 +1,9 @@
+/** Public HTTP client. Keep daemon implementation imports type-only. */
+export * from "./daemon/http-client.ts";
+export type {
+  AdapterCapabilityReport, AdapterReport, AdaptersResponse, DecideRequest, DispatchRequest,
+  EnsembleRequest, GateRequest, HealthResponse, HttpApiEndpoint, HttpApiErrorBody, HttpMethod,
+  JobReport, JobResultReport, JobWaitRequest, ProfileReport, ProfilesResponse, ProfileTargetReport,
+  SessionStateResponse, SessionTurnHttpRequest, SessionTurnResponse, WorkflowSignalRequest,
+  WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
+} from "./daemon/http-api.ts";
