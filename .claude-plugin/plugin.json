@@ -1,7 +1,7 @@
 {
   "name": "sdd",
-  "version": "0.17.0",
-  "description": "Subagent-Driven Development — delegate scoped work units to CLI agent harnesses (claude, codex, agy, grok, kimi, qwen, mistral) with optional git worktree isolation, parallel ensemble reviews, live model catalogs (list_models), native read-only mode, centralized quota/pacing gate and fallback routing, and an sdd CLI; plus a local video pipeline (yt-dlp, whisper, ffmpeg-frames, shazam) with agy vision fusion and preflight checks; spend ledger, job history, four helper agents (spend-watch, video-digest, codex-builder, codex-reviewer), and a commander skill supporting herdr-core and Omni Loops",
+  "version": "0.18.0",
+  "description": "Subagent-Driven Development — delegate scoped work units to CLI agent harnesses (claude, codex, agy, grok, kimi, qwen, mistral) with task profiles, weighted-deficit quota routing, multimodal attachments, optional git worktree isolation, parallel ensemble reviews, native stateful sessions, Restate durable workflows, and metered decision models (gemini-decision-2, gpt-6-luna via decide); plus an sdd CLI, local video pipeline (yt-dlp, whisper, ffmpeg-frames, shazam), spend ledger, five helper agents (spend-watch, decision-judge, video-digest, codex-builder, codex-reviewer), and a commander skill",
   "author": {
     "name": "r"
   },
