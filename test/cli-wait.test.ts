@@ -119,6 +119,7 @@ function harness(fetch: (url: string, init: RequestInit) => Promise<Response>, c
     now: () => clock.t,
     chunkMs,
     chunkGraceMs: 5_000,
+    healthTimeoutMs: 5_000,
   };
   const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => errOut.push(s) };
   return {
@@ -348,6 +349,99 @@ describe("stalled daemon", () => {
     h.deps.chunkGraceMs = 20;
     expect(await h.run(["--json", "a"])).toBe(WAIT_EXIT_USAGE);
     expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "daemon_unavailable" });
+  });
+});
+
+describe("stalled health check", () => {
+  /** `/v1/health` never answers until aborted; counts any wait that slips through. */
+  function stalledHealth() {
+    let waits = 0;
+    let healthCalls = 0;
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      if (new URL(url).pathname !== "/v1/health") {
+        waits++;
+        return waitReply({ done: ["a"] });
+      }
+      healthCalls++;
+      const signal = init.signal;
+      return new Promise<Response>((_, reject) => {
+        if (!signal) return;
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    };
+    return { fetch, waits: () => waits, healthCalls: () => healthCalls };
+  }
+
+  test("regression: a stalled initial /v1/health with --timeout-ms exits 124 promptly", async () => {
+    const s = stalledHealth();
+    const h = harness(s.fetch);
+    h.deps.now = () => Date.now();
+    // The health cap is far beyond the deadline: only the deadline may bound it.
+    h.deps.healthTimeoutMs = 60_000;
+    const started = Date.now();
+    expect(await h.run(["--timeout-ms", "50", "--json", "a"])).toBe(WAIT_EXIT_TIMEOUT);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(s.healthCalls()).toBe(1);
+    expect(s.waits()).toBe(0);
+    expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "timeout", exitCode: 124, stillRunning: ["a"] });
+  });
+
+  test("without --timeout-ms a stalled /v1/health is bounded by the health cap and reported unavailable", async () => {
+    const s = stalledHealth();
+    const h = harness(s.fetch);
+    h.deps.healthTimeoutMs = 30;
+    const started = Date.now();
+    expect(await h.run(["--json", "a"])).toBe(WAIT_EXIT_USAGE);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(s.waits()).toBe(0);
+    expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "daemon_unavailable" });
+  });
+
+  test("a stalled restart check after an unknown id cannot outlive --timeout-ms", async () => {
+    let healthCalls = 0;
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      if (new URL(url).pathname === "/v1/health") {
+        healthCalls++;
+        if (healthCalls === 1) {
+          return Response.json({ ok: true, instanceId: "inst-1", apiVersion: "v1", version: "t", services: [], endpoints: [] });
+        }
+        const signal = init.signal;
+        return new Promise<Response>((_, reject) => {
+          if (!signal) return;
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return waitReply({ unknown: ["a"] });
+    };
+    const h = harness(fetch);
+    h.deps.now = () => Date.now();
+    h.deps.healthTimeoutMs = 60_000;
+    const started = Date.now();
+    expect(await h.run(["--timeout-ms", "80", "--json", "a"])).toBe(WAIT_EXIT_TIMEOUT);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(healthCalls).toBe(2);
+  });
+
+  test("with --timeout-ms a wait chunk's abort never extends past the deadline (no grace)", async () => {
+    let waits = 0;
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      if (new URL(url).pathname === "/v1/health") {
+        return Response.json({ ok: true, instanceId: "inst-1", apiVersion: "v1", version: "t", services: [], endpoints: [] });
+      }
+      waits++;
+      const signal = init.signal;
+      return new Promise<Response>((_, reject) => {
+        if (!signal) return;
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    };
+    const h = harness(fetch, { t: 0 }, 10_000);
+    h.deps.now = () => Date.now();
+    h.deps.chunkGraceMs = 60_000;
+    const started = Date.now();
+    expect(await h.run(["--timeout-ms", "60", "--json", "a"])).toBe(WAIT_EXIT_TIMEOUT);
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(waits).toBe(1);
   });
 });
 

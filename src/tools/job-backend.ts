@@ -383,6 +383,29 @@ export function buildDaemonDispatchRequest(
   return out;
 }
 
+/**
+ * A job id that cannot name a daemon job as a URL path segment. Such ids are
+ * unknown by construction, exactly as `JobStore` reports them, so they never
+ * reach the client (which throws a TypeError for them).
+ */
+export function isInvalidPathId(id: string): boolean {
+  return id.trim().length === 0 || id === "." || id === ".." || id.includes("/");
+}
+
+/** A 2xx dispatch reply that does not carry what a started job must report. */
+function invalidDispatchReply(res: DispatchResponse): string | undefined {
+  const fields: unknown = res;
+  if (typeof fields !== "object" || fields === null) return "reply is not an object";
+  if (!("jobId" in fields) || typeof fields.jobId !== "string" || fields.jobId.trim().length === 0) {
+    return "reply has no jobId";
+  }
+  if (!("adapter" in fields) || typeof fields.adapter !== "string" || fields.adapter.length === 0) {
+    return "reply has no adapter";
+  }
+  if (!("message" in fields) || typeof fields.message !== "string") return "reply has no message";
+  return undefined;
+}
+
 function dispatchSuccess(res: DispatchResponse): ToolResult {
   return ok(res.message, {
     jobId: res.jobId,
@@ -429,6 +452,10 @@ export class DaemonJobBackend implements DaemonJobPlane {
     let res: DispatchResponse;
     try {
       res = await this.#client.dispatch(request);
+      const invalid = invalidDispatchReply(res);
+      // The daemon accepted the request but did not say which job it started:
+      // the job may be running, so this is not a success and not a refusal.
+      if (invalid !== undefined) throw new TypeError(`invalid dispatch reply: ${invalid}`);
     } catch (e) {
       const http = httpFailure(e);
       if (http && http.status < 500) {
@@ -451,6 +478,7 @@ export class DaemonJobBackend implements DaemonJobPlane {
   }
 
   async get(jobId: string): Promise<Job | undefined> {
+    if (isInvalidPathId(jobId)) return undefined;
     try {
       return jobFromReport((await this.#client.getJob(jobId)).job);
     } catch (e) {
@@ -490,6 +518,7 @@ export class DaemonJobBackend implements DaemonJobPlane {
   }
 
   async cancel(jobId: string): Promise<boolean> {
+    if (isInvalidPathId(jobId)) return false;
     try {
       return (await this.#client.cancelJob(jobId)).cancelled;
     } catch (e) {

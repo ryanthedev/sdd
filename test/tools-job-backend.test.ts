@@ -14,10 +14,13 @@ import { createHttpApiHandler } from "../src/daemon/http-api.ts";
 import { clearCooldowns } from "../src/lib/cooldown.ts";
 import { createCancelTool } from "../src/tools/cancel.ts";
 import { createDispatchTool } from "../src/tools/dispatch.ts";
+import type { Job } from "../src/types.ts";
 import {
   buildDaemonDispatchRequest,
   DaemonJobBackend,
+  type JobBackend,
   jobBackendOf,
+  type JobWaitOutcome,
   LocalJobBackend,
   resolveJobPlane,
   withLocalJobBackend,
@@ -26,7 +29,7 @@ import { createListJobsTool } from "../src/tools/list-jobs.ts";
 import { createResultTool } from "../src/tools/result.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 import { createStatusTool } from "../src/tools/status.ts";
-import { createWaitTool } from "../src/tools/wait.ts";
+import { createWaitTool, HEARTBEAT_LOOKUP_CONCURRENCY } from "../src/tools/wait.ts";
 
 const BUN = process.execPath;
 const tmpDirs: string[] = [];
@@ -368,6 +371,52 @@ describe("DaemonJobBackend never falls back after sending", () => {
     expect(client.rt.jobStore.list()).toEqual([]);
   });
 
+  test("regression: a 202 {ok:true} without a jobId is dispatch_outcome_unknown, keeping the idempotency key", async () => {
+    const { client, calls } = failingPair(async () => Response.json({ ok: true, message: "started" }, { status: 202 }));
+    const r = await createDispatchTool(client.rt).handler({ adapter: "plain", prompt: "x" });
+    expect(r.isError).toBe(true);
+    expect(sc(r).code).toBe("dispatch_outcome_unknown");
+    expect(typeof sc(r).idempotencyKey).toBe("string");
+    expect(String(sc(r).idempotencyKey).length).toBeGreaterThan(0);
+    expect(sc(r).jobId).toBeUndefined();
+    expect(calls()).toBe(1);
+    expect(client.rt.jobStore.list()).toEqual([]);
+  });
+
+  test("a 2xx with an empty jobId or no adapter is also an unknown outcome", async () => {
+    for (const body of [
+      { ok: true, message: "m", jobId: "", adapter: "plain" },
+      { ok: true, message: "m", jobId: "   ", adapter: "plain" },
+      { ok: true, message: "m", jobId: 42, adapter: "plain" },
+      { ok: true, message: "m", jobId: "job-1" },
+    ]) {
+      const { client } = failingPair(async () => Response.json(body, { status: 202 }));
+      const r = await createDispatchTool(client.rt).handler({ adapter: "plain", prompt: "x" });
+      expect(sc(r).code).toBe("dispatch_outcome_unknown");
+      expect(typeof sc(r).idempotencyKey).toBe("string");
+    }
+  });
+
+  test("regression: invalid path ids are unknown_job / not cancelled, without an HTTP call", async () => {
+    const { client, calls } = failingPair(async () => {
+      throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+    });
+    const backend = jobBackendOf(client.rt);
+    const local = new LocalJobBackend(client.rt.jobStore);
+    for (const id of ["", "   ", ".", "..", "a/b", "/", "../x"]) {
+      expect(await backend.get(id)).toBeUndefined();
+      expect(await backend.cancel(id)).toBe(false);
+      // Same answers as the local plane.
+      expect(await local.get(id)).toBeUndefined();
+      expect(await local.cancel(id)).toBe(false);
+      const status = await createStatusTool(client.rt).handler({ jobId: id });
+      expect(sc(status).code).toBe("unknown_job");
+      const cancel = await createCancelTool(client.rt).handler({ jobId: id });
+      expect(cancel.structuredContent?.code).not.toBe("daemon_unavailable");
+    }
+    expect(calls()).toBe(0);
+  });
+
   test("read tools report daemon_unavailable instead of answering from the local store", async () => {
     const { client } = failingPair(async () => {
       throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
@@ -386,6 +435,89 @@ describe("DaemonJobBackend never falls back after sending", () => {
       expect(r.isError).toBe(true);
       expect(sc(r).code).toBe("daemon_unavailable");
     }
+  });
+});
+
+describe("wait progress heartbeat", () => {
+  /** A daemon-plane backend whose `get` lookups stay pending until released. */
+  function slowBackend(waitMs: number) {
+    const pending: (() => void)[] = [];
+    let active = 0;
+    let maxActive = 0;
+    let gets = 0;
+    const backend: JobBackend = {
+      plane: "daemon",
+      dispatch: async () => ({ content: [] }),
+      list: async () => [],
+      cancel: async () => false,
+      get: (id: string) => {
+        gets++;
+        active++;
+        maxActive = Math.max(maxActive, active);
+        return new Promise<Job | undefined>((resolve) => {
+          pending.push(() => {
+            active--;
+            resolve(undefined);
+            void id;
+          });
+        });
+      },
+      wait: (jobIds: string[]) =>
+        new Promise<JobWaitOutcome>((resolve) =>
+          setTimeout(() => resolve({ done: [], stillRunning: [...jobIds], unknown: [], results: [] }), waitMs),
+        ),
+    };
+    return {
+      backend,
+      release: () => {
+        for (const r of pending.splice(0)) r();
+      },
+      gets: () => gets,
+      maxActive: () => maxActive,
+    };
+  }
+
+  test("regression: heartbeats never overlap, lookups are bounded, and nothing is sent after wait settles", async () => {
+    const { rt } = newRuntime();
+    const slow = slowBackend(120);
+    rt.jobBackend = slow.backend;
+    const ids = Array.from({ length: 10 }, (_, i) => `job-${i}`);
+    const sent: unknown[] = [];
+    const r = await createWaitTool(rt, { heartbeatMs: 10 }).handler(
+      { jobIds: ids },
+      { _meta: { progressToken: "t" }, sendNotification: async (n) => sent.push(n) },
+    );
+    expect(r.isError).toBeUndefined();
+    // ~12 ticks fired while the first heartbeat's lookups were stuck: no new
+    // heartbeat started, and the one in flight issued at most the bound.
+    expect(slow.maxActive()).toBeLessThanOrEqual(HEARTBEAT_LOOKUP_CONCURRENCY);
+    expect(slow.gets()).toBe(HEARTBEAT_LOOKUP_CONCURRENCY);
+    // Let the stuck heartbeat finish after the wait settled: it must stay silent.
+    for (let i = 0; i < 5; i++) {
+      slow.release();
+      await new Promise((res) => setTimeout(res, 5));
+    }
+    await new Promise((res) => setTimeout(res, 30));
+    expect(sent).toEqual([]);
+  });
+
+  test("a heartbeat that completes before the wait settles still reports progress", async () => {
+    const { rt } = newRuntime();
+    const slow = slowBackend(150);
+    rt.jobBackend = slow.backend;
+    const sent: unknown[] = [];
+    const releaser = setInterval(slow.release, 5);
+    try {
+      await createWaitTool(rt, { heartbeatMs: 20 }).handler(
+        { jobIds: ["a", "b"] },
+        { _meta: { progressToken: "t" }, sendNotification: async (n) => sent.push(n) },
+      );
+    } finally {
+      clearInterval(releaser);
+    }
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent[0]).toMatchObject({ method: "notifications/progress", params: { progressToken: "t" } });
+    expect(slow.maxActive()).toBeLessThanOrEqual(2);
   });
 });
 

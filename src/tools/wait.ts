@@ -6,6 +6,7 @@
  * no follow-up `result` call.
  */
 import { z } from "zod";
+import type { Job } from "../types.ts";
 import type { Runtime } from "./runtime.ts";
 import { backendErrorResult, jobBackendOf, type JobWaitOutcome } from "./job-backend.ts";
 import { ok, type ToolExtra, type ToolModule } from "./shared.ts";
@@ -31,8 +32,33 @@ export const inputShape = {
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
 const SUMMARY_TEXT_MAX = 300;
+const HEARTBEAT_MS = 15_000;
+/** Max concurrent `get` lookups one heartbeat issues. */
+export const HEARTBEAT_LOOKUP_CONCURRENCY = 4;
 
-export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
+/** Count terminal jobs, with at most HEARTBEAT_LOOKUP_CONCURRENCY lookups in flight. */
+async function countTerminal(ids: readonly string[], get: (id: string) => Promise<Job | undefined>): Promise<number> {
+  let next = 0;
+  let terminal = 0;
+  const worker = async (): Promise<void> => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      if (id === undefined) return;
+      const job = await get(id);
+      if (job?.state !== "running") terminal++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(HEARTBEAT_LOOKUP_CONCURRENCY, ids.length) }, worker));
+  return terminal;
+}
+
+export interface WaitToolOptions {
+  /** Progress heartbeat period. Defaults to 15 s; tests shorten it. */
+  heartbeatMs?: number;
+}
+
+export function createWaitTool(rt: Runtime, opts: WaitToolOptions = {}): ToolModule<typeof inputShape> {
+  const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   return {
     name,
     title,
@@ -41,26 +67,37 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
     handler: async (args: Input, extra?: ToolExtra) => {
       const backend = jobBackendOf(rt);
       const token = extra?._meta?.progressToken;
+      const send = extra?.sendNotification;
+      // `settled` flips before the handler returns: a heartbeat whose lookups
+      // finish after that must not emit a progress notification.
+      let settled = false;
+      let inFlight = false;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
-      if (token !== undefined && extra?.sendNotification) {
+      if (token !== undefined && send) {
         let tick = 0;
         heartbeat = setInterval(() => {
           tick++;
+          // A slow backend (the daemon plane) must not pile heartbeats up.
+          if (inFlight || settled) return;
+          inFlight = true;
           const at = tick;
-          void Promise.all(args.jobIds.map((id) => backend.get(id)))
-            .then((jobs) => {
-              const doneCount = jobs.filter((job) => job?.state !== "running").length;
-              return extra.sendNotification?.({
+          void countTerminal(args.jobIds, (id) => backend.get(id))
+            .then(async (doneCount) => {
+              if (settled) return;
+              await send({
                 method: "notifications/progress",
                 params: {
                   progressToken: token,
                   progress: at,
-                  message: `wait: ${doneCount}/${args.jobIds.length} terminal (${at * 15}s)`,
+                  message: `wait: ${doneCount}/${args.jobIds.length} terminal (${Math.round((at * heartbeatMs) / 1000)}s)`,
                 },
               });
             })
-            .catch(() => {});
-        }, 15_000);
+            .catch(() => {})
+            .finally(() => {
+              inFlight = false;
+            });
+        }, heartbeatMs);
         heartbeat.unref?.();
       }
       let outcome: JobWaitOutcome;
@@ -69,6 +106,7 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
       } catch (e) {
         return backendErrorResult(e);
       } finally {
+        settled = true;
         if (heartbeat) clearInterval(heartbeat);
       }
       const { results, ...result } = outcome;

@@ -89,7 +89,7 @@ export interface ListJobsOptions {
 export interface SddHttpClient {
   eventsUrl(opts?: EventsUrlOptions): string;
   waitJobs(req: JobsWaitRequest, opts?: RequestOptions): Promise<JobWaitResponse>;
-  health(): Promise<HealthResponse>;
+  health(opts?: RequestOptions): Promise<HealthResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
   gate(req: GateRequest): Promise<GateResponse>;
@@ -191,7 +191,7 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
   }
 
   return {
-    health: () => request("GET", "health"),
+    health: opts => request("GET", "health", undefined, opts),
     adapters: () => request("GET", "adapters"),
     profiles: () => request("GET", "profiles"),
     gate: req => request("POST", "gate", req),

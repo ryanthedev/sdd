@@ -31,6 +31,7 @@ export const WAIT_EXIT_TIMEOUT = 124;
 const MAX_CHUNK_MS = 600_000;
 const DEFAULT_CHUNK_MS = 60_000;
 const DEFAULT_CHUNK_GRACE_MS = 5_000;
+const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
 const SUMMARY_TEXT_MAX = 300;
 
 export interface WaitIo {
@@ -52,6 +53,12 @@ export interface WaitCliDeps {
    * overall deadline by the client's 11-minute transport limit.
    */
   chunkGraceMs: number;
+  /**
+   * Cap on one `GET /v1/health` (the initial read and every restart check).
+   * With `--timeout-ms` it is further capped by the time left before the
+   * overall deadline.
+   */
+  healthTimeoutMs: number;
 }
 
 export const DEFAULT_WAIT_CLI_DEPS: WaitCliDeps = {
@@ -64,6 +71,7 @@ export const DEFAULT_WAIT_CLI_DEPS: WaitCliDeps = {
   now: () => Date.now(),
   chunkMs: DEFAULT_CHUNK_MS,
   chunkGraceMs: DEFAULT_CHUNK_GRACE_MS,
+  healthTimeoutMs: DEFAULT_HEALTH_TIMEOUT_MS,
 };
 
 type Outcome = "done" | "failed" | "timeout" | "unknown_job" | "daemon_unavailable" | "daemon_restarted" | "invalid_request";
@@ -174,58 +182,77 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
     return code;
   };
 
+  // The overall deadline starts before the first request, so no request —
+  // the initial health read included — can hold the CLI past --timeout-ms.
+  const deadline = args.timeoutMs !== undefined ? deps.now() + args.timeoutMs : undefined;
+  const remainingMs = (): number | undefined => (deadline === undefined ? undefined : deadline - deps.now());
+  const pastDeadline = (): boolean => deadline !== undefined && deps.now() >= deadline;
+  /** Abort budget for one request: `cap`, strictly bounded by the time left before the deadline. */
+  const requestBudget = (cap: number): number => {
+    const left = remainingMs();
+    return Math.max(1, left === undefined ? cap : Math.min(cap, left));
+  };
+  const healthCap = Math.max(1, Math.trunc(deps.healthTimeoutMs));
+  const health = () => client.health({ signal: AbortSignal.timeout(requestBudget(healthCap)) });
+  const timedOut = (detail: string): number =>
+    finish("timeout", WAIT_EXIT_TIMEOUT, `timed out after ${args.timeoutMs}ms (${detail})`);
+
   /** Re-read health after a surprise: a changed instanceId means the daemon restarted. */
-  const restartCheck = async (): Promise<{ outcome: Outcome; message: string } | undefined> => {
+  const restartCheck = async (): Promise<{ outcome: Outcome; code: number; message: string } | undefined> => {
     try {
-      const health = await client.health();
-      if (health.instanceId !== instanceId) {
+      const h = await health();
+      if (h.instanceId !== instanceId) {
         return {
           outcome: "daemon_restarted",
-          message: `sdd daemon restarted (instance ${instanceId} → ${health.instanceId}); its in-memory jobs are gone`,
+          code: WAIT_EXIT_USAGE,
+          message: `sdd daemon restarted (instance ${instanceId} → ${h.instanceId}); its in-memory jobs are gone`,
         };
       }
       return undefined;
     } catch (e) {
-      return { outcome: "daemon_unavailable", message: `sdd daemon unavailable: ${messageOf(e)}` };
+      if (pastDeadline()) {
+        return {
+          outcome: "timeout",
+          code: WAIT_EXIT_TIMEOUT,
+          message: `timed out after ${args.timeoutMs}ms (the daemon did not answer the health check: ${messageOf(e)})`,
+        };
+      }
+      return { outcome: "daemon_unavailable", code: WAIT_EXIT_USAGE, message: `sdd daemon unavailable: ${messageOf(e)}` };
     }
   };
 
   try {
-    instanceId = (await client.health()).instanceId;
+    instanceId = (await health()).instanceId;
   } catch (e) {
+    if (pastDeadline()) return timedOut(`the daemon did not answer the health check: ${messageOf(e)}`);
     return finish("daemon_unavailable", WAIT_EXIT_USAGE, `sdd daemon unavailable: ${messageOf(e)}`);
   }
 
-  const deadline = args.timeoutMs !== undefined ? deps.now() + args.timeoutMs : undefined;
   for (;;) {
-    const remaining = deadline === undefined ? chunkMs : deadline - deps.now();
-    const timeoutMs = Math.min(Math.max(remaining, 1), chunkMs);
+    const timeoutMs = requestBudget(chunkMs);
+    // Without a deadline a chunk may overrun its own timeout by the grace; with
+    // one, the abort never lands past the overall deadline.
+    const abortMs = requestBudget(timeoutMs + Math.max(0, deps.chunkGraceMs));
     let res: JobWaitResponse;
     try {
       res = await client.waitJobs(
         { jobIds: args.jobIds, mode: args.mode, timeoutMs },
-        { signal: AbortSignal.timeout(timeoutMs + Math.max(0, deps.chunkGraceMs)) },
+        { signal: AbortSignal.timeout(abortMs) },
       );
     } catch (e) {
-      if (deadline !== undefined && deps.now() >= deadline) {
-        return finish(
-          "timeout",
-          WAIT_EXIT_TIMEOUT,
-          `timed out after ${args.timeoutMs}ms (the daemon did not answer the last wait: ${messageOf(e)})`,
-        );
-      }
+      if (pastDeadline()) return timedOut(`the daemon did not answer the last wait: ${messageOf(e)}`);
       const refused = clientRefusal(e);
       if (refused) {
         return finish("invalid_request", WAIT_EXIT_USAGE, `daemon refused the wait (HTTP ${refused.status} ${refused.code}): ${messageOf(e)}`);
       }
       const surprise = await restartCheck();
-      if (surprise) return finish(surprise.outcome, WAIT_EXIT_USAGE, surprise.message);
+      if (surprise) return finish(surprise.outcome, surprise.code, surprise.message);
       return finish("daemon_unavailable", WAIT_EXIT_USAGE, `wait request failed: ${messageOf(e)}`);
     }
     last = res;
     if (res.unknown.length > 0) {
       const surprise = await restartCheck();
-      if (surprise) return finish(surprise.outcome, WAIT_EXIT_USAGE, surprise.message);
+      if (surprise) return finish(surprise.outcome, surprise.code, surprise.message);
       return finish("unknown_job", WAIT_EXIT_USAGE, `unknown job id(s): ${res.unknown.join(", ")}`);
     }
     const complete = args.mode === "any" ? res.done.length > 0 : res.stillRunning.length === 0;
@@ -233,7 +260,7 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
       const failed = res.results.some((r) => r.status !== "done");
       return failed ? finish("failed", WAIT_EXIT_FAILED) : finish("done", WAIT_EXIT_DONE);
     }
-    if (deadline !== undefined && deps.now() >= deadline) {
+    if (pastDeadline()) {
       return finish(
         "timeout",
         WAIT_EXIT_TIMEOUT,
