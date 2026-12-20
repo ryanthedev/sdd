@@ -14,11 +14,13 @@ import * as daemon from "../src/daemon/index.ts";
 import {
   bootstrapQuotaPolling,
   createWorkerFetch,
+  describeApiReach,
   isLoopbackAddress,
   registerDeployment,
   startWorker,
   type RequestPeer,
 } from "../src/daemon/worker.ts";
+import { REMOTE_CLIENT_REFUSED_ERROR } from "../src/daemon/http-api.ts";
 import type { DecisionProvider } from "../src/decisions/types.ts";
 import { clearCooldowns } from "../src/lib/cooldown.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
@@ -377,10 +379,13 @@ describe("worker /v1 HTTP API loopback-only guard", () => {
       ]) {
         const res = await handler(req, peer);
         expect(res.status).toBe(403);
+        expect(res.headers.get("content-type")).toBe("application/json; charset=utf-8");
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
         expect(await res.json()).toEqual({
           ok: false,
           code: "forbidden_remote_client",
-          error: "the sdd /v1 HTTP API is unauthenticated and only answers loopback clients",
+          error: REMOTE_CLIENT_REFUSED_ERROR,
         });
       }
       const hz = await handler(new Request("http://w/healthz"), peer);
@@ -401,6 +406,14 @@ describe("worker /v1 HTTP API loopback-only guard", () => {
     expect(res.status).not.toBe(403);
     expect(res.headers.get("x-restate-server")).toContain("restate-sdk");
     expect(await res.text()).not.toContain("forbidden_remote_client");
+  });
+
+  test("describeApiReach reports where /v1 is reachable for each bind", () => {
+    expect(describeApiReach("127.0.0.1", 9080)).toBe("HTTP API http://127.0.0.1:9080/v1/ (loopback clients only)");
+    expect(describeApiReach("localhost", 9080)).toContain("(loopback clients only)");
+    expect(describeApiReach("0.0.0.0", 9080)).toContain("http://127.0.0.1:9080/v1/");
+    expect(describeApiReach("0.0.0.0", 9080)).toContain("403 forbidden_remote_client");
+    expect(describeApiReach("192.168.1.5", 9080)).toStartWith("HTTP API unreachable");
   });
 
   test("a worker bound to 0.0.0.0 keeps that bind and still serves loopback /v1 clients", async () => {

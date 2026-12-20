@@ -33,7 +33,7 @@ import { createRuntime } from "../tools/runtime.ts";
 import { DAEMON_SERVICE_NAMES, createDaemonClient, defaultDaemonConfig, hostUrl, trimBase } from "./client.ts";
 import { createRuntimeExecutor, type DaemonExecutor } from "./executor.ts";
 import { createHarnessService, type HarnessServiceOptions } from "./harness-service.ts";
-import { createHttpApiHandler, HTTP_API_PREFIX, type HttpApiDeps, type HttpApiErrorBody } from "./http-api.ts";
+import { createHttpApiHandler, HTTP_API_PREFIX, remoteClientRefused, type HttpApiDeps } from "./http-api.ts";
 import { createQuotaPoolObject } from "./quota-pool.ts";
 import { createRunWorkflow, type RunWorkflowOptions } from "./run-workflow.ts";
 import { createSessionObject } from "./session.ts";
@@ -86,11 +86,15 @@ export function isLoopbackAddress(address: string): boolean {
   return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
 }
 
-const REMOTE_API_REFUSED: HttpApiErrorBody = {
-  ok: false,
-  code: "forbidden_remote_client",
-  error: "the sdd /v1 HTTP API is unauthenticated and only answers loopback clients",
-};
+/** Where the loopback-only `/v1` API is reachable for a given worker bind (startup log line). */
+export function describeApiReach(hostname: string, port: number): string {
+  const h = hostname.trim().toLowerCase();
+  if (isLoopbackAddress(h) || h === "localhost") return `HTTP API ${hostUrl(hostname, port)}/v1/ (loopback clients only)`;
+  if (h === "0.0.0.0" || h === "::" || h === "[::]") {
+    return `HTTP API ${hostUrl("127.0.0.1", port)}/v1/ (loopback clients only; non-loopback peers on ${hostname} get 403 forbidden_remote_client)`;
+  }
+  return `HTTP API unreachable: worker bound to non-loopback ${hostname}, and /v1/* answers loopback peers only (every request gets 403 forbidden_remote_client)`;
+}
 
 function isApiPath(request: Request): boolean {
   try {
@@ -119,7 +123,7 @@ export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerF
       // Fail closed: an unknown peer (no socket address) is treated as remote.
       const address = peer.requestIP(request)?.address;
       if (address === undefined || !isLoopbackAddress(address)) {
-        return Response.json(REMOTE_API_REFUSED, { status: 403, headers: { "cache-control": "no-store" } });
+        return remoteClientRefused();
       }
       const apiResponse = await httpApi.handle(request);
       if (apiResponse !== null) return apiResponse;
@@ -260,10 +264,8 @@ async function main(): Promise<void> {
   });
   const exec = createRuntimeExecutor(runtime);
   const worker = await startWorker({ exec, config: cfg, api: { runtime, daemon: createDaemonClient(cfg.ingressUrl) } });
-  log(`sdd daemon worker listening on ${worker.url} (services: ${DAEMON_SERVICE_NAMES.join(", ")}; HTTP API ${worker.url}/v1/)`);
-  if (!isLoopbackAddress(worker.hostname)) {
-    log(`worker bound to non-loopback ${worker.hostname}: the /v1 HTTP API still answers loopback clients only (403 otherwise)`);
-  }
+  log(`sdd daemon worker listening on ${worker.url} (services: ${DAEMON_SERVICE_NAMES.join(", ")})`);
+  log(describeApiReach(worker.hostname, worker.port));
 
   let shuttingDown = false;
   const shutdown = (reason: string, exitCode = 0): void => {

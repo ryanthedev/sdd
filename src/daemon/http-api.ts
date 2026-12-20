@@ -393,6 +393,17 @@ function fail(
   return json(status, body, opts.headers);
 }
 
+/** Error text of the 403 `forbidden_remote_client` refusal. */
+export const REMOTE_CLIENT_REFUSED_ERROR = "the sdd /v1 HTTP API is unauthenticated and only answers loopback clients";
+
+/**
+ * The 403 a host (the daemon worker) answers a non-loopback `/v1/*` request
+ * with, in the API's standard error shape and headers.
+ */
+export function remoteClientRefused(): Response {
+  return fail(403, "forbidden_remote_client", REMOTE_CLIENT_REFUSED_ERROR);
+}
+
 /** Thrown inside route handlers to short-circuit with a specific HTTP error. */
 class HttpError extends Error {
   readonly status: number;

@@ -298,6 +298,8 @@ Addresses can be overridden through the environment, and nothing widens the host
 | `SDD_RESTATE_URL` | `http://127.0.0.1:8080` (ingress) |
 | `SDD_RESTATE_ADMIN_URL` | `http://127.0.0.1:9070` (admin) |
 
+The worker also serves the local `/v1/*` HTTP/JSON API (`src/daemon/http-api.ts`) on the same port. That API is unauthenticated, so it answers **loopback peers only** (`127.0.0.0/8`, `::1`, IPv4-mapped loopback), whatever `SDD_DAEMON_HOST` says. Any other peer, or one whose address is unknown, gets `403` with code `forbidden_remote_client`. `/healthz`, `/discover` and the Restate service routes keep the configured bind. If the worker binds a specific non-loopback address, `/v1` cannot be reached at all; with `0.0.0.0` it is reachable at `http://127.0.0.1:<port>/v1/`.
+
 ### Stateful sessions (`session` tool and CLI)
 
 A session is a multi-turn conversation with one harness. The first `turn` routes (by `adapter`, or `profile` with `adapter` omitted or `"auto"`) and pins the winning harness and `cwd`; later turns resume that harness's own vendor session, so the model keeps its context. A later turn with a different `cwd` is refused.
