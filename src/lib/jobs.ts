@@ -1081,7 +1081,8 @@ function mkdtempLogDir(): string {
   return mkdtempSync(join(tmpdir(), "sdd-jobs-"));
 }
 
-function parseDepth(raw: string | undefined): number {
+/** Parse an `SDD_DEPTH` value: a positive integer, anything else is depth 0. */
+export function parseDepth(raw: string | undefined): number {
   if (!raw) return 0;
   const n = Number.parseInt(raw, 10);
   return Number.isFinite(n) && n > 0 ? n : 0;

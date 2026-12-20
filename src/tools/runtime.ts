@@ -17,6 +17,7 @@ import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "..
 import type { Adapter } from "../adapters/types.ts";
 import { JobStore, type JobStoreOptions } from "../lib/jobs.ts";
 import type { DaemonAccess } from "./daemon-access.ts";
+import { LocalJobBackend, type JobBackend } from "./job-backend.ts";
 
 /** `src/adapters` resolved relative to this module — the production adapters dir. */
 const DEFAULT_ADAPTERS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "adapters");
@@ -39,6 +40,12 @@ export interface Runtime {
   routeHistoryPath?: string;
   /** Durable-daemon access for the session/workflow tools. Undefined = the env-resolved default (`defaultDaemonAccess`). */
   daemon?: DaemonAccess;
+  /**
+   * Where the job tools (dispatch/status/result/wait/cancel/list_jobs) run jobs. `createRuntime` always
+   * sets the in-process `LocalJobBackend` over `jobStore`; only `register.ts` swaps in the daemon plane
+   * (`SDD_JOB_PLANE=daemon`). Undefined (a hand-built Runtime) = local.
+   */
+  jobBackend?: JobBackend;
 }
 
 export interface RuntimeOptions {
@@ -57,8 +64,10 @@ export interface RuntimeOptions {
 }
 
 export function createRuntime(opts: RuntimeOptions = {}): Runtime {
+  const jobStore = new JobStore(opts.jobStoreOptions);
   return {
-    jobStore: new JobStore(opts.jobStoreOptions),
+    jobStore,
+    jobBackend: new LocalJobBackend(jobStore),
     adaptersDir: opts.adaptersDir ?? DEFAULT_ADAPTERS_DIR,
     ledgerPath: opts.ledgerPath,
     budgetPath: opts.budgetPath,

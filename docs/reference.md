@@ -360,6 +360,14 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 - **Deadline.** `timeoutMs` (default 11 min) is the transport deadline, separate from server-side waits. Ids are path-encoded; `.`, `..` and blank ids are refused.
 - **`fetch`** can be injected for tests.
 
+#### Daemon job plane (`SDD_JOB_PLANE=daemon`)
+
+By default the MCP server runs jobs in its own in-process `JobStore` (`LocalJobBackend`). Setting `SDD_JOB_PLANE=daemon` explicitly makes `src/register.ts` route the six job tools (`dispatch`, `status`, `result`, `wait`, `cancel`, `list_jobs`) through `DaemonJobBackend` (`src/tools/job-backend.ts`), which forwards them to the running daemon's `/v1` API. Tool schemas are unchanged. Nothing probes for a daemon, and any other value refuses to start.
+
+- **Dispatch request.** The dispatch `cwd` is resolved to an absolute path against the MCP server's cwd, and relative `outputPath`, `outputDir`, `cookies`, `addDir`, `images`, `audio` and `video` are made absolute against it. Paths the barricade would refuse are sent unchanged so the daemon refuses them too. With `isolation: "worktree"`, relative paths are left for the daemon to resolve against the worktree. The request also carries `callerDepth` (from `SDD_DEPTH`) and a fresh per-call `idempotencyKey`.
+- **No fallback.** Once a dispatch request is sent, it is never retried or run locally. A refused connection returns `daemon_unavailable` (no job started). An ambiguous failure (dropped connection, 5xx, invalid reply) returns `dispatch_outcome_unknown` with the `idempotencyKey`. Read tools return `daemon_unavailable` rather than answering from the local store.
+- **No recursion.** The daemon's `/v1` handlers always use the local plane (`withLocalJobBackend`), whatever runtime they are given.
+
 ### Stateful sessions (`session` tool and CLI)
 
 A session is a multi-turn conversation with one harness. The first `turn` routes (by `adapter`, or `profile` with `adapter` omitted or `"auto"`) and pins the winning harness and `cwd`; later turns resume that harness's own vendor session, so the model keeps its context. A later turn with a different `cwd` is refused.
@@ -443,12 +451,15 @@ bun run sdd daemon start          # or: daemon stop | status | install | uninsta
 bun run sdd session turn <sessionId> "<prompt>" --profile review --on-quota wait
 bun run sdd workflow status <runId>
 bun run sdd signal <runId> <signalName> '{"ok":true}'
+bun run sdd wait --timeout-ms 600000 <jobId> [<jobId>...]
 bun run sdd decide --dry-run request.json   # then: sdd decide [--provider auto|gemini|openai] request.json results.json
 ```
 
 The daemon, session, workflow, and signal commands are covered in [Durable daemon (Restate)](#durable-daemon-restate).
 
 `sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]` runs one decision batch in-process (same engine, budget, and ledger as the `decide` tool; see [Decision providers](#decision-providers-decide)). The request file and any local media must sit inside the cwd. Results default to `decisions-<jobId>.json`. stdout is the results path, or the full outcome with `--json`. It exits `0` when done, `1` when the batch failed, was refused by the budget, stopped, or timed out, and `2` on a usage error (nothing called). Exit codes are detailed in [`docs/usage-contract.md`](usage-contract.md#3a-sdd-decide-command).
+
+`sdd wait [--any] [--timeout-ms N] [--json] [--url <url>] <jobId...>` blocks on daemon jobs through `POST /v1/jobs/wait`. It repeats bounded server waits until the jobs finish (all, or one with `--any`) or the overall `--timeout-ms` passes; without `--timeout-ms` it waits until they finish. It reads the daemon `instanceId` from `/v1/health` first and checks it again before treating an unknown id or a failed request, so a restarted daemon is reported as `daemon_restarted`. Exit codes: `0` all returned jobs done, `1` at least one failed, `2` usage error, unknown job id, or daemon unavailable or restarted, `124` overall timeout with jobs still running.
 
 Profile and routing flags on `sdd gate` and `sdd route`:
 

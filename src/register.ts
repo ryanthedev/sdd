@@ -32,6 +32,7 @@ import { createListModelsTool } from "./tools/list-models.ts";
 import { createPreflightTool } from "./tools/preflight.ts";
 import { createResultTool } from "./tools/result.ts";
 import { governorDir } from "./lib/governor.ts";
+import { DaemonJobBackend, resolveJobPlane } from "./tools/job-backend.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
 import { friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
 import { createSessionTool } from "./tools/session.ts";
@@ -140,6 +141,13 @@ export async function startServer(): Promise<void> {
       cooldownPath,
     },
   });
+  // Job plane opt-in: only an explicit SDD_JOB_PLANE=daemon forwards the job tools to the
+  // daemon's /v1 API. Nothing probes for a daemon; an unknown value refuses to start.
+  const plane = resolveJobPlane(process.env.SDD_JOB_PLANE);
+  if (plane === "daemon") {
+    const { createSddHttpClient } = await import("./daemon/http-client.ts");
+    runtime.jobBackend = new DaemonJobBackend(createSddHttpClient());
+  }
   const tools = buildTools(runtime);
 
   for (const tool of tools) {
@@ -160,7 +168,7 @@ export async function startServer(): Promise<void> {
   const transport = new StdioServerTransport();
   installShutdownHandlers(server, runtime, transport);
   await server.connect(transport);
-  log(`sdd ${version} connected (${tools.length} tools)`);
+  log(`sdd ${version} connected (${tools.length} tools) [job plane: ${plane}]`);
 }
 
 /** Hard ceiling for shutdown reaping before forcing process exit. */

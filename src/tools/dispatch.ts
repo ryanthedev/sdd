@@ -21,6 +21,7 @@ import {
   type TaskProfile,
 } from "../lib/task-profiles.ts";
 import { runGate } from "./gate.ts";
+import { jobBackendOf } from "./job-backend.ts";
 import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
 
@@ -210,7 +211,8 @@ export const inputShape = {
     ),
 };
 
-type Input = z.output<z.ZodObject<typeof inputShape>>;
+export type DispatchInput = z.output<z.ZodObject<typeof inputShape>>;
+type Input = DispatchInput;
 
 type MediaModality = "image" | "audio" | "video";
 
@@ -259,6 +261,11 @@ export function createDispatchTool(
     description,
     inputShape,
     handler: async (args: Input) => {
+      const backend = jobBackendOf(rt);
+      // Daemon plane: the daemon runs this same handler (routing, gate, route-history
+      // commit) against its own JobStore. Hand the raw args over before any local
+      // routing so nothing is gated or committed twice.
+      if (backend.plane === "daemon") return backend.dispatch(args, { callerDepth, idempotencyKey });
       const wantedModalities = requestedModalities(args);
       const refuseModality = (unit: WorkUnit, missing: readonly MediaModality[]) => {
         const supporting = supportingTargets(listAdapters(rt), wantedModalities);
@@ -477,7 +484,7 @@ export function createDispatchTool(
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 
       try {
-        const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
+        const jobId = backend.spawn(unit, args.prompt, opts);
         // Route-history commit only after a successful spawn of an auto-routed target.
         if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";

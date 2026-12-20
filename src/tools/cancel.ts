@@ -5,6 +5,7 @@
  */
 import { z } from "zod";
 import type { Runtime } from "./runtime.ts";
+import { backendErrorResult, jobBackendOf } from "./job-backend.ts";
 import { ok, type ToolModule } from "./shared.ts";
 
 export const name = "cancel";
@@ -26,7 +27,12 @@ export function createCancelTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      const cancelled = await rt.jobStore.cancel(args.jobId);
+      let cancelled: boolean;
+      try {
+        cancelled = await jobBackendOf(rt).cancel(args.jobId);
+      } catch (e) {
+        return backendErrorResult(e);
+      }
       return ok(cancelled ? `job ${args.jobId} cancelled` : `job ${args.jobId} not cancelled (unknown or already terminal)`, {
         jobId: args.jobId,
         cancelled,

@@ -43,6 +43,7 @@ import { createDecideTool, inputShape as decideInputShape, type DecideToolDeps }
 import { createDispatchTool, inputShape as dispatchInputShape } from "../tools/dispatch.ts";
 import { createEnsembleTool, inputShape as ensembleInputShape } from "../tools/ensemble.ts";
 import { inputShape as gateInputShape, runGate } from "../tools/gate.ts";
+import { withLocalJobBackend } from "../tools/job-backend.ts";
 import { createListJobsTool } from "../tools/list-jobs.ts";
 import { listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { ToolResult } from "../tools/shared.ts";
@@ -803,7 +804,9 @@ function createEventsRoute({ runtime: { jobStore }, maxSseSubscribers = 32, sseK
 }
 
 export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
-  const rt = deps.runtime;
+  // Every route executes on the daemon's own JobStore, whatever job plane the
+  // injected runtime carries: an HTTP request is never forwarded to HTTP again.
+  const rt = withLocalJobBackend(deps.runtime);
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new RangeError(`maxBodyBytes must be a positive integer, got ${maxBodyBytes}`);

@@ -76,16 +76,26 @@ export interface EventsUrlOptions {
   instanceId?: string;
 }
 
+export interface RequestOptions {
+  /** Aborts the HTTP request (in addition to the client's transport deadline). */
+  signal?: AbortSignal;
+}
+
+export interface ListJobsOptions {
+  /** Server-side lifecycle filter (`GET /v1/jobs?state=`). */
+  state?: "running" | "done" | "failed";
+}
+
 export interface SddHttpClient {
   eventsUrl(opts?: EventsUrlOptions): string;
-  waitJobs(req: JobsWaitRequest): Promise<JobWaitResponse>;
+  waitJobs(req: JobsWaitRequest, opts?: RequestOptions): Promise<JobWaitResponse>;
   health(): Promise<HealthResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
   gate(req: GateRequest): Promise<GateResponse>;
   decide(req: DecideRequest): Promise<DecideResponse>;
   dispatch(req: DispatchRequest): Promise<DispatchResponse>;
-  listJobs(): Promise<JobsResponse>;
+  listJobs(opts?: ListJobsOptions): Promise<JobsResponse>;
   getJob(id: string): Promise<JobResponse>;
   waitJob(id: string, opts?: JobWaitRequest): Promise<JobWaitResponse>;
   cancelJob(id: string): Promise<JobCancelResponse>;
@@ -163,11 +173,12 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     throw new RangeError("timeoutMs must be an integer between 1 and 2147483647");
   }
 
-  async function request<T>(method: HttpMethod, path: string, body?: object): Promise<T> {
+  async function request<T>(method: HttpMethod, path: string, body?: object, opts: RequestOptions = {}): Promise<T> {
+    const deadline = AbortSignal.timeout(timeoutMs);
     const response = await send(`${origin}/v1/${path}`, {
       method,
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: opts.signal === undefined ? deadline : AbortSignal.any([deadline, opts.signal]),
       ...(body === undefined ? {} : {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -193,8 +204,8 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
       if (instanceId !== undefined) url.searchParams.set("instanceId", instanceId);
       return url.href;
     },
-    waitJobs: req => request("POST", "jobs/wait", req),
-    listJobs: () => request("GET", "jobs"),
+    waitJobs: (req, opts) => request("POST", "jobs/wait", req, opts),
+    listJobs: ({ state } = {}) => request("GET", state === undefined ? "jobs" : `jobs?state=${encodeURIComponent(state)}`),
     getJob: async id => request("GET", `jobs/${segment(id)}`),
     waitJob: async (id, opts = {}) => request("POST", `jobs/${segment(id)}/wait`, opts),
     cancelJob: async id => request("POST", `jobs/${segment(id)}/cancel`, {}),

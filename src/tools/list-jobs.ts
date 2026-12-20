@@ -5,6 +5,7 @@
  */
 import { z } from "zod";
 import type { Runtime } from "./runtime.ts";
+import { backendErrorResult, jobBackendOf, type JobListRow } from "./job-backend.ts";
 import { ok, type ToolModule } from "./shared.ts";
 
 export const name = "list_jobs";
@@ -29,21 +30,12 @@ export function createListJobsTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      const jobs = rt.jobStore.list(args.state);
-      const now = Date.now();
-      const rows = jobs.map((j) => ({
-        jobId: j.id,
-        adapter: j.adapter,
-        kind: j.kind,
-        state: j.state,
-        cwd: j.cwd,
-        logPath: j.logPath,
-        createdAt: j.createdAt,
-        durationMs: Math.max(0, (j.finishedAt ?? now) - j.createdAt),
-        ...(j.exitCode !== undefined ? { exitCode: j.exitCode } : {}),
-        ...(j.result?.errorCode ? { errorCode: j.result.errorCode } : {}),
-        ...(j.result?.summary ? { summary: j.result.summary.replace(/\s+/g, " ").slice(0, 200) } : {}),
-      }));
+      let rows: JobListRow[];
+      try {
+        rows = await jobBackendOf(rt).list(args.state);
+      } catch (e) {
+        return backendErrorResult(e);
+      }
       if (rows.length === 0) {
         return ok(args.state ? `no ${args.state} jobs` : "no tracked jobs", { jobs: rows });
       }

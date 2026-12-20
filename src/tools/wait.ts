@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import type { Runtime } from "./runtime.ts";
+import { backendErrorResult, jobBackendOf, type JobWaitOutcome } from "./job-backend.ts";
 import { ok, type ToolExtra, type ToolModule } from "./shared.ts";
 
 export const name = "wait";
@@ -38,48 +39,39 @@ export function createWaitTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input, extra?: ToolExtra) => {
+      const backend = jobBackendOf(rt);
       const token = extra?._meta?.progressToken;
       let heartbeat: ReturnType<typeof setInterval> | undefined;
       if (token !== undefined && extra?.sendNotification) {
         let tick = 0;
         heartbeat = setInterval(() => {
           tick++;
-          const doneCount = args.jobIds.filter((id) => rt.jobStore.get(id)?.state !== "running").length;
-          void extra
-            .sendNotification?.({
-              method: "notifications/progress",
-              params: {
-                progressToken: token,
-                progress: tick,
-                message: `wait: ${doneCount}/${args.jobIds.length} terminal (${tick * 15}s)`,
-              },
+          const at = tick;
+          void Promise.all(args.jobIds.map((id) => backend.get(id)))
+            .then((jobs) => {
+              const doneCount = jobs.filter((job) => job?.state !== "running").length;
+              return extra.sendNotification?.({
+                method: "notifications/progress",
+                params: {
+                  progressToken: token,
+                  progress: at,
+                  message: `wait: ${doneCount}/${args.jobIds.length} terminal (${at * 15}s)`,
+                },
+              });
             })
-            ?.catch(() => {});
+            .catch(() => {});
         }, 15_000);
         heartbeat.unref?.();
       }
-      let result: Awaited<ReturnType<typeof rt.jobStore.wait>>;
+      let outcome: JobWaitOutcome;
       try {
-        result = await rt.jobStore.wait(args.jobIds, args.timeoutMs, args.mode ?? "all", extra?.signal);
+        outcome = await backend.wait(args.jobIds, args.timeoutMs, args.mode ?? "all", extra?.signal);
+      } catch (e) {
+        return backendErrorResult(e);
       } finally {
         if (heartbeat) clearInterval(heartbeat);
       }
-      const results = result.done.flatMap((jobId) => {
-        const job = rt.jobStore.get(jobId);
-        if (!job) return [];
-        return [
-          {
-            jobId,
-            adapter: job.adapter,
-            kind: job.kind,
-            status: job.result?.status ?? job.state,
-            summary: job.result?.summary ?? "",
-            artifacts: job.result?.artifacts ?? [],
-            logPath: job.logPath,
-            ...(job.result?.errorCode ? { errorCode: job.result.errorCode } : {}),
-          },
-        ];
-      });
+      const { results, ...result } = outcome;
       const head = `done: ${result.done.length}, stillRunning: ${result.stillRunning.length}, unknown: ${result.unknown.length}`;
       const lines = results.map(
         (r) => `- ${r.jobId} [${r.adapter}/${r.kind}] ${r.status}: ${r.summary.replace(/\s+/g, " ").slice(0, SUMMARY_TEXT_MAX)}`,

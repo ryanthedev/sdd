@@ -6,7 +6,9 @@
  * job returns running status, not a partial artifact").
  */
 import { z } from "zod";
+import type { Job } from "../types.ts";
 import type { Runtime } from "./runtime.ts";
+import { backendErrorResult, jobBackendOf } from "./job-backend.ts";
 import { err, ok, type ToolModule } from "./shared.ts";
 
 export const name = "result";
@@ -29,7 +31,12 @@ export function createResultTool(rt: Runtime): ToolModule<typeof inputShape> {
     description,
     inputShape,
     handler: async (args: Input) => {
-      const job = rt.jobStore.get(args.jobId);
+      let job: Job | undefined;
+      try {
+        job = await jobBackendOf(rt).get(args.jobId);
+      } catch (e) {
+        return backendErrorResult(e);
+      }
       if (!job) {
         return err(`unknown job id "${args.jobId}"`, { code: "unknown_job" });
       }

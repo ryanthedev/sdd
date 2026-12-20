@@ -16,6 +16,7 @@
  *   sdd session close <sessionId> [--json]
  *   sdd workflow status <runId> [--json]
  *   sdd signal <runId> <signalName> [jsonPayload] [--json]
+ *   sdd wait [--any] [--timeout-ms N] [--json] [--url <url>] <jobId...>
  */
 import { resolve } from "node:path";
 import {
@@ -74,6 +75,7 @@ import { createRuntime } from "../tools/runtime.ts";
 import { createUsageTool } from "../tools/usage.ts";
 
 import { runDecide, DECIDE_ARGS } from "./decide.ts";
+import { runWait, WAIT_ARGS, type WaitCliDeps } from "./wait.ts";
 
 const HELP = `Usage: sdd <command> [args]
 
@@ -102,6 +104,8 @@ Commands:
                                Show durable RunWorkflow status from the running sdd daemon
   signal <runId> <signalName> [jsonPayload] [--json]
                                Send a signal to a waiting RunWorkflow in the running sdd daemon
+  wait ${WAIT_ARGS}
+                               Block on daemon jobs via /v1/jobs/wait (exit 0 done, 1 failed, 2 usage/unknown/daemon down, 124 timeout)
   --help, -h                   Show this help
 `;
 
@@ -1037,7 +1041,7 @@ async function handleSignalCommand(args: readonly string[], deps: DaemonCliDeps,
 
 export async function runCliCommand(
   argv: readonly string[],
-  opts: { io?: CliIo; daemon?: Partial<DaemonCliDeps> } = {},
+  opts: { io?: CliIo; daemon?: Partial<DaemonCliDeps>; wait?: WaitCliDeps } = {},
 ): Promise<number> {
   const io = opts.io ?? DEFAULT_CLI_IO;
   const daemonDeps: DaemonCliDeps = { ...DEFAULT_DAEMON_CLI_DEPS, ...opts.daemon };
@@ -1048,6 +1052,8 @@ export async function runCliCommand(
   }
 
   if (cmd === "decide") return runDecide(rest, io);
+
+  if (cmd === "wait") return runWait(rest, io, opts.wait);
 
   if (cmd === "preflight") {
     const report = await preflight();
