@@ -9,6 +9,16 @@ import { z } from "zod";
 import type { DispatchOpts } from "../types.ts";
 import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { activeCooldown } from "../lib/cooldown.ts";
+import { appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
+import {
+  agyModelPinsEffort,
+  applyExcludeFilter,
+  getTaskProfile,
+  resolveTargetOptions,
+  type ProfileTarget,
+  type ResolvedTargetOptions,
+  type TaskProfile,
+} from "../lib/task-profiles.ts";
 import { runGate } from "./gate.ts";
 import { findAdapter, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
@@ -152,7 +162,20 @@ export const inputShape = {
   task: z
     .enum(["default", "review", "code", "spec"])
     .optional()
-    .describe('Optional task profile ("default"|"review"|"code"|"spec") used when adapter is "auto" to select route ordering.'),
+    .describe('Backward-compatible alias for `profile` ("default"|"review"|"code"|"spec").'),
+  profile: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Task profile name (built-in: default, fast, spec, code, review, deep, vision, image; or router.json `profiles`). Wins over `task`. ' +
+        'With adapter "auto" the winning target supplies model/effort/kind/readOnly/serviceTier defaults; with an explicit adapter, ' +
+        "that adapter's target in the profile fills unset options. Explicit args always win for the primary choice. Unknown names are refused.",
+    ),
+  exclude: z
+    .array(z.string().min(1))
+    .optional()
+    .describe('Targets to exclude from auto-routing: adapter name, "adapter:model", or full target key.'),
   allowMetered: z
     .boolean()
     .optional()
@@ -183,21 +206,61 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         return true;
       };
 
+      // Profile resolution: `profile` wins over the legacy `task` alias. An
+      // explicitly named profile that doesn't exist is refused, never guessed.
+      const explicitProfile = args.profile ?? args.task;
+      const profileName = explicitProfile ?? "default";
+      const profiles = loadRouterConfig(rt.routerConfigPath).profiles;
+      const profile: TaskProfile | undefined = getTaskProfile(profiles, profileName);
+      if (explicitProfile !== undefined && !profile) {
+        return err(`unknown profile "${explicitProfile}" — built-ins: ${Object.keys(profiles).join(", ")}.`, {
+          code: "unknown_profile",
+        });
+      }
+      const targetFor = (adapterName: string): ProfileTarget | undefined =>
+        profile && explicitProfile !== undefined
+          ? applyExcludeFilter(profile.targets, args.exclude).find((t) => t.adapter === adapterName)
+          : undefined;
+
+      const callerOverrides = {
+        ...(args.model !== undefined ? { model: args.model } : {}),
+        ...(args.effort !== undefined ? { effort: args.effort } : {}),
+        ...(args.kind !== undefined ? { kind: args.kind } : {}),
+        ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
+        ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
+      };
+      // Options applied to the final dispatch. Without a profile this stays the
+      // caller's own args (pre-profile behavior).
+      let resolved: Omit<ResolvedTargetOptions, "adapter"> = callerOverrides;
+      const applyTarget = (target: ProfileTarget): string | undefined => {
+        try {
+          const { adapter: _a, ...rest } = resolveTargetOptions(target, callerOverrides, profile);
+          resolved = rest;
+          return undefined;
+        } catch (e) {
+          return friendlyMessage(e);
+        }
+      };
+
       let chosenName = args.adapter;
       let adapter: Adapter | undefined;
       let routedFrom: string | undefined;
       let routeReason: string | undefined;
+      let commitTarget: ProfileTarget | undefined;
 
       if (chosenName === "auto") {
         // Non-blocking: uses cached limits + on-disk cooldowns/ledger/config (0ms, zero probe spawns).
+        // The route-history commit is deferred until jobStore.dispatch succeeds.
         const decision = await runGate(rt, {
           adapter: "auto",
-          task: args.task,
+          profile: profileName,
+          ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
           model: args.model,
           kind: args.kind,
           candidates: args.fallback && args.fallback.length > 0 ? args.fallback : undefined,
           allowMetered: args.allowMetered,
           cachedOnly: true,
+          commit: false,
           filterAdapter: compatible,
         });
         if (!decision.allow || !decision.recommendedAdapter) {
@@ -210,6 +273,15 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
         if (!adapter) {
           return err(`auto-route selected unknown adapter "${chosenName}".`, { code: "unknown_adapter" });
         }
+        const winner: ProfileTarget =
+          decision.target && decision.target.adapter === chosenName
+            ? decision.target
+            : (targetFor(chosenName) ?? { adapter: chosenName });
+        commitTarget = winner;
+        if (explicitProfile !== undefined) {
+          const bad = applyTarget(winner);
+          if (bad) return err(`auto-route target invalid: ${bad}`, { code: "invalid_target" });
+        }
       } else {
         adapter = findAdapter(rt, chosenName);
         if (!adapter) {
@@ -217,13 +289,21 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
             code: "unknown_adapter",
           });
         }
+        if (explicitProfile !== undefined) {
+          const own = targetFor(chosenName);
+          if (own) {
+            const bad = applyTarget(own);
+            if (bad) return err(`profile target invalid: ${bad}`, { code: "invalid_target" });
+          }
+        }
       }
 
       if (routedFrom === undefined && args.fallback && args.fallback.length > 0) {
         const check = await runGate(rt, {
           adapter: chosenName,
-          model: args.model,
-          kind: args.kind,
+          profile: profileName,
+          model: resolved.model,
+          kind: resolved.kind,
           candidates: [chosenName, ...args.fallback],
           allowMetered: true,
           cachedOnly: true,
@@ -252,16 +332,31 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
             );
           }
           adapter = picked;
+          // Switch to the fallback's OWN spec: the primary's model / serviceTier
+          // never cross harnesses. kind + readOnly are caller requirements and
+          // carry over; a caller effort carries over only when the fallback
+          // accepts it (compatible() checked) and its model doesn't pin a tier.
+          const own = targetFor(chosenName) ?? { adapter: chosenName };
+          const { adapter: _a, ...spec } = resolveTargetOptions(
+            own,
+            {
+              ...(args.kind !== undefined ? { kind: args.kind } : {}),
+              ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
+            },
+            explicitProfile !== undefined ? profile : undefined,
+          );
+          if (args.effort !== undefined && !agyModelPinsEffort(chosenName, spec.model)) spec.effort = args.effort;
+          resolved = spec;
         }
       }
 
       const opts: DispatchOpts = {
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-        ...(args.model !== undefined ? { model: args.model } : {}),
-        ...(args.effort !== undefined ? { effort: args.effort } : {}),
-        ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
-        ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
+        ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+        ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
+        ...(resolved.readOnly !== undefined ? { readOnly: resolved.readOnly } : {}),
+        ...(resolved.serviceTier !== undefined ? { serviceTier: resolved.serviceTier } : {}),
         ...(args.outputPath !== undefined ? { outputPath: args.outputPath } : {}),
         ...(args.outputDir !== undefined ? { outputDir: args.outputDir } : {}),
         ...(args.cookies !== undefined ? { cookies: args.cookies } : {}),
@@ -278,15 +373,21 @@ export function createDispatchTool(rt: Runtime): ToolModule<typeof inputShape> {
       // receives an already-resolved WorkUnit and has no notion of `kind`, so
       // the one component that spawns processes stays exactly as narrow as it
       // was before capabilities existed.
-      const unit = resolveWorkUnit(adapter, args.kind);
+      const unit = resolveWorkUnit(adapter, resolved.kind);
       if ("error" in unit) return err(unit.error, { code: "unknown_kind" });
 
       try {
         const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
+        // Route-history commit only after a successful spawn of an auto-routed target.
+        if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";
         return ok(`dispatched "${adapter.name}" as ${jobId}${note}`, {
           jobId,
           adapter: adapter.name,
+          ...(explicitProfile !== undefined ? { profile: profileName } : {}),
+          ...(resolved.model !== undefined ? { model: resolved.model } : {}),
+          ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
+          ...(resolved.kind !== undefined ? { kind: resolved.kind } : {}),
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
