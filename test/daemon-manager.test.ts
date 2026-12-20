@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultDaemonConfig, type DaemonClientConfig } from "../src/daemon/client.ts";
@@ -104,7 +104,14 @@ describe("parseDaemonPidFile", () => {
     expect(() => parseDaemonPidFile("{}")).toThrow();
     const f = parseDaemonPidFile(JSON.stringify({ version: 1, host: "127.0.0.1", restate: { pid: 1, argv: ["x"] }, worker: { pid: 42, argv: ["b"], startedAt: "t" } }));
     expect(f.restate).toBeUndefined();
-    expect(f.worker).toEqual({ pid: 42, argv: ["b"], startedAt: "t" });
+    expect(f.worker).toBeUndefined();
+    const g = parseDaemonPidFile(JSON.stringify({ version: 1, host: "h", worker: { pid: 42, argv: ["bun", "run", "/w.ts"], startedAt: "t" } }));
+    expect(g.worker).toEqual({ pid: 42, argv: ["bun", "run", "/w.ts"], startedAt: "t" });
+  });
+  test("rejects records whose argv cannot prove ownership", () => {
+    for (const argv of [[], ["bun"], ["bun", "run", ""], ["", "run", "/w.ts"]]) {
+      expect(parseDaemonPidFile(JSON.stringify({ version: 1, host: "h", worker: { pid: 42, argv } })).worker).toBeUndefined();
+    }
   });
 });
 
@@ -128,6 +135,8 @@ interface FakeProc {
   alive: boolean;
   ignoreTerm: boolean;
   logPath: string;
+  /** What `ps -o comm=` reports; default argv[0]. */
+  comm?: string;
 }
 
 interface FetchCall {
@@ -155,6 +164,10 @@ class FakeWorld {
   ignoreTerm = false;
   /** Health served without any spawned process (an external daemon). */
   externalHealthy = false;
+  /** `ps` exits nonzero with this stderr even for live pids. */
+  psFailure: string | null = null;
+  /** `launchctl print` exits with this code (e.g. a launchd/permission failure). */
+  printExit: number | null = null;
 
   constructor(readonly config: DaemonClientConfig) {}
 
@@ -163,8 +176,11 @@ class FakeWorld {
     return undefined;
   }
 
-  /** Everything but fs: the default node fs runs for real, only ever against per-test temp dirs. */
-  deps(): Omit<DaemonManagerDeps, "fs"> {
+  /**
+   * Everything but fs and the lock: the default node fs and flock lock run for
+   * real, only ever against per-test temp dirs.
+   */
+  deps(): Omit<DaemonManagerDeps, "fs" | "tryLock"> {
     const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -204,6 +220,8 @@ class FakeWorld {
       },
       isAlive: (pid) => this.procs.get(pid)?.alive ?? false,
       sleep: async (ms) => {
+        // Yield a macrotask so a call waiting on the lifecycle lock lets the holder's real fs I/O progress.
+        await new Promise((r) => setTimeout(r, 0));
         this.clock += ms;
       },
       now: () => this.clock,
@@ -211,12 +229,16 @@ class FakeWorld {
         this.commands.push(argv);
         if (argv[0] === "ps") {
           const p = this.procs.get(Number(argv[3]));
-          return p?.alive ? { exitCode: 0, stdout: `${p.argv.join(" ")}\n`, stderr: "" } : { exitCode: 1, stdout: "", stderr: "" };
+          if (this.psFailure !== null) return { exitCode: 1, stdout: "", stderr: this.psFailure };
+          if (!p?.alive) return { exitCode: 1, stdout: "", stderr: "" };
+          const out = argv[5] === "comm=" ? (p.comm ?? p.argv[0] ?? "") : p.argv.join(" ");
+          return { exitCode: 0, stdout: `${out}\n`, stderr: "" };
         }
         if (argv[0] === "launchctl") {
           const [, sub, target] = argv;
           const label = target?.split("/").at(-1)?.replace(/\.plist$/, "") ?? "";
           if (sub === "print") {
+            if (this.printExit !== null) return { exitCode: this.printExit, stdout: "", stderr: "Unprivileged caller" };
             const left = this.linger.get(label) ?? 0;
             if (left > 0) {
               this.linger.set(label, left - 1);
@@ -430,6 +452,63 @@ describe("stopDaemon", () => {
     expect(world.signals).toEqual([{ pid: 1000, signal: "SIGTERM" }]);
   });
 
+  test("never signals a reused pid whose command merely contains the recorded path", async () => {
+    await startDaemon(opts());
+    const wk = world.procs.get(1001);
+    if (wk) wk.argv = ["vim", "/repo/src/daemon/worker.ts"];
+    world.signals = [];
+    const res = await stopDaemon(opts());
+    expect(res.worker.outcome).toBe("stale");
+    expect(world.signals).toEqual([{ pid: 1000, signal: "SIGTERM" }]);
+  });
+
+  test("never signals a pid whose executable differs even if the command line matches", async () => {
+    await startDaemon(opts());
+    const wk = world.procs.get(1001);
+    if (wk) wk.comm = "/usr/bin/python3";
+    world.signals = [];
+    const res = await stopDaemon(opts());
+    expect(res.worker.outcome).toBe("stale");
+    expect(world.signals.map((x) => x.pid)).toEqual([1000]);
+  });
+
+  test("malformed pid records are never signalled", async () => {
+    await startDaemon(opts());
+    const pidFile = daemonPaths(stateDir).pidFile;
+    const parsed: unknown = JSON.parse(readFileSync(pidFile, "utf8"));
+    if (typeof parsed !== "object" || parsed === null) throw new Error("bad pid file");
+    writeFileSync(pidFile, JSON.stringify({ ...parsed, worker: { pid: 1001, argv: [] }, restate: { pid: 1000, argv: ["restate-server", ""] } }));
+    world.signals = [];
+    const res = await stopDaemon(opts());
+    expect(res.worker.outcome).toBe("not-running");
+    expect(res.restate.outcome).toBe("not-running");
+    expect(world.signals).toHaveLength(0);
+  });
+
+  test("ps failing on a live pid propagates, signals nothing, keeps the pid file", async () => {
+    await startDaemon(opts());
+    world.psFailure = "ps: sysctl: Operation not permitted";
+    world.signals = [];
+    await expect(stopDaemon(opts())).rejects.toThrow(/cannot verify ownership.*Operation not permitted/);
+    expect(world.signals).toHaveLength(0);
+    expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(true);
+    await expect(daemonStatus(opts())).rejects.toThrow(/cannot verify ownership/);
+  });
+
+  test("ps failing because the pid just exited is not-running", async () => {
+    await startDaemon(opts());
+    world.psFailure = "";
+    const baseRun = opts().deps.runCommand;
+    const o = opts();
+    o.deps.runCommand = async (argv) => {
+      if (argv[0] === "ps") for (const p of world.procs.values()) p.alive = false;
+      return baseRun(argv);
+    };
+    const res = await stopDaemon(o);
+    expect(res.worker.outcome).toBe("not-running");
+    expect(res.restate.outcome).toBe("not-running");
+  });
+
   test("no pid file: nothing to do", async () => {
     const res = await stopDaemon(opts());
     expect(res.pidFileFound).toBe(false);
@@ -445,6 +524,61 @@ describe("stopDaemon", () => {
     expect(res.restate.outcome).toBe("not-running");
     expect(world.signals).toHaveLength(0);
     expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
+  });
+});
+
+describe("lifecycle lock", () => {
+  function assertPidFileMatchesLiveProcs(): void {
+    const alive = [...world.procs.entries()].filter(([, p]) => p.alive).map(([pid]) => pid).sort();
+    const pidFile = daemonPaths(stateDir).pidFile;
+    if (!existsSync(pidFile)) {
+      expect(alive).toEqual([]);
+      return;
+    }
+    const f = parseDaemonPidFile(readFileSync(pidFile, "utf8"));
+    expect([f.restate?.pid, f.worker?.pid].filter((x): x is number => x !== undefined).sort()).toEqual(alive);
+  }
+
+  test("overlapping starts spawn one daemon and keep its pid file", async () => {
+    const results = await Promise.all([startDaemon(opts()), startDaemon(opts()), startDaemon(opts())]);
+    expect(world.spawns).toHaveLength(2);
+    expect(results.filter((x) => x.started)).toHaveLength(1);
+    expect(results.every((x) => x.workerPid === 1001 && x.restatePid === 1000)).toBe(true);
+    assertPidFileMatchesLiveProcs();
+  });
+
+  test("overlapping start and stop never strand a process without a pid file", async () => {
+    const [start, stop] = await Promise.all([startDaemon(opts()), stopDaemon(opts())]);
+    expect(start.started).toBe(true);
+    assertPidFileMatchesLiveProcs();
+    // Whichever ran second sees the other's completed state: stop either found nothing or reaped both.
+    if (stop.pidFileFound) expect([stop.worker.outcome, stop.restate.outcome]).toEqual(["terminated", "terminated"]);
+    await stopDaemon(opts());
+    assertPidFileMatchesLiveProcs();
+    expect([...world.procs.values()].some((p) => p.alive)).toBe(false);
+  });
+
+  test("a failing start overlapping a successful one leaves the winner's pid file intact", async () => {
+    await startDaemon(opts());
+    world.workerHealthy = false;
+    const outcomes = await Promise.allSettled([startDaemon(opts()), startDaemon(opts())]);
+    expect(outcomes.every((x) => x.status === "rejected")).toBe(true);
+    expect(world.spawns).toHaveLength(2);
+    assertPidFileMatchesLiveProcs();
+  });
+
+  test("a held lock blocks the lifecycle op until timeout, spawning nothing", async () => {
+    const o = { ...opts(), lockTimeoutMs: 500, deps: { ...world.deps(), tryLock: () => null } };
+    await expect(startDaemon(o)).rejects.toThrow(/holds .*daemon\.lock/);
+    await expect(stopDaemon(o)).rejects.toThrow(/daemon\.lock/);
+    expect(world.spawns).toHaveLength(0);
+  });
+
+  test("the lock is released after a failed op", async () => {
+    world.restateHealthy = false;
+    await expect(startDaemon(opts())).rejects.toThrow();
+    world.restateHealthy = true;
+    expect((await startDaemon(opts())).started).toBe(true);
   });
 });
 
@@ -541,6 +675,22 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
     ]);
     expect(existsSync(join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`))).toBe(false);
     expect(existsSync(join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`))).toBe(false);
+  });
+
+  test("uninstall keeps plists when launchctl inspection fails", async () => {
+    await installLaunchAgents(opts());
+    world.printExit = 5;
+    world.commands = [];
+    await expect(uninstallLaunchAgents(opts())).rejects.toThrow(/launchctl print .*exit 5.*Unprivileged caller/);
+    expect(world.commands.some((c) => c[1] === "bootout")).toBe(false);
+    expect(existsSync(join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`))).toBe(true);
+    expect(existsSync(join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`))).toBe(true);
+  });
+
+  test("install refuses to bootstrap when launchctl inspection fails", async () => {
+    world.printExit = 112;
+    await expect(installLaunchAgents(opts())).rejects.toThrow(/exit 112/);
+    expect(world.commands.some((c) => c[1] === "bootstrap")).toBe(false);
   });
 
   test("uninstall when nothing is installed is a clean no-op", async () => {

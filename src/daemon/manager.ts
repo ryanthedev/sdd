@@ -22,6 +22,7 @@
  * hermetically: no real launchctl, restate-server, or ~/Library/LaunchAgents.
  * Children are always spawned from an argv array, never a shell string.
  */
+import { dlopen, FFIType, read as ffiRead } from "bun:ffi";
 import { spawn as nodeSpawn } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
@@ -39,6 +40,8 @@ export const WORKER_LAUNCH_AGENT_LABEL = "dev.ryanthedev.sdd.worker";
 export const DAEMON_QUOTA_ADAPTERS: readonly string[] = Object.freeze(["claude", "codex", "agy"]);
 export const DAEMON_PID_FILE = "daemon-pids.json";
 export const RESTATE_CONFIG_FILE = "restate.toml";
+/** Per-state-dir lock serializing start/stop/install/uninstall across processes. */
+export const DAEMON_LOCK_FILE = "daemon.lock";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -262,6 +265,17 @@ export interface DaemonManagerDeps {
   uid(): number;
   /** Resolve an executable on PATH to an absolute path, or `null`. */
   which(bin: string): string | null;
+  /**
+   * Try to take an exclusive interprocess lock on `path` without blocking.
+   * Returns a release handle, or `null` when another holder has it. The lock
+   * must die with its holder (the default is `flock(2)`, released by the
+   * kernel on close or process exit), so a crash never leaves a stale lock.
+   */
+  tryLock(path: string): DaemonLock | null;
+}
+
+export interface DaemonLock {
+  release(): void;
 }
 
 function errCode(e: unknown): string | undefined {
@@ -341,6 +355,56 @@ function defaultSignal(pid: number, signal: "SIGTERM" | "SIGKILL"): boolean {
   }
 }
 
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const EWOULDBLOCK = process.platform === "linux" ? 11 : 35;
+
+interface LibC {
+  flock(fd: number, op: number): number;
+  errno(): number;
+}
+
+let libc: LibC | undefined;
+
+const FLOCK_SIG = { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } as const;
+const ERRNO_SIG = { args: [], returns: FFIType.ptr } as const;
+
+function loadLibC(): LibC {
+  if (libc) return libc;
+  const [flock, errnoPtr] =
+    process.platform === "darwin"
+      ? ((l) => [l.symbols.flock, l.symbols.__error] as const)(dlopen("libc.dylib", { flock: FLOCK_SIG, __error: ERRNO_SIG }))
+      : ((l) => [l.symbols.flock, l.symbols.__errno_location] as const)(dlopen("libc.so.6", { flock: FLOCK_SIG, __errno_location: ERRNO_SIG }));
+  libc = {
+    flock: (fd, op) => flock(fd, op),
+    errno: () => {
+      const ptr = errnoPtr();
+      if (ptr === null) throw new Error("libc: null errno pointer");
+      return ffiRead.i32(ptr, 0);
+    },
+  };
+  return libc;
+}
+
+function defaultTryLock(path: string): DaemonLock | null {
+  const c = loadLibC();
+  const fd = openSync(path, "a", 0o600);
+  if (c.flock(fd, LOCK_EX | LOCK_NB) === 0) {
+    let released = false;
+    return {
+      release() {
+        if (released) return;
+        released = true;
+        closeSync(fd);
+      },
+    };
+  }
+  const errno = c.errno();
+  closeSync(fd);
+  if (errno === EWOULDBLOCK) return null;
+  throw new Error(`flock(${path}) failed with errno ${errno}`);
+}
+
 async function defaultRunCommand(argv: string[]): Promise<CommandResult> {
   const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
@@ -359,6 +423,7 @@ export function defaultDaemonManagerDeps(): DaemonManagerDeps {
     runCommand: defaultRunCommand,
     uid: () => process.getuid?.() ?? 0,
     which: (bin) => Bun.which(bin),
+    tryLock: defaultTryLock,
   };
 }
 
@@ -385,12 +450,15 @@ export interface DaemonManagerOptions {
   healthPollMs?: number;
   /** SIGTERM → SIGKILL grace. Default 10 s. */
   stopGraceMs?: number;
+  /** How long a lifecycle op waits for another one holding the state-dir lock. Default 120 s. */
+  lockTimeoutMs?: number;
   deps?: Partial<DaemonManagerDeps>;
 }
 
 export interface DaemonPaths {
   stateDir: string;
   pidFile: string;
+  lockFile: string;
   restateConfig: string;
   restateBaseDir: string;
   logDir: string;
@@ -403,6 +471,7 @@ export function daemonPaths(stateDir: string): DaemonPaths {
   return {
     stateDir,
     pidFile: join(stateDir, DAEMON_PID_FILE),
+    lockFile: join(stateDir, DAEMON_LOCK_FILE),
     restateConfig: join(stateDir, RESTATE_CONFIG_FILE),
     restateBaseDir: join(stateDir, "restate"),
     logDir,
@@ -423,6 +492,7 @@ interface Resolved {
   healthTimeoutMs: number;
   healthPollMs: number;
   stopGraceMs: number;
+  lockTimeoutMs: number;
 }
 
 function resolveOpts(opts: DaemonManagerOptions): Resolved {
@@ -441,7 +511,33 @@ function resolveOpts(opts: DaemonManagerOptions): Resolved {
     healthTimeoutMs: opts.healthTimeoutMs ?? 30_000,
     healthPollMs: opts.healthPollMs ?? 250,
     stopGraceMs: opts.stopGraceMs ?? 10_000,
+    lockTimeoutMs: opts.lockTimeoutMs ?? 120_000,
   };
+}
+
+// ── Lifecycle lock ──────────────────────────────────────────────────────────
+
+/**
+ * Run `fn` holding the per-state-dir lifecycle lock, so overlapping
+ * start/stop/install/uninstall calls (in this or another process) never
+ * interleave their pid-file and process mutations.
+ */
+async function withLifecycleLock<T>(r: Resolved, fn: () => Promise<T>): Promise<T> {
+  await r.deps.fs.mkdir(r.paths.stateDir, 0o700);
+  const deadline = r.deps.now() + r.lockTimeoutMs;
+  let lock = r.deps.tryLock(r.paths.lockFile);
+  while (lock === null) {
+    if (r.deps.now() >= deadline) {
+      throw new Error(`another sdd daemon lifecycle operation holds ${r.paths.lockFile}; gave up after ${r.lockTimeoutMs}ms`);
+    }
+    await r.deps.sleep(Math.min(100, r.healthPollMs));
+    lock = r.deps.tryLock(r.paths.lockFile);
+  }
+  try {
+    return await fn();
+  } finally {
+    lock.release();
+  }
 }
 
 // ── PID file ────────────────────────────────────────────────────────────────
@@ -467,7 +563,8 @@ function parsePidRecord(v: unknown): DaemonPidRecord | undefined {
   if (!isRecord(v)) return undefined;
   const { pid, argv, startedAt } = v;
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return undefined;
-  if (!Array.isArray(argv) || !argv.every((a): a is string => typeof a === "string")) return undefined;
+  // An empty argv or empty argument would make the ownership check vacuous.
+  if (!Array.isArray(argv) || argv.length < 2 || !argv.every((a): a is string => typeof a === "string" && a !== "")) return undefined;
   return { pid, argv, startedAt: typeof startedAt === "string" ? startedAt : "" };
 }
 
@@ -509,19 +606,37 @@ export interface DaemonProcessState {
   stale: boolean;
 }
 
+/** `ps -o <field>=` for one pid; `null` when the pid is gone. Throws when ps fails on a live pid. */
+async function psField(r: Resolved, pid: number, field: "comm" | "command"): Promise<string | null> {
+  const ps = await r.deps.runCommand(["ps", "-ww", "-p", String(pid), "-o", `${field}=`]);
+  if (ps.exitCode === 0) return ps.stdout.replace(/\r?\n$/, "");
+  if (!r.deps.isAlive(pid)) return null;
+  throw commandError(`ps -p ${pid} (process is alive; cannot verify ownership)`, ps);
+}
+
+/** ps `comm` is argv[0] on macOS and the kernel name (≤15 chars) on Linux. */
+function executableMatches(comm: string, argv0: string): boolean {
+  const c = comm.trim();
+  if (c === "") return false;
+  if (c === argv0 || basename(c) === basename(argv0)) return true;
+  return c.length === 15 && basename(argv0).startsWith(c);
+}
+
 /**
- * A recorded pid is ours only while it is alive AND its command line still
- * contains the last argv element we spawned (the config / worker entry path).
+ * A recorded pid is ours only while it is alive AND its executable matches the
+ * argv[0] we spawned AND its full command line is exactly the argv we spawned.
  * This keeps a stale pid file (e.g. after reboot) from signalling an unrelated
- * process that reused the pid.
+ * process that reused the pid. A ps failure on a live pid throws: the pid is
+ * never reported dead (or signalled) on an inspection we could not complete.
  */
 async function inspect(r: Resolved, rec: DaemonPidRecord | undefined): Promise<DaemonProcessState> {
   if (!rec) return { pid: null, alive: false, stale: false };
   if (!r.deps.isAlive(rec.pid)) return { pid: rec.pid, alive: false, stale: false };
-  const ps = await r.deps.runCommand(["ps", "-ww", "-p", String(rec.pid), "-o", "command="]);
-  if (ps.exitCode !== 0) return { pid: rec.pid, alive: false, stale: false };
-  const marker = rec.argv.at(-1);
-  const ours = marker === undefined || ps.stdout.includes(marker);
+  const argv0 = rec.argv[0];
+  const comm = await psField(r, rec.pid, "comm");
+  const command = comm === null ? null : await psField(r, rec.pid, "command");
+  if (comm === null || command === null || argv0 === undefined) return { pid: rec.pid, alive: false, stale: false };
+  const ours = executableMatches(comm, argv0) && command.trim() === rec.argv.join(" ");
   return { pid: rec.pid, alive: ours, stale: !ours };
 }
 
@@ -618,6 +733,10 @@ function childEnv(r: Resolved, extra: Record<string, string>): Record<string, st
  */
 export async function startDaemon(opts: DaemonManagerOptions = {}): Promise<StartDaemonResult> {
   const r = resolveOpts(opts);
+  return withLifecycleLock(r, () => startLocked(r));
+}
+
+async function startLocked(r: Resolved): Promise<StartDaemonResult> {
   const before = await statusOf(r);
   if (before.healthy && before.worker.alive && before.restate.alive) {
     return { started: false, restatePid: before.restate.pid, workerPid: before.worker.pid, status: before };
@@ -741,6 +860,10 @@ async function stopOne(r: Resolved, rec: DaemonPidRecord | undefined): Promise<{
  */
 export async function stopDaemon(opts: DaemonManagerOptions = {}): Promise<StopDaemonResult> {
   const r = resolveOpts(opts);
+  return withLifecycleLock(r, () => stopLocked(r));
+}
+
+async function stopLocked(r: Resolved): Promise<StopDaemonResult> {
   const pids = await readPidFile(r);
   if (!pids) return { pidFileFound: false, worker: { pid: null, outcome: "not-running" }, restate: { pid: null, outcome: "not-running" } };
   const worker = await stopOne(r, pids.worker);
@@ -789,8 +912,15 @@ async function launchctl(r: Resolved, args: string[]): Promise<CommandResult> {
   return r.deps.runCommand(["launchctl", ...args]);
 }
 
+/** `launchctl print` exit status for "Could not find service … in domain". */
+const LAUNCHCTL_NO_SUCH_SERVICE = 113;
+
+/** Loaded / not loaded; any other launchctl failure (bad domain, permission, launchd) throws. */
 async function isLoaded(r: Resolved, domain: string, label: string): Promise<boolean> {
-  return (await launchctl(r, ["print", `${domain}/${label}`])).exitCode === 0;
+  const res = await launchctl(r, ["print", `${domain}/${label}`]);
+  if (res.exitCode === 0) return true;
+  if (res.exitCode === LAUNCHCTL_NO_SUCH_SERVICE) return false;
+  throw commandError(`launchctl print ${domain}/${label}`, res);
 }
 
 function commandError(what: string, res: CommandResult): Error {
@@ -826,6 +956,10 @@ function absoluteBin(r: Resolved, bin: string): string {
  */
 export async function installLaunchAgents(opts: LaunchAgentOptions = {}): Promise<LaunchAgentInstallResult> {
   const r = resolveOpts(opts);
+  return withLifecycleLock(r, () => installLocked(r, opts));
+}
+
+async function installLocked(r: Resolved, opts: LaunchAgentOptions): Promise<LaunchAgentInstallResult> {
   const { paths, config, deps } = r;
   const dir = launchAgentsDirOf(opts);
   const restateBin = absoluteBin(r, r.restateBin);
@@ -879,11 +1013,15 @@ export async function installLaunchAgents(opts: LaunchAgentOptions = {}): Promis
 
 /**
  * Boot out the worker, then restate, from `gui/<uid>` (only labels that are
- * loaded) and remove both plists. A loaded label that fails to boot out throws
- * and keeps its plist.
+ * loaded) and remove both plists. A loaded label that fails to boot out, or a
+ * launchctl inspection failure, throws and keeps the plist.
  */
 export async function uninstallLaunchAgents(opts: LaunchAgentOptions = {}): Promise<LaunchAgentUninstallEntry[]> {
   const r = resolveOpts(opts);
+  return withLifecycleLock(r, () => uninstallLocked(r, opts));
+}
+
+async function uninstallLocked(r: Resolved, opts: LaunchAgentOptions): Promise<LaunchAgentUninstallEntry[]> {
   const dir = launchAgentsDirOf(opts);
   const domain = `gui/${r.deps.uid()}`;
   const out: LaunchAgentUninstallEntry[] = [];
