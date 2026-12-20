@@ -15,6 +15,7 @@ import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import {
   createHttpApiHandler,
   DEFAULT_MAX_BODY_BYTES,
+  sanitizeDetails,
   sanitizeErrorText,
   type HttpApiDaemonClient,
   type HttpApiDeps,
@@ -727,6 +728,20 @@ describe("sessions and workflows", () => {
     expect(dup.status).toBe(400);
     expect(String(dup.body.error)).toContain("duplicate step key");
     expect((await call(h, post("/v1/workflows/r1/start", { steps: [] }))).status).toBe(400);
+    // Nested step variants are strict: a misspelled field is a 400, never silently dropped.
+    const misspelled = await call(
+      h,
+      post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "dispatch", prompt: "x", readonly: true }] }),
+    );
+    expect(misspelled.status).toBe(400);
+    expect(misspelled.body.code).toBe("invalid_request");
+    for (const step of [
+      { key: "b", kind: "sleep", ms: 1, extra: 1 },
+      { key: "c", kind: "wait_signal", signalName: "go", timeout: 5 },
+      { key: "d", kind: "session_turn", sessionId: "s", prompt: "x", readonly: true },
+    ]) {
+      expect((await call(h, post("/v1/workflows/r1/start", { steps: [step] }))).status).toBe(400);
+    }
     expect((await call(h, post("/v1/workflows/r1/signal", {}))).status).toBe(400);
     expect((await call(h, post("/v1/sessions/s1/turn", {}))).status).toBe(400);
     expect((await call(h, post("/v1/sessions/s1/turn", { prompt: "x", sessionId: "other" }))).status).toBe(400);
@@ -832,6 +847,33 @@ describe("request bodies", () => {
     expect(malformedLength.status).toBe(400);
   });
 
+  test("a non-JSON Content-Type is refused before the body is buffered", async () => {
+    const h = api(newEnv());
+    let pulled = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 1000) controller.close();
+        else controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    const req = new Request(`${BASE}/v1/gate`, { method: "POST", headers: { "content-type": "text/plain" }, body: stream });
+    const { status, body } = await call(h, req);
+    expect(status).toBe(415);
+    expect(body.code).toBe("unsupported_media_type");
+    // The stream's first pull may be primed by the runtime, but the handler reads nothing.
+    expect(pulled).toBeLessThanOrEqual(1);
+  });
+
+  test("a body with no Content-Type header is refused (415)", async () => {
+    const h = api(newEnv());
+    const req = new Request(`${BASE}/v1/gate`, { method: "POST", body: new Blob(["{}"]) });
+    req.headers.delete("content-type");
+    const { status, body } = await call(h, req);
+    expect(status).toBe(415);
+    expect(body.code).toBe("unsupported_media_type");
+  });
+
   test("rejects a non-positive maxBodyBytes at construction", () => {
     const env = newEnv();
     expect(() => createHttpApiHandler({ runtime: env.rt, maxBodyBytes: 0 })).toThrow(RangeError);
@@ -910,6 +952,57 @@ describe("error sanitization", () => {
     expect(out).toContain("Bearer [redacted]");
     expect(out).toContain("api_key=[redacted]");
     expect(sanitizeErrorText("x".repeat(5000)).length).toBeLessThanOrEqual(1025);
+  });
+
+  test("nested error details (results[].error) never leak a secret or stack frame", async () => {
+    const env = newEnv();
+    writeFileSync(env.paths.budgetPath, JSON.stringify({ gemini: { dailyUsd: 5, monthlyUsd: 50 } }), "utf8");
+    const secret = "sk-live-NESTEDsecret1234567890";
+    const failing: DecisionProvider = {
+      ...fakeProvider([]),
+      async evaluateItem(input) {
+        return {
+          id: input.item.id,
+          ok: false,
+          error: `provider said: Authorization: Bearer ${secret} api_key=${secret}\n    at callProvider (/src/providers/x.ts:9:9)`,
+          errorCode: "bad_response",
+        };
+      },
+    };
+    const h = api(env, {
+      decide: { providers: [failing], ledgerPath: env.paths.ledgerPath, budgetPath: env.paths.budgetPath, cooldownPath: env.paths.cooldownPath },
+    });
+    const { status, body, res } = await call(
+      h,
+      post("/v1/decide", { questions: QUESTIONS, items: [{ id: "a", parts: [{ type: "text", text: "x" }] }], provider: "gemini" }),
+    );
+    expect(status).toBeGreaterThanOrEqual(400);
+    expect(body.ok).toBe(false);
+    expect(body.details).toBeDefined();
+    const serialized = JSON.stringify(body);
+    expect(serialized).toContain("[redacted]");
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("NESTEDsecret");
+    expect(serialized).not.toContain("at callProvider");
+    expect(res.status).toBe(status);
+  });
+
+  test("sanitizeDetails walks nested strings, array elements and object keys", () => {
+    const secret = "sk-proj-abcdefghijklmnop";
+    const out = sanitizeDetails({
+      dispatchErrors: [{ adapter: "x", error: `boom ${secret}\n    at f (/a.ts:1:1)` }],
+      skipped: [[`token=${secret}`]],
+      [`key ${secret}`]: { outputError: `Bearer ${secret}` },
+      count: 3,
+      flag: true,
+      none: null,
+    });
+    const serialized = JSON.stringify(out);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("at f (");
+    expect(serialized).toContain('"count":3');
+    expect(serialized).toContain('"flag":true');
+    expect(serialized).toContain('"none":null');
   });
 
   test("every error body has exactly ok/code/error (+ optional details)", async () => {

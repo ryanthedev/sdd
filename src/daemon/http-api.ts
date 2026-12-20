@@ -282,9 +282,22 @@ export const sessionTurnRequestSchema = z
   .strict();
 export type SessionTurnHttpRequest = z.output<typeof sessionTurnRequestSchema>;
 
+/**
+ * The workflow tool's step union, with EVERY variant made strict: a misspelled
+ * nested field (`readonly` for `readOnly`) is a 400, never silently dropped
+ * before the request reaches the daemon.
+ */
+const [dispatchStepVariant, sessionTurnStepVariant, sleepStepVariant, waitSignalStepVariant] = stepSchema.options;
+export const strictStepSchema = z.discriminatedUnion("kind", [
+  dispatchStepVariant.strict(),
+  sessionTurnStepVariant.strict(),
+  sleepStepVariant.strict(),
+  waitSignalStepVariant.strict(),
+]);
+
 export const workflowStartRequestSchema = z
   .object({
-    steps: z.array(stepSchema).min(1),
+    steps: z.array(strictStepSchema).min(1),
     cwd: z.string().min(1).optional(),
     onQuota: quotaPolicySchema.optional(),
   })
@@ -338,6 +351,27 @@ const BASE_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
 };
 
+const MAX_SANITIZE_DEPTH = 32;
+
+/**
+ * Recursively sanitize a JSON-ish value: every string (values AND object keys)
+ * goes through sanitizeErrorText, arrays/objects are walked. Anything deeper
+ * than MAX_SANITIZE_DEPTH is replaced, never emitted unsanitized.
+ */
+export function sanitizeDetails(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return sanitizeErrorText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (depth >= MAX_SANITIZE_DEPTH) return "[truncated]";
+  if (Array.isArray(value)) return value.map((v) => sanitizeDetails(v, depth + 1));
+  return sanitizeRecord(value, depth);
+}
+
+function sanitizeRecord(value: object, depth = 0): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) out[sanitizeErrorText(k)] = sanitizeDetails(v, depth + 1);
+  return out;
+}
+
 function json(status: number, body: object, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), { status, headers: { ...BASE_HEADERS, ...headers } });
 }
@@ -352,7 +386,9 @@ function fail(
     ok: false,
     code,
     error: sanitizeErrorText(error),
-    ...(opts.details !== undefined && Object.keys(opts.details).length > 0 ? { details: opts.details } : {}),
+    ...(opts.details !== undefined && Object.keys(opts.details).length > 0
+      ? { details: sanitizeRecord(opts.details) }
+      : {}),
   };
   return json(status, body, opts.headers);
 }
@@ -432,6 +468,12 @@ function isRecord(v: unknown): v is Record<string, unknown> {
  * that crosses the cap mid-read is cancelled. JSON.parse only ever sees a
  * body that is within the cap. An empty body reads as `{}`.
  */
+const JSON_CONTENT_TYPE_RE = /^application\/json\s*(;|$)/i;
+
+function unsupportedMediaType(): HttpError {
+  return new HttpError(415, "unsupported_media_type", "request body must be sent with Content-Type: application/json");
+}
+
 async function readJsonObject(request: Request, maxBytes: number): Promise<Record<string, unknown>> {
   const declared = request.headers.get("content-length");
   if (declared !== null) {
@@ -441,6 +483,10 @@ async function readJsonObject(request: Request, maxBytes: number): Promise<Recor
     }
     if (n > maxBytes) throw new HttpError(413, "payload_too_large", `request body exceeds ${maxBytes} bytes`);
   }
+
+  // Refuse a present, non-JSON Content-Type BEFORE buffering any of the body.
+  const contentType = request.headers.get("content-type");
+  if (contentType !== null && !JSON_CONTENT_TYPE_RE.test(contentType.trim())) throw unsupportedMediaType();
 
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -462,11 +508,8 @@ async function readJsonObject(request: Request, maxBytes: number): Promise<Recor
     }
   }
   if (total === 0) return {};
-
-  const contentType = request.headers.get("content-type") ?? "";
-  if (!/^application\/json\s*(;|$)/i.test(contentType.trim())) {
-    throw new HttpError(415, "unsupported_media_type", "request body must be sent with Content-Type: application/json");
-  }
+  // A body arrived with no Content-Type at all (the upfront check only sees a present header).
+  if (contentType === null) throw unsupportedMediaType();
 
   const bytes = new Uint8Array(total);
   let offset = 0;
