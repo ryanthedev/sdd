@@ -15,6 +15,12 @@
  * non-identity contract would corrupt the path argv element (yt-dlp
  * precedent).
  *
+ * INPUT PRECEDENCE: a single `opts.audio` attachment wins — it becomes the
+ * audio path and the prompt (an instruction mlx_whisper has no input for) never
+ * reaches argv. Without an attachment the legacy prompt-is-the-path contract
+ * above applies. More than one attachment, or any `images`/`video`, is refused
+ * (`resolveSingleMediaInput`), never truncated or ignored.
+ *
  * OUTPUT-PATH BRIDGE (the load-bearing design decision of this file):
  * `parseResult(stdout, stderr, exitCode)` receives no `opts` (confirmed at
  * src/lib/jobs.ts:358), so it cannot look up the caller's `outputDir`

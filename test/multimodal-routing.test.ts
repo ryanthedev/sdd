@@ -446,7 +446,7 @@ describe("modality checks follow the RESOLVED capability, not the harness", () =
     expect(f.argvOf(0)).toContain("clip.wav");
   });
 
-  test("whisper with two audio attachments: dispatch accepted but argv build refuses (never truncates)", async () => {
+  test("whisper with two audio attachments: the built argv refuses (never truncates)", async () => {
     const f = realSetup();
     await createDispatchTool(f.rt).handler({
       adapter: "whisper",
@@ -456,6 +456,32 @@ describe("modality checks follow the RESOLVED capability, not the harness", () =
       audio: ["clip.wav", "other.wav"],
     });
     expect(() => f.argvOf(0)).toThrow(/exactly one file/);
+  });
+
+  test("whisper with two audio attachments through the REAL JobStore fails before spawn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sdd-mm-realstore-"));
+    tempDirs.push(dir);
+    for (const file of ["clip.wav", "other.wav"]) writeFileSync(join(dir, file), "x");
+    const cfgPath = join(dir, "router.json");
+    writeFileSync(cfgPath, "{}");
+    const rt = createRuntime({
+      adaptersDir: join(import.meta.dir, "..", "src", "adapters"),
+      routerConfigPath: cfgPath,
+      routeHistoryPath: join(dir, "route-history.jsonl"),
+      cooldownPath: join(dir, "cooldowns.json"),
+      jobStoreOptions: { logDir: join(dir, "logs") },
+    });
+    const r = await createDispatchTool(rt).handler({
+      adapter: "whisper",
+      prompt: "transcribe",
+      cwd: dir,
+      outputDir: join(dir, "out"),
+      audio: ["clip.wav", "other.wav"],
+    });
+    expect(r.isError).toBe(true);
+    expect(payload(r).code).toBe("dispatch_failed");
+    expect(text(r)).toContain("exactly one file");
+    expect(rt.jobStore.list()).toHaveLength(0);
   });
 
   test("agy kind image + audio[] is refused with unsupported_modality naming the kind", async () => {

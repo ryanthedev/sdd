@@ -31,6 +31,10 @@
  * `injectContract` BEFORE `buildArgs` (src/lib/jobs.ts) — any non-identity
  * contract would corrupt the path argv element (yt-dlp / whisper precedent).
  *
+ * INPUT PRECEDENCE: a single `opts.audio` attachment wins over the prompt (which
+ * then never reaches argv); without one the prompt-is-the-path contract above
+ * applies. Multiple attachments or `images`/`video` are refused (whisper precedent).
+ *
  * OUTPUT-PATH BRIDGE: `parseResult` receives no `opts`, so — unlike whisper,
  * which has to scrape mlx_whisper's argparse debug line — this adapter owns
  * its script and simply has it print `SDD_SHAZAM_RESULT:<abs json path>` as

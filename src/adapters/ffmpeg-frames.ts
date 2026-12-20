@@ -12,6 +12,10 @@
  * would corrupt the path argv element (yt-dlp precedent). ffmpeg is a real
  * CLI, not an NL-instructable harness, so there is no contract text to inject.
  *
+ * INPUT PRECEDENCE: a single `opts.video` attachment wins over the prompt (which
+ * then never reaches argv); without one the prompt-is-the-path contract above
+ * applies. Multiple attachments or `images`/`audio` are refused (whisper precedent).
+ *
  * OUTPUT-PATH BRIDGE (the first load-bearing design decision of this file):
  * `parseResult(stdout, stderr, exitCode)` receives no `opts` (confirmed at
  * src/lib/jobs.ts:358), so — like whisper.ts — it needs a channel back to

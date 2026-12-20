@@ -1,6 +1,7 @@
 /**
- * Media modality declarations on the shipped adapters: grok (image), whisper
- * and shazam (audio), ffmpeg-frames (video). Checks both the raw module export
+ * Media modality declarations on the shipped adapters: whisper and shazam
+ * (audio), ffmpeg-frames (video), and grok (NONE — it once advertised image,
+ * but no grok kind forwards opts.images, so the claim was false and removed). Checks both the raw module export
  * and what discovery threads onto the `Adapter` from the real adapters dir.
  */
 import { expect, test } from "bun:test";
@@ -16,7 +17,6 @@ import * as ffmpegFrames from "../src/adapters/ffmpeg-frames.ts";
 const ADAPTERS_DIR = join(import.meta.dir, "..", "src", "adapters");
 
 const EXPECTED: ReadonlyArray<{ name: string; exported: AdapterModalities | undefined; want: AdapterModalities }> = [
-  { name: "grok", exported: grok.modalities, want: { image: true } },
   { name: "whisper", exported: whisper.modalities, want: { audio: true } },
   { name: "shazam", exported: shazam.modalities, want: { audio: true } },
   { name: "ffmpeg-frames", exported: ffmpegFrames.modalities, want: { video: true } },
@@ -47,7 +47,12 @@ test("discovery: modality declarations do not leak onto other media adapters", (
   expect(byName.get("yt-dlp")?.modalities).toBeUndefined();
 });
 
-test("discovery: grok keeps its kinds alongside the modality declaration", () => {
+test("grok declares no input modalities: no kind forwards attachments", () => {
+  expect("modalities" in grok).toBe(false);
+  expect(discovered().get("grok")?.modalities).toBeUndefined();
+});
+
+test("discovery: grok keeps its kinds", () => {
   const adapter = discovered().get("grok");
   expect(Object.keys(adapter?.capabilities ?? {}).sort()).toEqual(["default", "image"]);
 });

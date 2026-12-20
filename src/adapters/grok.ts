@@ -14,7 +14,7 @@
  * `-m <model>`. Omitting it keeps the CLI's default model
  * (grok-4.20-*-non-reasoning today). Available ids come from `grok models`.
  */
-import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
@@ -136,13 +136,12 @@ export const defaultKind = DEFAULT_KIND;
 
 export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
 
-/**
- * Input media grok accepts alongside its prompt — harness-level advertisement
- * only. NOT declared on any capability: neither kind forwards `opts.images`
- * (grok 1.0.77 `--help` has no image/attach flag), so dispatch refuses images
- * sent to grok rather than succeeding without them.
+/*
+ * NO `modalities` export, deliberately: neither kind forwards `opts.images`
+ * (grok 1.0.77 `--help` has no image/attach flag), so advertising image input
+ * would let list_adapters and routing promise media grok never receives.
+ * Declare it on a capability only once a kind actually attaches the files.
  */
-export const modalities: AdapterModalities = { image: true };
 
 const _check: MultiAdapterModule = {
   name,
@@ -152,6 +151,5 @@ const _check: MultiAdapterModule = {
   envAllowlist,
   readModels,
   parseModels,
-  modalities,
 };
 void _check;

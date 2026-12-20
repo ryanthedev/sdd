@@ -151,6 +151,19 @@ describe("per-capability modalities on the real adapters", () => {
     expect(unitModalities("yt-dlp")).toBeUndefined();
   });
 
+  test("invariant: harness-level modalities == union of its capabilities' modalities", () => {
+    // Advertised (list_adapters) must equal consumed (dispatch): a harness flag no
+    // kind honours is a false promise; a kind flag the harness hides is invisible.
+    for (const a of byName.values()) {
+      const union: Record<string, true> = {};
+      for (const cap of Object.values(a.capabilities)) {
+        for (const [k, v] of Object.entries(cap.modalities ?? {})) if (v === true) union[k] = true;
+      }
+      const advertised = Object.fromEntries(Object.entries(a.modalities ?? {}).filter(([, v]) => v === true));
+      expect(advertised, a.name).toEqual(union);
+    }
+  });
+
   test("discovery rejects a capability with a malformed modalities declaration", () => {
     const dir = mkdtempSync(join(tmpdir(), "sdd-capmod-"));
     tempDirs.push(dir);
