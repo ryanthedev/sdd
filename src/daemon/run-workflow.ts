@@ -21,7 +21,10 @@ import {
   type WorkflowContext,
   type WorkflowSharedContext,
 } from "@restatedev/restate-sdk/fetch";
-import { DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
+import { DEFAULT_ENGINE_CONCURRENCY } from "../decisions/engine.ts";
+import { DEFAULT_MAX_COST_USD } from "../decisions/schema.ts";
+import type { DecisionItem, DecisionQuestion, DecisionRequest, DecisionResponse } from "../decisions/types.ts";
+import { DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor, type EvaluateDecisionOptions } from "./executor.ts";
 import {
   DEFAULT_DAEMON_CONFIG,
   type DaemonEffort,
@@ -113,11 +116,25 @@ export interface WaitSignalWorkflowStep extends RunWorkflowStepBase {
   timeoutMs?: number;
 }
 
+export interface DecideWorkflowStep extends RunWorkflowStepBase {
+  kind: "decide";
+  questions: DecisionQuestion[];
+  /** Items to evaluate; text parts support `{{steps.<k>.summary}}` and `{{signals.<name>}}` interpolation. */
+  items: DecisionItem[];
+  provider?: string;
+  model?: string;
+  maxCostUsd?: number;
+  concurrency?: number;
+  cwd?: string;
+  allowFallback?: boolean;
+}
+
 export type RunWorkflowStep =
   | DispatchWorkflowStep
   | SessionTurnWorkflowStep
   | SleepWorkflowStep
-  | WaitSignalWorkflowStep;
+  | WaitSignalWorkflowStep
+  | DecideWorkflowStep;
 
 export interface RunWorkflowInput {
   steps: RunWorkflowStep[];
@@ -147,6 +164,7 @@ export interface RunWorkflowStepOutput {
   summary: string;
   dispatch?: HarnessDispatchOutput;
   sessionTurn?: SessionTurnResult;
+  decision?: DecisionResponse;
   signalPayload?: unknown;
   sleptMs?: number;
   error?: string;
@@ -222,6 +240,53 @@ export function interpolateTemplate(template: string, context: TemplateContext):
     if (!Object.prototype.hasOwnProperty.call(context.signals, rawName)) return match;
     return formatSignalPayload(context.signals[rawName]);
   });
+}
+
+/**
+ * Interpolate `{{steps.<key>.summary}}` and `{{signals.<name>}}` placeholders
+ * in every text part of a `decide` step's items without mutating the input.
+ */
+export function interpolateDecisionItems(
+  items: readonly DecisionItem[],
+  context: TemplateContext,
+): DecisionItem[] {
+  return items.map((item) => ({
+    ...item,
+    parts: item.parts.map((part) =>
+      part.type === "text" ? { ...part, text: interpolateTemplate(part.text, context) } : part,
+    ),
+  }));
+}
+
+/**
+ * Format a `DecisionResponse` into a deterministic, concise summary string
+ * suitable for `{{steps.<key>.summary}}` interpolation in downstream steps.
+ */
+export function formatDecisionSummary(response: DecisionResponse): string {
+  if (response.results.length === 0) {
+    return `${response.provider}/${response.model}: 0 items`;
+  }
+  return response.results
+    .map((item) => {
+      if (!item.ok) {
+        const prefix = item.errorCode ? `${item.errorCode}: ` : "";
+        return `${item.id}: failed (${prefix}${item.error})`;
+      }
+      const formatted = Object.entries(item.answers).map(([qId, ans]) => {
+        switch (ans.type) {
+          case "boolean":
+            return `${qId}=${ans.answer} (p=${ans.probability.toFixed(2)})`;
+          case "choice": {
+            const prob = ans.probabilities[ans.choice];
+            return prob !== undefined ? `${qId}=${ans.choice} (p=${prob.toFixed(2)})` : `${qId}=${ans.choice}`;
+          }
+          case "score":
+            return `${qId}=${ans.expectedScore.toFixed(2)}`;
+        }
+      });
+      return `${item.id}: ${formatted.join(", ")}`;
+    })
+    .join("\n");
 }
 
 function isQuotaError(code: DaemonErrorCode | undefined): boolean {
@@ -305,6 +370,46 @@ function validateInput(input: RunWorkflowInput): void {
         }
         if (step.timeoutMs !== undefined && (!Number.isFinite(step.timeoutMs) || step.timeoutMs <= 0)) {
           throw new TerminalError(`RunWorkflow: wait_signal step "${step.key}" timeoutMs must be positive`, {
+            errorCode: 400,
+          });
+        }
+        break;
+      case "decide":
+        if (!Array.isArray(step.questions) || step.questions.length === 0) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" requires a non-empty questions array`, {
+            errorCode: 400,
+          });
+        }
+        for (let qIdx = 0; qIdx < step.questions.length; qIdx++) {
+          const q = step.questions[qIdx];
+          if (!q || typeof q.id !== "string" || q.id.trim() === "" || typeof q.instructions !== "string" || q.instructions.trim() === "") {
+            throw new TerminalError(
+              `RunWorkflow: decide step "${step.key}" question at index ${qIdx} requires non-empty id and instructions`,
+              { errorCode: 400 },
+            );
+          }
+        }
+        if (!Array.isArray(step.items) || step.items.length === 0) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" requires a non-empty items array`, {
+            errorCode: 400,
+          });
+        }
+        for (let itemIdx = 0; itemIdx < step.items.length; itemIdx++) {
+          const item = step.items[itemIdx];
+          if (!item || typeof item.id !== "string" || item.id.trim() === "" || !Array.isArray(item.parts) || item.parts.length === 0) {
+            throw new TerminalError(
+              `RunWorkflow: decide step "${step.key}" item at index ${itemIdx} requires a non-empty id and parts array`,
+              { errorCode: 400 },
+            );
+          }
+        }
+        if (step.maxCostUsd !== undefined && (!Number.isFinite(step.maxCostUsd) || step.maxCostUsd <= 0)) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" maxCostUsd must be positive`, {
+            errorCode: 400,
+          });
+        }
+        if (step.concurrency !== undefined && (!Number.isInteger(step.concurrency) || step.concurrency < 1)) {
+          throw new TerminalError(`RunWorkflow: decide step "${step.key}" concurrency must be a positive integer`, {
             errorCode: 400,
           });
         }
@@ -619,6 +724,96 @@ async function executeWaitSignalStep(
   };
 }
 
+async function executeDecideStep(
+  ctx: RunWorkflowCtx,
+  exec: DaemonExecutor,
+  step: DecideWorkflowStep,
+  templateCtx: TemplateContext,
+  input: RunWorkflowInput,
+): Promise<RunWorkflowStepOutput> {
+  const evaluateDecision = exec.evaluateDecision;
+  if (!evaluateDecision) {
+    throw new TerminalError(
+      `RunWorkflow: decide step "${step.key}" requires executor.evaluateDecision`,
+      { errorCode: 501 },
+    );
+  }
+
+  const items = interpolateDecisionItems(step.items, templateCtx);
+  const request: DecisionRequest = {
+    ...(step.provider !== undefined ? { provider: step.provider } : {}),
+    ...(step.model !== undefined ? { model: step.model } : {}),
+    questions: step.questions,
+    items,
+    maxCostUsd: step.maxCostUsd ?? DEFAULT_MAX_COST_USD,
+    dryRun: false,
+    concurrency: step.concurrency ?? DEFAULT_ENGINE_CONCURRENCY,
+  };
+  const cwd = step.cwd ?? input.cwd;
+  const evalOpts: EvaluateDecisionOptions = {
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(step.provider !== undefined ? { provider: step.provider } : {}),
+    ...(step.allowFallback !== undefined ? { fallback: step.allowFallback } : {}),
+    ...(step.concurrency !== undefined ? { concurrency: step.concurrency } : {}),
+  };
+
+  // Every decide call runs strictly inside ctx.run(step.key, ...) so Restate
+  // replays return the journaled outcome without re-billing decision APIs.
+  const outcome = await ctx.run(step.key, async () => {
+    try {
+      return await evaluateDecision(request, evalOpts);
+    } catch (err) {
+      if (err instanceof DaemonExecutorError) {
+        throw new TerminalError(err.message, { errorCode: 400 });
+      }
+      throw err;
+    }
+  });
+
+  if (!outcome.ok) {
+    const errorMessage = `${outcome.code}: ${outcome.error}`;
+    return {
+      kind: "decide",
+      status: "failed",
+      summary: errorMessage,
+      error: errorMessage,
+    };
+  }
+
+  if (outcome.dryRun) {
+    return {
+      kind: "decide",
+      status: "done",
+      summary: `${outcome.provider}/${outcome.model}: dry run`,
+    };
+  }
+
+  const response = outcome.response;
+  const summary = formatDecisionSummary(response);
+  if (response.summary.ok === 0 && (response.summary.failed > 0 || response.summary.skipped > 0)) {
+    const firstFailed = response.results.find((r) => !r.ok);
+    const reason = firstFailed && !firstFailed.ok
+      ? `${firstFailed.errorCode ? `${firstFailed.errorCode}: ` : ""}${firstFailed.error}`
+      : response.summary.stopped
+        ? `stopped: ${response.summary.stopped}`
+        : "all decision items failed";
+    return {
+      kind: "decide",
+      status: "failed",
+      summary,
+      decision: response,
+      error: reason,
+    };
+  }
+
+  return {
+    kind: "decide",
+    status: "done",
+    summary,
+    decision: response,
+  };
+}
+
 // ── Handler factory & Restate workflow definition ───────────────────────────
 
 export interface RunWorkflowHandlers {
@@ -690,6 +885,10 @@ export function createRunWorkflowHandlers(
             }
             case "wait_signal": {
               stepOutput = await executeWaitSignalStep(ctx, step, state, signals);
+              break;
+            }
+            case "decide": {
+              stepOutput = await executeDecideStep(ctx, exec, step, templateCtx, input);
               break;
             }
           }

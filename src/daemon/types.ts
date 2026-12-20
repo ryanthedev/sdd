@@ -11,6 +11,8 @@
  * merge, so the services and their tests can depend on it without side effects.
  */
 
+import type { DecisionItem, DecisionQuestion, DecisionResponse } from "../decisions/types.ts";
+
 /** What a durable step does when its harness reports a quota/rate-limit wall. */
 export type QuotaPolicy = "fail" | "wait" | "fallback";
 
@@ -364,9 +366,31 @@ export interface WaitSignalStepSpec extends StepBase {
   timeoutMs?: number;
 }
 
-export type WorkflowStepSpec = DispatchStepSpec | SessionTurnStepSpec | SleepStepSpec | WaitSignalStepSpec;
+export interface DecideStepSpec extends StepBase {
+  kind: "decide";
+  type?: "decide";
+  /** Unique step key (used for `ctx.run` memoization and `{{steps.<key>.summary}}`). */
+  key: string;
+  questions: DecisionQuestion[];
+  /** Items to evaluate; text parts support `{{steps.<k>.summary}}` and `{{signals.<name>}}` interpolation. */
+  items: DecisionItem[];
+  provider?: string;
+  model?: string;
+  maxCostUsd?: number;
+  concurrency?: number;
+  cwd?: string;
+  allowFallback?: boolean;
+  continueOnError?: boolean;
+}
 
-export type WorkflowStepType = WorkflowStepSpec["type"];
+export type WorkflowStepSpec =
+  | DispatchStepSpec
+  | SessionTurnStepSpec
+  | SleepStepSpec
+  | WaitSignalStepSpec
+  | DecideStepSpec;
+
+export type WorkflowStepType = "dispatch" | "session_turn" | "sleep" | "wait_signal" | "decide";
 
 export interface RunWorkflowInput {
   steps: WorkflowStepSpec[];
@@ -408,6 +432,7 @@ export interface WorkflowStepResult {
   status: "done" | "failed" | "skipped";
   output?: HarnessDispatchOutput;
   turn?: SessionTurnResult;
+  decision?: DecisionResponse;
   /** Payload a `wait_signal` step was resumed with. */
   signalPayload?: string;
   error?: string;

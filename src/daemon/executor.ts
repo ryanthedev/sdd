@@ -19,6 +19,8 @@
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.ts";
+import { runDecisionBatch, type DecisionBatchOpts, type DecisionBatchOutcome } from "../decisions/engine.ts";
+import type { DecisionRequest } from "../decisions/types.ts";
 import { activeCooldown, clearCooldown, parseResetDurationMs, recordCooldown } from "../lib/cooldown.ts";
 import { appendQuotaSample, appendRouteSelection } from "../lib/credit-policy.ts";
 import { readAdapterLimits } from "../lib/limits.ts";
@@ -42,6 +44,8 @@ import type {
 
 // ── Port ────────────────────────────────────────────────────────────────────
 
+export type EvaluateDecisionOptions = Partial<DecisionBatchOpts>;
+
 export interface DaemonExecutor {
   /**
    * Current health of one harness's credit pool (meter + cooldown only). Never
@@ -62,6 +66,8 @@ export interface DaemonExecutor {
   recordRouteCommit(commit: RouteCommit): Promise<void>;
   /** Discovered harnesses as JSON summaries. */
   listAdapters(): Promise<AdapterSummary[]>;
+  /** Evaluate a typed decision batch via the decision engine. */
+  evaluateDecision?(req: DecisionRequest, opts?: EvaluateDecisionOptions): Promise<DecisionBatchOutcome>;
 }
 
 export type DaemonExecutorErrorCode =
@@ -298,6 +304,18 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         if (a.effortLevels !== undefined) s.effortLevels = [...a.effortLevels];
         return s;
       });
+    },
+
+    async evaluateDecision(req, evalOpts = {}) {
+      const batchOpts: DecisionBatchOpts = {
+        ...evalOpts,
+        cwd: evalOpts.cwd ?? process.cwd(),
+        ...(evalOpts.ledgerPath === undefined && rt.ledgerPath !== undefined ? { ledgerPath: rt.ledgerPath } : {}),
+        ...(evalOpts.budgetPath === undefined && rt.budgetPath !== undefined ? { budgetPath: rt.budgetPath } : {}),
+        ...(evalOpts.cooldownPath === undefined && rt.cooldownPath !== undefined ? { cooldownPath: rt.cooldownPath } : {}),
+        ...(evalOpts.now === undefined ? { now } : {}),
+      };
+      return runDecisionBatch(req, batchOpts);
     },
   };
 }
