@@ -1,0 +1,340 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createDaemonClient,
+  DAEMON_SERVICE_NAMES,
+  defaultDaemonConfig,
+  isDaemonHealthy,
+  probeDaemonHealth,
+} from "../src/daemon/client.ts";
+import type { DaemonExecutor } from "../src/daemon/executor.ts";
+import * as daemon from "../src/daemon/index.ts";
+import { bootstrapQuotaPolling, createWorkerFetch, registerDeployment, startWorker } from "../src/daemon/worker.ts";
+
+const MANIFEST_ACCEPT = "application/vnd.restate.endpointmanifest.v4+json";
+
+/** Executor that must never be reached by these tests (no handler is invoked). */
+function unreachableExecutor(): DaemonExecutor {
+  const fail = (): never => {
+    throw new Error("executor should not be called in worker tests");
+  };
+  return {
+    probeLimits: async () => fail(),
+    executeHarness: async () => fail(),
+    route: async () => fail(),
+    recordCooldown: async () => fail(),
+    recordRouteCommit: async () => fail(),
+    listAdapters: async () => fail(),
+  };
+}
+
+type Served = ReturnType<typeof Bun.serve>;
+
+function serveLocal(fetch: (req: Request) => Response | Promise<Response>): Served {
+  return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+}
+
+function baseUrl(s: Served): string {
+  return `http://127.0.0.1:${s.port}`;
+}
+
+describe("worker /healthz", () => {
+  test("startWorker binds 127.0.0.1 by default and answers /healthz", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0, version: "9.9.9" });
+    try {
+      expect(worker.hostname).toBe("127.0.0.1");
+      expect(worker.port).toBeGreaterThan(0);
+      expect(worker.url).toBe(`http://127.0.0.1:${worker.port}`);
+      const res = await fetch(`${worker.url}/healthz`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        ok: true,
+        version: "9.9.9",
+        services: ["QuotaPool", "Session", "RunWorkflow", "HarnessService"],
+      });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("version defaults to the plugin manifest version", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0 });
+    try {
+      const body: unknown = await (await fetch(`${worker.url}/healthz`)).json();
+      const { readVersion } = await import("../src/register.ts");
+      expect(body).toMatchObject({ ok: true, version: readVersion() });
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("stop is idempotent", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0, version: "x" });
+    try {
+      await worker.stop();
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  test("rejects an out-of-range listen port", async () => {
+    await expect(startWorker({ exec: unreachableExecutor(), port: 70_000, version: "x" })).rejects.toThrow(RangeError);
+  });
+});
+
+describe("worker Restate endpoint", () => {
+  test("/discover over Bun.serve lists all four services", async () => {
+    const server = serveLocal(createWorkerFetch({ exec: unreachableExecutor() }, "1.0.0"));
+    try {
+      const res = await fetch(`${baseUrl(server)}/discover`, { headers: { accept: MANIFEST_ACCEPT } });
+      expect(res.status).toBe(200);
+      const manifest = (await res.json()) as {
+        protocolMode?: string;
+        services: Array<{ name: string; ty: string; handlers: Array<{ name: string }> }>;
+      };
+      const byName = new Map(manifest.services.map((s) => [s.name, s]));
+      expect([...byName.keys()].sort()).toEqual([...DAEMON_SERVICE_NAMES].sort());
+      expect(byName.get("QuotaPool")?.ty).toBe("VIRTUAL_OBJECT");
+      expect(byName.get("Session")?.ty).toBe("VIRTUAL_OBJECT");
+      expect(byName.get("RunWorkflow")?.ty).toBe("WORKFLOW");
+      expect(byName.get("HarnessService")?.ty).toBe("SERVICE");
+      expect(byName.get("HarnessService")?.handlers.map((h) => h.name).sort()).toEqual(["dispatch", "ensemble", "route"]);
+      expect(manifest.protocolMode).toBe("REQUEST_RESPONSE");
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test("non-GET /healthz falls through to the Restate handler", async () => {
+    const server = serveLocal(createWorkerFetch({ exec: unreachableExecutor() }, "1.0.0"));
+    try {
+      const res = await fetch(`${baseUrl(server)}/healthz`, { method: "POST" });
+      expect(res.status).not.toBe(200);
+      await res.body?.cancel();
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
+
+describe("registerDeployment", () => {
+  test("POSTs { uri, force: true } to <admin>/deployments and parses the answer", async () => {
+    const seen: Array<{ method: string; path: string; contentType: string | null; body: unknown }> = [];
+    const admin = serveLocal(async (req) => {
+      seen.push({
+        method: req.method,
+        path: new URL(req.url).pathname,
+        contentType: req.headers.get("content-type"),
+        body: await req.json(),
+      });
+      return Response.json({ id: "dp_123", services: [{ name: "QuotaPool" }, { name: "HarnessService" }] }, { status: 201 });
+    });
+    try {
+      const reg = await registerDeployment(`${baseUrl(admin)}/`, "http://127.0.0.1:9080");
+      expect(seen).toHaveLength(1);
+      expect(seen[0]?.method).toBe("POST");
+      expect(seen[0]?.path).toBe("/deployments");
+      expect(seen[0]?.contentType).toBe("application/json");
+      expect(seen[0]?.body).toMatchObject({ uri: "http://127.0.0.1:9080", force: true });
+      expect(reg.id).toBe("dp_123");
+      expect(reg.services).toEqual(["QuotaPool", "HarnessService"]);
+    } finally {
+      await admin.stop(true);
+    }
+  });
+
+  test("throws with the admin's error body on a non-2xx answer", async () => {
+    const admin = serveLocal(() => new Response("discovery failed: connection refused", { status: 400 }));
+    try {
+      await expect(registerDeployment(baseUrl(admin), "http://127.0.0.1:1")).rejects.toThrow(
+        /registration failed \(400.*discovery failed: connection refused/,
+      );
+    } finally {
+      await admin.stop(true);
+    }
+  });
+
+  test("worker + mock admin: registration targets the worker's real URL", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0, version: "x" });
+    const discovered: number[] = [];
+    const admin = serveLocal(async (req) => {
+      const body = (await req.json()) as { uri: string };
+      // Act like Restate: call the worker's /discover before acknowledging.
+      const res = await fetch(`${body.uri}/discover`, { headers: { accept: MANIFEST_ACCEPT } });
+      discovered.push(res.status);
+      await res.body?.cancel();
+      return Response.json({ id: "dp_live", services: [] });
+    });
+    try {
+      const reg = await registerDeployment(baseUrl(admin), worker.url);
+      expect(reg.id).toBe("dp_live");
+      expect(discovered).toEqual([200]);
+    } finally {
+      await admin.stop(true);
+      await worker.stop();
+    }
+  });
+});
+
+describe("bootstrapQuotaPolling", () => {
+  test("sends QuotaPool/<adapter>/startPolling for each adapter and reports per-adapter failures", async () => {
+    const paths: string[] = [];
+    const ingress = serveLocal(async (req) => {
+      const path = new URL(req.url).pathname;
+      paths.push(path);
+      await req.text();
+      if (path.includes("/bad/")) return new Response("boom", { status: 500 });
+      return Response.json({ invocationId: `inv_${paths.length}`, status: "Accepted" });
+    });
+    try {
+      const results = await bootstrapQuotaPolling(baseUrl(ingress), ["codex", "bad"], { intervalMs: 60_000 });
+      expect(paths.sort()).toEqual(["/QuotaPool/bad/startPolling/send", "/QuotaPool/codex/startPolling/send"]);
+      expect(results[0]).toEqual({ adapter: "codex", ok: true });
+      expect(results[1]?.adapter).toBe("bad");
+      expect(results[1]?.ok).toBe(false);
+      expect(results[1]?.error).toBeString();
+    } finally {
+      await ingress.stop(true);
+    }
+  });
+});
+
+describe("daemon client", () => {
+  test("isDaemonHealthy is true when worker /healthz and restate ingress both answer", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0, version: "2.0.0" });
+    const ingress = serveLocal((req) =>
+      new URL(req.url).pathname === "/restate/health" ? new Response("{}") : new Response("nope", { status: 404 }),
+    );
+    try {
+      expect(await isDaemonHealthy(baseUrl(ingress), worker.url)).toBe(true);
+      const detail = await probeDaemonHealth(baseUrl(ingress), worker.url);
+      expect(detail).toEqual({ healthy: true, worker: true, restate: true, version: "2.0.0", services: [...DAEMON_SERVICE_NAMES] });
+    } finally {
+      await ingress.stop(true);
+      await worker.stop();
+    }
+  });
+
+  test("unhealthy when either side is down", async () => {
+    const worker = await startWorker({ exec: unreachableExecutor(), port: 0, version: "x" });
+    const deadIngress = serveLocal(() => new Response("down", { status: 503 }));
+    try {
+      const detail = await probeDaemonHealth(baseUrl(deadIngress), worker.url);
+      expect(detail).toMatchObject({ healthy: false, worker: true, restate: false });
+    } finally {
+      await deadIngress.stop(true);
+      await worker.stop();
+    }
+    // Worker gone: connection refused on its old port.
+    const ingress = serveLocal(() => new Response("{}"));
+    try {
+      const detail = await probeDaemonHealth(baseUrl(ingress), worker.url);
+      expect(detail).toMatchObject({ healthy: false, worker: false, restate: true });
+    } finally {
+      await ingress.stop(true);
+    }
+  });
+
+  test("a /healthz without ok:true is not healthy", async () => {
+    const fake = serveLocal(() => Response.json({ ok: false }));
+    try {
+      expect(await isDaemonHealthy(baseUrl(fake), baseUrl(fake))).toBe(false);
+    } finally {
+      await fake.stop(true);
+    }
+  });
+
+  test("a hung endpoint reads unhealthy within the timeout", async () => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const slow = serveLocal(
+      () => new Promise<Response>((resolve) => timers.push(setTimeout(() => resolve(new Response("{}")), 2_000))),
+    );
+    try {
+      const started = performance.now();
+      expect(await isDaemonHealthy(baseUrl(slow), baseUrl(slow), 100)).toBe(false);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await slow.stop(true);
+    }
+  });
+
+  test("typed client calls the ingress at /<Service>/<key>/<handler>", async () => {
+    const calls: Array<{ path: string; body: string }> = [];
+    const ingress = serveLocal(async (req) => {
+      const path = new URL(req.url).pathname;
+      calls.push({ path, body: await req.text() });
+      if (path === "/QuotaPool/codex/getState") return Response.json({ adapter: "codex", pollingActive: false });
+      if (path === "/HarnessService/route") return Response.json({ decision: { ok: true } });
+      if (path === "/RunWorkflow/run-1/status") return Response.json({ runId: "run-1" });
+      return new Response("not found", { status: 404 });
+    });
+    try {
+      const client = createDaemonClient(baseUrl(ingress));
+      expect(await client.getQuotaPoolState("codex")).toMatchObject({ adapter: "codex" });
+      expect(await client.route({ profile: "fast" })).toMatchObject({ decision: { ok: true } });
+      expect(await client.runStatus("run-1")).toMatchObject({ runId: "run-1" });
+      expect(calls.map((c) => c.path)).toEqual(["/QuotaPool/codex/getState", "/HarnessService/route", "/RunWorkflow/run-1/status"]);
+      expect(JSON.parse(calls[1]?.body ?? "null")).toEqual({ profile: "fast" });
+    } finally {
+      await ingress.stop(true);
+    }
+  });
+});
+
+describe("defaultDaemonConfig", () => {
+  test("defaults every address to 127.0.0.1", () => {
+    const cfg = defaultDaemonConfig({});
+    expect(cfg.host).toBe("127.0.0.1");
+    expect(cfg.workerPort).toBe(9080);
+    expect(cfg.ingressUrl).toBe("http://127.0.0.1:8080");
+    expect(cfg.adminUrl).toBe("http://127.0.0.1:9070");
+    expect(cfg.workerUrl).toBe("http://127.0.0.1:9080");
+    expect(cfg.restateIngressPort).toBe(8080);
+    expect(cfg.restateAdminPort).toBe(9070);
+  });
+
+  test("blank env values keep the loopback defaults", () => {
+    const cfg = defaultDaemonConfig({ SDD_DAEMON_HOST: "  ", SDD_WORKER_PORT: "", SDD_RESTATE_URL: "" });
+    expect(cfg.host).toBe("127.0.0.1");
+    expect(cfg.workerPort).toBe(9080);
+    expect(cfg.ingressUrl).toBe("http://127.0.0.1:8080");
+  });
+
+  test("reads SDD_DAEMON_HOST / SDD_WORKER_PORT / SDD_RESTATE_URL / SDD_RESTATE_ADMIN_URL", () => {
+    const cfg = defaultDaemonConfig({
+      SDD_DAEMON_HOST: "0.0.0.0",
+      SDD_WORKER_PORT: "9999",
+      SDD_RESTATE_URL: "http://10.0.0.5:18080/",
+      SDD_RESTATE_ADMIN_URL: "http://10.0.0.5:19070",
+    });
+    expect(cfg.host).toBe("0.0.0.0");
+    expect(cfg.workerPort).toBe(9999);
+    expect(cfg.workerUrl).toBe("http://0.0.0.0:9999");
+    expect(cfg.ingressUrl).toBe("http://10.0.0.5:18080");
+    expect(cfg.adminUrl).toBe("http://10.0.0.5:19070");
+    expect(cfg.restateIngressPort).toBe(18080);
+    expect(cfg.restateAdminPort).toBe(19070);
+  });
+
+  test("malformed values throw instead of falling back", () => {
+    expect(() => defaultDaemonConfig({ SDD_WORKER_PORT: "80x" })).toThrow(RangeError);
+    expect(() => defaultDaemonConfig({ SDD_WORKER_PORT: "70000" })).toThrow(RangeError);
+    expect(() => defaultDaemonConfig({ SDD_RESTATE_URL: "not a url" })).toThrow(TypeError);
+    expect(() => defaultDaemonConfig({ SDD_RESTATE_ADMIN_URL: "ftp://x" })).toThrow(TypeError);
+  });
+});
+
+describe("daemon barrel", () => {
+  test("re-exports worker, client and service factories", () => {
+    expect(typeof daemon.startWorker).toBe("function");
+    expect(typeof daemon.registerDeployment).toBe("function");
+    expect(typeof daemon.bootstrapQuotaPolling).toBe("function");
+    expect(typeof daemon.createDaemonClient).toBe("function");
+    expect(typeof daemon.isDaemonHealthy).toBe("function");
+    expect(typeof daemon.defaultDaemonConfig).toBe("function");
+    expect(typeof daemon.createQuotaPoolObject).toBe("function");
+    expect(typeof daemon.createSessionObject).toBe("function");
+    expect(typeof daemon.createRunWorkflow).toBe("function");
+    expect(typeof daemon.createHarnessService).toBe("function");
+  });
+});
