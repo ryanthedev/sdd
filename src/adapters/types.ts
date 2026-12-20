@@ -262,6 +262,12 @@ export interface Adapter {
    * own `modalities`. Absent flag = unsupported.
    */
   modalities?: AdapterModalities;
+
+  /**
+   * True when this harness can honor the session opts (`stateful`,
+   * `sessionId`, `resumeSessionId`, `forkSession`). Absent = stateless.
+   */
+  supportsSessions?: boolean;
 }
 
 /**
@@ -292,6 +298,7 @@ export interface FlatAdapterModule extends Capability {
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
   modalities?: AdapterModalities;
+  supportsSessions?: boolean;
 }
 
 export interface MultiAdapterModule {
@@ -310,6 +317,7 @@ export interface MultiAdapterModule {
   readModels?: ModelsProbe;
   parseModels?(raw: unknown): ModelInfo[];
   modalities?: AdapterModalities;
+  supportsSessions?: boolean;
 }
 
 export type AdapterModule = FlatAdapterModule | MultiAdapterModule;

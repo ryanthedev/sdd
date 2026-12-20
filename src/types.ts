@@ -43,6 +43,11 @@ export interface AdapterResult {
   errorCode?: ErrorCode;
   /** Parsed & validated JSON payload when `opts.outputSchema` was requested. */
   structuredOutput?: unknown;
+  /**
+   * The harness's own conversation/session id, when the harness reports one
+   * and the adapter can parse it. Absent for stateless harnesses.
+   */
+  vendorSessionId?: string;
 }
 
 /**
@@ -75,6 +80,14 @@ export interface DispatchOpts {
   audio?: string[];
   /** Input video file paths; validated by `resolveMediaPaths` before spawn. */
   video?: string[];
+  /** Request a stateful session. Absent = stateless (today's behavior). */
+  stateful?: boolean;
+  /** Session id for this dispatch. */
+  sessionId?: string;
+  /** Session id to resume. */
+  resumeSessionId?: string;
+  /** Fork the resumed session instead of continuing it. */
+  forkSession?: boolean;
   [k: string]: unknown;
 }
 

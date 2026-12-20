@@ -119,6 +119,12 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     missing.push("supportsReadOnly");
   }
 
+  // Optional session capability flag; present → must be a boolean, like `supportsReadOnly`.
+  const supportsSessions = mod.supportsSessions;
+  if (supportsSessions !== undefined && typeof supportsSessions !== "boolean") {
+    missing.push("supportsSessions");
+  }
+
   const readOnlyNote = mod.readOnlyNote;
   if (readOnlyNote !== undefined && typeof readOnlyNote !== "string") {
     missing.push("readOnlyNote");
@@ -180,6 +186,7 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     readModels: isModelsProbe(readModels) ? readModels : undefined,
     parseModels: typeof parseModels === "function" ? (parseModels as Adapter["parseModels"]) : undefined,
     modalities: modalities ?? undefined,
+    supportsSessions: typeof supportsSessions === "boolean" ? supportsSessions : undefined,
   };
 }
 
