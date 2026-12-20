@@ -150,6 +150,34 @@ bun run sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [-
 - Reading the budget without spending: a `decide` dry run returns `budget` (`limits`, `spend` with `usd24h`,
   `usdMonth`, `jobs24h`, `unknownCostJobs24h`, and `capUsd`) for the provider it routed to.
 
+### Adapter job admission
+
+Dispatch, ensemble, adapter checks and daemon execution share one JobStore admission check.
+It applies when the resolved capability declares `estimateCost` or the budget file contains the
+adapter's own block. A usage parser alone leaves legacy adapters unchanged. Configure both
+`dailyUsd` and `monthlyUsd` for a new paid adapter. Without an estimator, set
+`allowUnpricedModels: true` to permit a $0.25 reservation per job. An unreadable budget file
+prevents determining which adapters have limits and blocks admission.
+
+Pass a positive `maxCostUsd` to dispatch to further limit the estimate. By default the smaller
+remaining daily or monthly balance applies. This checks the estimate before spawn and cannot
+cap a vendor's actual bill. A refusal returns `budget_refused` and is terminal for workflows.
+The gate checks available funds without running a prompt estimator.
+
+With `dryRun: true`, dispatch returns `estimateUsd` and `budget` (both null for legacy jobs).
+Inspect `budget.allowed` and `budget.reason` even on HTTP 200. A preview has no job ID,
+reservation or route-history commit. POST `/v1/dispatch` rejects combining it with `wait: true`.
+
+Admission reads every nonblank JSONL line strictly. Only a missing ledger means zero.
+Dangling links, read failures and corrupt entries block admission. Reports still skip bad lines.
+A SQLite transaction in `<ledger>.reservations.sqlite` serializes the budget check and hold
+across processes sharing that ledger. Holds expire one minute after the job timeout
+(default 24 hours) to allow termination and output draining. A confirmed ledger append releases
+the hold. A failed write leaves it until expiry. Pre-spawn setup failure releases it immediately.
+For missing usage or a null billed cost, settlement records the greater of the estimate and
+$0.25, with `unknownCalls` marking the estimate. Explicit zero calls with null cost remain free.
+Decision batches retain their separate concurrency rules above.
+
 ## 5. Governor state.json addition
 
 ```jsonc

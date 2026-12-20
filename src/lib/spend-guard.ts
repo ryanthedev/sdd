@@ -1,0 +1,115 @@
+import type { WorkUnit } from "../adapters/types.ts";
+import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
+import type { DispatchOpts } from "../types.ts";
+import { MAX_JOB_TIMEOUT_MS, type JobStoreOptions } from "./jobs.ts";
+import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD, type LedgerInput } from "./ledger.ts";
+import { releaseReservation, reservationPath, withReservations } from "./spend-reservations.ts";
+
+interface Paths {
+  ledgerPath?: string;
+  budgetPath?: string;
+}
+
+export interface SpendPreview {
+  estimateUsd: number | null;
+  budget: DecisionBudgetCheck | null;
+}
+
+export class BudgetRefused extends Error {
+  readonly code = "budget_refused";
+}
+
+export function assessSpend(
+  paths: Paths, unit: WorkUnit, prompt: string | undefined, opts: DispatchOpts,
+): SpendPreview {
+  const { estimateUsd, budget } = checkSpend(paths, unit, prompt, opts);
+  return { estimateUsd, budget };
+}
+
+function checkSpend(
+  paths: Paths, unit: WorkUnit, prompt: string | undefined, opts: DispatchOpts, id?: string,
+): SpendPreview & { file?: string } {
+  const provider = unit.name;
+  const budgetFile = readBudgetFile(paths.budgetPath);
+  if (!unit.estimateCost && budgetFile.ok && !Object.hasOwn(budgetFile.data ?? {}, provider)) {
+    return { estimateUsd: null, budget: null };
+  }
+  let estimateUsd: number | null = null;
+  try {
+    if (unit.estimateCost && prompt !== undefined) {
+      const estimate = unit.estimateCost(prompt, opts);
+      if (!Number.isFinite(estimate.costUsd) || estimate.costUsd < 0) throw new Error("invalid cost estimate");
+      estimateUsd = estimate.costUsd;
+    }
+    const usd = estimateUsd ?? UNKNOWN_COST_CHARGE_USD;
+    const path = paths.ledgerPath ?? ledgerPath();
+    const file = reservationPath(path);
+    return withReservations(file, provider, id === undefined, (reservedUsd, now) => {
+      const input = {
+        provider, budgetFile, ledger: readLedgerStrict({ path }), now, reservedUsd,
+        requestedCapUsd: opts.maxCostUsd ?? Number.MAX_VALUE,
+      };
+      // Gate has no prompt. Check available headroom without invoking an estimator.
+      const gateOnly = prompt === undefined && unit.estimateCost !== undefined;
+      let budget = checkDecisionBudget({ ...input, estimateUsd: gateOnly ? undefined : estimateUsd });
+      // Even an explicitly allowed unpriced call needs room for its flat charge.
+      if (!gateOnly && budget.allowed && estimateUsd === null) budget = checkDecisionBudget({ ...input, estimateUsd: usd });
+      const timeout = opts.timeoutMs;
+      const ttlMs = timeout && Number.isFinite(timeout) && timeout > 0
+        ? Math.min(timeout, MAX_JOB_TIMEOUT_MS) : MAX_JOB_TIMEOUT_MS;
+      return {
+        result: { estimateUsd, budget, file },
+        hold: id && budget.allowed ? { id, usd, ttlMs: Math.ceil(ttlMs) + 60_000 } : undefined,
+      };
+    });
+  } catch (error) {
+    return { estimateUsd, budget: {
+      provider, allowed: false, limits: null, spend: null, capUsd: 0,
+      reason: `${provider} budget unavailable: ${String(error)}`,
+    } };
+  }
+}
+
+function chargeUnknown(entry: LedgerInput, estimate: number): LedgerInput {
+  const usage = entry.usage;
+  if (usage && (usage.calls === 0 || (usage.costUsd !== null && Number.isFinite(usage.costUsd) && usage.costUsd >= 0))) {
+    return entry;
+  }
+  return { ...entry, usage: {
+    model: null, calls: 1, items: null, ok: null, failed: null, inputTokens: null, outputTokens: null,
+    ...usage, costIsEstimate: true, unknownCalls: usage?.calls ?? 1,
+    costUsd: Math.max(estimate, UNKNOWN_COST_CHARGE_USD),
+  } };
+}
+
+export function guardedStoreOptions(paths: Paths, options: JobStoreOptions = {}): JobStoreOptions {
+  const path = paths.ledgerPath ?? ledgerPath();
+  const active = new Map<string, { estimate: number; path: string }>();
+  return {
+    ...options,
+    admit(request) {
+      options.admit?.(request);
+      const { adapter, prompt, opts, id } = request;
+      const { estimateUsd, budget, file } = checkSpend({ ledgerPath: path, budgetPath: paths.budgetPath }, adapter, prompt, opts, id);
+      if (!budget) return;
+      if (!budget.allowed) throw new BudgetRefused(budget.reason ?? "budget refused");
+      if (!file) throw new BudgetRefused("missing reservation path");
+      active.set(id, { estimate: estimateUsd ?? 0, path: file });
+    },
+    ledger(entry) {
+      const hold = active.get(entry.jobId);
+      const charged = hold ? chargeUnknown(entry, hold.estimate) : entry;
+      if (options.ledger) return options.ledger(charged);
+      return hold ? appendLedger(charged, path) : undefined;
+    },
+    onSettle(job, canRelease) {
+      const hold = active.get(job.id);
+      active.delete(job.id);
+      try {
+        if (hold && canRelease) releaseReservation(hold.path, job.id);
+      } finally {
+        options.onSettle?.(job, canRelease);
+      }
+    },
+  };
+}

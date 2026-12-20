@@ -546,6 +546,7 @@ function daemonExecutorErrorCodeToStatus(code: DaemonExecutorErrorCode): number 
     case "unknown_kind":
     case "invalid_params":
       return 400;
+    case "budget_refused":
     case "unsupported_session":
     case "unsupported_read_only":
     case "unsupported_modality":
@@ -709,7 +710,7 @@ async function executeHarnessMemoized(
       return await exec.executeHarness({ ...dispatchInput, idempotencyKey });
     } catch (err) {
       if (err instanceof DaemonExecutorError) {
-        throw new TerminalError(err.message, { errorCode: 400 });
+        throw new TerminalError(err.message, { errorCode: err.code === "budget_refused" ? daemonExecutorErrorCodeToStatus(err.code) : 400 });
       }
       throw err;
     }

@@ -4,7 +4,7 @@
  * or an injected sink: nothing here touches the real ~/.local/state.
  */
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, symlinkSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseUsageMarker } from "../src/adapters/_usage-marker.ts";
@@ -19,6 +19,7 @@ import {
   loadBudget,
   readLedger,
   readLedgerChecked,
+  readLedgerStrict,
   summarizeSpend,
   UNKNOWN_COST_CHARGE_USD,
 } from "../src/lib/ledger.ts";
@@ -632,4 +633,48 @@ test("usage tool reports spend and history as UNAVAILABLE (not $0) when the ledg
   const recent = await tool.handler({ recent: 5 });
   expect(recent.isError).toBe(true);
   expect(recent.content[0]!.text).toContain("job history unavailable");
+});
+
+test("strict admission distinguishes missing, dangling and corrupt ledgers from reports", () => {
+  const path = join(fresh(), "ledger");
+  expect(readLedgerStrict({ path })).toEqual({ entries: [], error: null });
+  symlinkSync(path + ".missing", path);
+  expect(readLedgerStrict({ path }).error).toBeTruthy();
+  expect(appendLedger(input(), path)).toBe(true);
+  appendFileSync(path, "{torn\n");
+  expect(readLedgerStrict({ path }).error).toBeTruthy();
+  expect(readLedger({ path })).toHaveLength(1);
+  expect(appendLedger(input(), fresh())).toBe(false);
+  expect(readLedgerStrict({ path: fresh() }).error).toBeTruthy();
+  for (const invalid of ["{}", "null", '{"adapter":"fixture","ts":1,"usage":{"costUsd":-1}}']) {
+    writeFileSync(path, invalid);
+    expect(readLedgerStrict({ path }).error).toBeTruthy();
+  }
+  const parent = join(fresh(), "missing-parent");
+  symlinkSync(parent + ".missing", parent);
+  expect(readLedgerStrict({ path: join(parent, "ledger") }).error).toBeTruthy();
+});
+
+test("paid null usage costs use the greater of the estimate and flat charge, except zero calls", async () => {
+  const dir = fresh();
+  const path = join(dir, "ledger");
+  const budgetPath = join(dir, "budget");
+  writeFileSync(budgetPath, JSON.stringify({ paid: { dailyUsd: 3, monthlyUsd: 5 } }));
+  const store = createRuntime({ ledgerPath: path, budgetPath, jobStoreOptions: { logDir: dir } }).jobStore;
+  stores.push(store);
+  const unit: WorkUnit = {
+    name: "paid",
+    buildArgs: () => [BUN, "-e", ""],
+    injectContract: (prompt) => prompt,
+    parseResult: (raw) => ({ status: "done", summary: "ok", artifacts: [], raw }),
+  };
+  for (const costUsd of [0.1, 0.8, 1]) {
+    const id = store.dispatch({
+      ...unit,
+      estimateCost: () => ({ costUsd }),
+      parseUsage: () => usage({ costUsd: null, calls: costUsd === 1 ? 0 : 1 }),
+    }, "test");
+    await store.wait([id], 5000);
+  }
+  expect(readLedgerStrict({ path }).entries.map(e => e.usage?.costUsd)).toEqual([UNKNOWN_COST_CHARGE_USD, 0.8, null]);
 });

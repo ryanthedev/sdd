@@ -160,3 +160,22 @@ test("log setup failure settles the admitted reservation once before rethrowing"
   expect(events).toEqual([expect.any(String), events[0], "failed", "spawn_error"]);
   expect(store.list()).toEqual([]);
 });
+
+test("runtime reserves across stores, charges missing usage and retains unconfirmed holds", async () => {
+  const ledgerPath = join(dir, "paid.jsonl");
+  const budgetPath = join(dir, "paid.json");
+  writeFileSync(budgetPath, JSON.stringify({ fixture: { dailyUsd: 1, monthlyUsd: 2 } }));
+  const paid = { ...unit, estimateCost: () => ({ costUsd: 0.8 }) };
+  const options = { ledgerPath, budgetPath };
+  const first = createRuntime(options).jobStore;
+  const second = createRuntime(options).jobStore;
+  expect(() => first.dispatch(paid, "", { maxCostUsd: 0.7 })).toThrow(/cap/);
+  const id = first.dispatch(paid, "");
+  expect(() => second.dispatch(paid, "")).toThrow(/budget/);
+  await first.wait([id], 5000);
+  expect(() => second.dispatch(paid, "")).toThrow(/budget/);
+  const small = { ...unit, estimateCost: () => ({ costUsd: 0.15 }) };
+  const failed = createRuntime({ ...options, jobStoreOptions: { ledger: () => false } }).jobStore;
+  await failed.wait([failed.dispatch(small, "")], 5000);
+  expect(() => second.dispatch(small, "")).toThrow(/budget/);
+});

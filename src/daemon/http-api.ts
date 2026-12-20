@@ -260,6 +260,7 @@ export const dispatchRequestSchema = z
     waitTimeoutMs: z.number().int().positive().max(MAX_HTTP_WAIT_MS).optional(),
   })
   .strict()
+  .refine((b) => !(b.dryRun && b.wait), { message: "dryRun and wait are incompatible" })
   .refine((b) => b.waitTimeoutMs === undefined || b.wait === true, {
     message: "waitTimeoutMs requires wait: true",
     path: ["waitTimeoutMs"],
@@ -914,7 +915,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     const { wait, waitTimeoutMs, callerDepth, idempotencyKey, ...toolArgs } = args;
     const dispatchTool = createDispatchTool(rt, { callerDepth, idempotencyKey });
     const r = await dispatchTool.handler(toolArgs);
-    if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: 202, fallbackCode: "dispatch_failed" });
+    if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: args.dryRun ? 200 : 202, fallbackCode: "dispatch_failed" });
     const started = r.structuredContent ?? {};
     const jobId = started.jobId;
     if (typeof jobId !== "string") throw new Error("dispatch tool returned no jobId");

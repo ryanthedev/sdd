@@ -19,6 +19,7 @@
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
 import { validateDispatchParams } from "../lib/json-schema.ts";
+import { BudgetRefused } from "../lib/spend-guard.ts";
 import { dispatchMedia, missingModalities, requestedModalities } from "../lib/modalities.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { runDecisionBatch, type DecisionBatchOpts, type DecisionBatchOutcome } from "../decisions/engine.ts";
@@ -80,6 +81,7 @@ export type DaemonExecutorErrorCode =
   | "invalid_params"
   | "unsupported_modality"
   | "unsupported_effort"
+  | "budget_refused"
   | "dispatch_failed";
 
 /**
@@ -230,7 +232,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       try {
         jobId = rt.jobStore.dispatch(unit, input.prompt, dispatchOpts);
       } catch (e) {
-        throw new DaemonExecutorError("dispatch_failed", e instanceof Error ? e.message : String(e));
+        throw new DaemonExecutorError(e instanceof BudgetRefused ? e.code : "dispatch_failed", e instanceof Error ? e.message : String(e));
       }
 
       // `wait` clamps each call to the store's max timeout; loop until terminal.

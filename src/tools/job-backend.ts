@@ -394,10 +394,18 @@ export function isInvalidPathId(id: string): boolean {
   return id.trim().length === 0 || id === "." || id === ".." || id.includes("/");
 }
 
-/** A 2xx dispatch reply that does not carry what a started job must report. */
-function invalidDispatchReply(res: DispatchResponse): string | undefined {
+/** A successful response must match the requested dispatch mode. */
+function invalidDispatchReply(res: DispatchResponse, preview: boolean): string | undefined {
   const fields: unknown = res;
   if (typeof fields !== "object" || fields === null) return "reply is not an object";
+  if (res.dryRun !== undefined && typeof res.dryRun !== "boolean") return "invalid dryRun flag";
+  if (preview !== (res.dryRun === true)) return "unexpected dryRun response";
+  if (res.dryRun) {
+    if ("jobId" in fields || typeof res.message !== "string" || typeof res.adapter !== "string" || !res.adapter ||
+        !(res.estimateUsd === null || (Number.isFinite(res.estimateUsd) && res.estimateUsd >= 0)) ||
+        !(res.budget === null || typeof res.budget?.allowed === "boolean")) return "invalid budget preview";
+    return undefined;
+  }
   if (!("jobId" in fields) || typeof fields.jobId !== "string" || fields.jobId.trim().length === 0) {
     return "reply has no jobId";
   }
@@ -409,6 +417,10 @@ function invalidDispatchReply(res: DispatchResponse): string | undefined {
 }
 
 function dispatchSuccess(res: DispatchResponse): ToolResult {
+  if (res.dryRun) {
+    const { adapter, kind, estimateUsd, budget } = res;
+    return ok(res.message, { dryRun: true, adapter, kind, estimateUsd, budget });
+  }
   return ok(res.message, {
     jobId: res.jobId,
     adapter: res.adapter,
@@ -454,7 +466,7 @@ export class DaemonJobBackend implements DaemonJobPlane {
     let res: DispatchResponse;
     try {
       res = await this.#client.dispatch(request);
-      const invalid = invalidDispatchReply(res);
+      const invalid = invalidDispatchReply(res, args.dryRun === true);
       // The daemon accepted the request but did not say which job it started:
       // the job may be running, so this is not a success and not a refusal.
       if (invalid !== undefined) throw new TypeError(`invalid dispatch reply: ${invalid}`);

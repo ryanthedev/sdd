@@ -23,6 +23,10 @@ import {
 import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus } from "../src/daemon/run-workflow.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
 import type { DecisionItemResult, DecisionProvider } from "../src/decisions/types.ts";
+import { createRuntimeExecutor } from "../src/daemon/executor.ts";
+import { createCheckTool } from "../src/tools/check.ts";
+import { createEnsembleTool } from "../src/tools/ensemble.ts";
+import { runGate } from "../src/tools/gate.ts";
 import { clearCooldowns } from "../src/lib/cooldown.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 
@@ -571,6 +575,39 @@ describe("POST /v1/dispatch and /v1/jobs", () => {
     const result = await call(h, post("/v1/dispatch", { ...args, params: { cwd: "nested" }, wait: true }));
     expect(result.status).toBe(200);
     expect(env.rt.jobStore.get(String(result.body.jobId))?.result?.summary).toBe("nested");
+  });
+
+  test("configured budgets block probes, ensembles, routing and daemon execution before spawn", async () => {
+    const env = newEnv();
+    const limits = { dailyUsd: 0, monthlyUsd: 2, allowUnpricedModels: true };
+    writeFileSync(env.paths.budgetPath, JSON.stringify({ plain: limits, plain2: limits }));
+    const args = { adapter: "plain", prompt: "hello", cwd: env.dir };
+    expect((await runGate(env.rt, { adapter: "plain", cachedOnly: true, allowMetered: true })).allow).toBe(false);
+    await expect(createRuntimeExecutor(env.rt).executeHarness(args)).rejects.toMatchObject({ code: "budget_refused" });
+    expect((await createCheckTool(env.rt).handler(args)).isError).toBe(true);
+    const panel = await createEnsembleTool(env.rt).handler({ adapters: ["plain", "plain2"], prompt: "hello" });
+    expect(panel.isError).toBe(true);
+    expect(env.rt.jobStore.list()).toHaveLength(0);
+  });
+
+  test("paid previews return a budget without starting a job or consuming the cap", async () => {
+    const env = newEnv();
+    const h = api(env);
+    writeFileSync(join(env.rt.adaptersDir, "paid.ts"), PLAIN_ADAPTER("paid") +
+      "export const estimateCost = () => ({costUsd: 1});");
+    writeFileSync(env.paths.budgetPath, JSON.stringify({ paid: { dailyUsd: 1, monthlyUsd: 1 } }));
+    const args = { adapter: "paid", prompt: "hi", cwd: env.dir };
+    const preview = await call(h, post("/v1/dispatch", { ...args, dryRun: true }));
+    expect(preview.status).toBe(200);
+    expect(preview.body).toMatchObject({ dryRun: true, estimateUsd: 1, budget: { allowed: true } });
+    expect(preview.body.jobId).toBeUndefined();
+    expect((await call(h, post("/v1/dispatch", { ...args, dryRun: true, wait: true }))).status).toBe(400);
+    const refused = await call(h, post("/v1/dispatch", { ...args, maxCostUsd: 0.5 }));
+    expect(refused.body.code).toBe("budget_refused");
+    expect(env.rt.jobStore.list()).toHaveLength(0);
+    expect((await call(h, post("/v1/dispatch", { ...args, wait: true }))).status).toBe(200);
+    const exhausted = await call(h, post("/v1/dispatch", { ...args, dryRun: true }));
+    expect(exhausted.body).toMatchObject({ budget: { allowed: false } });
   });
 
   test("async dispatch → 202 with jobId; wait: true → 200 with the terminal job", async () => {

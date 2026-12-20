@@ -69,6 +69,7 @@ export interface CostEstimate {
  * core type having to know about them.
  */
 export interface DispatchOpts {
+  maxCostUsd?: number;
   /** Adapter inputs stay nested and cannot override dispatch controls. */
   params?: Record<string, unknown>;
   /** Nesting depth forwarded by a caller across a process boundary. */

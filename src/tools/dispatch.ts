@@ -5,6 +5,7 @@
  * (unknown-adapter is caught earlier here; bad cwd, a malformed adapter argv,
  * etc. are caught from the JobStore call) into a clean MCP result.
  */
+import { assessSpend, BudgetRefused } from "../lib/spend-guard.ts";
 import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import { validateDispatchParams } from "../lib/json-schema.ts";
@@ -41,6 +42,8 @@ export const inputShape = {
     .string()
     .min(1)
     .describe('Adapter name as reported by list_adapters (e.g. "codex"), or "auto" to pick the healthiest prepaid adapter via the credit router.'),
+  dryRun: z.boolean().optional().describe("Preview the estimate and budget without reserving funds or starting a job."),
+  maxCostUsd: z.number().finite().positive().optional().describe("Maximum estimated USD for a budgeted job."),
   params: dispatchParams,
   prompt: z.string().min(1).describe("The work-unit prompt sent to the harness."),
   kind: z
@@ -433,6 +436,7 @@ export function createDispatchTool(
       }
 
       const opts: DispatchOpts = {
+        ...(args.maxCostUsd !== undefined ? { maxCostUsd: args.maxCostUsd } : {}),
         ...(args.params !== undefined ? { params: args.params } : {}),
         ...(callerDepth !== undefined ? { callerDepth } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
@@ -471,6 +475,10 @@ export function createDispatchTool(
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 
       try {
+        if (args.dryRun) {
+          const preview = assessSpend(rt, unit, args.prompt, opts);
+          return ok(`dry run for "${adapter.name}"`, { dryRun: true, adapter: adapter.name, kind: unit.kind, ...preview });
+        }
         const jobId = backend.spawn(unit, args.prompt, opts);
         // Route-history commit only after a successful spawn of an auto-routed target.
         if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
@@ -485,7 +493,7 @@ export function createDispatchTool(
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
-        const code = e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
+        const code = e instanceof BudgetRefused ? e.code : e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
         return err(`dispatch failed: ${friendlyMessage(e)}`, { code });
       }
     },

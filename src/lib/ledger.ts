@@ -8,7 +8,7 @@
  * identity, outcome, a short result summary (<= SUMMARY_MAX chars; for gemini
  * only counts/cost/stop status, never answers or error text), and its UsageRecord.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, lstatSync, statSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import type { UsageRecord } from "../types.ts";
@@ -47,7 +47,7 @@ export function ledgerPath(): string {
 let warned = false;
 
 /** Append one line. Never throws; a failure is reported once to stderr. */
-export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): void {
+export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): boolean {
   try {
     const line: LedgerEntry = {
       v: 1,
@@ -70,10 +70,12 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): v
     try { chmodSync(dirname(path), 0o700); } catch { /* best effort */ }
     appendFileSync(path, `${JSON.stringify(line)}\n`, { mode: 0o600 });
     try { chmodSync(path, 0o600); } catch { /* best effort on an existing file */ }
+    return true;
   } catch (e) {
-    if (warned) return;
+    if (warned) return false;
     warned = true;
     log(`ledger: could not append to ${path}: ${e instanceof Error ? e.message : String(e)} (jobs are unaffected)`);
+    return false;
   }
 }
 
@@ -138,33 +140,74 @@ export function readLedger(opts: ReadLedgerOpts = {}): LedgerEntry[] {
 /** Like readLedger, but a read failure (anything but a missing file) is returned
  *  in `error` so callers can report spend as unavailable instead of as $0. */
 export function readLedgerChecked(opts: ReadLedgerOpts = {}): { entries: LedgerEntry[]; error: string | null } {
+  return readEntries(opts, false);
+}
+
+/** Admission must never mistake unavailable spend for a fresh ledger. */
+export function readLedgerStrict(opts: ReadLedgerOpts = {}): { entries: LedgerEntry[]; error: string | null } {
+  return readEntries(opts, true);
+}
+
+// ENOENT can refer to a dangling ancestor as well as the final component.
+function genuinelyMissing(path: string): boolean {
+  if (lstatSync(path, { throwIfNoEntry: false })) return false;
+  let parent = dirname(path);
+  while (!lstatSync(parent, { throwIfNoEntry: false })) {
+    const next = dirname(parent);
+    if (next === parent) return false;
+    parent = next;
+  }
+  return statSync(parent).isDirectory();
+}
+
+function readEntries(opts: ReadLedgerOpts, strict: boolean) {
   const path = opts.path ?? ledgerPath();
   let text: string;
   try {
-    if (!existsSync(path)) return { entries: [], error: null };
+    if (!strict && !existsSync(path)) return { entries: [], error: null };
     text = readFileSync(path, "utf8");
   } catch (e) {
+    if (strict && e instanceof Error && "code" in e && e.code === "ENOENT") {
+      try {
+        if (genuinelyMissing(path)) return { entries: [], error: null };
+      } catch (statError) {
+        return { entries: [], error: String(statError) };
+      }
+    }
     const error = e instanceof Error ? e.message : String(e);
     log(`ledger: could not read ${path}: ${error}`);
     return { entries: [], error };
   }
   const out: LedgerEntry[] = [];
-  for (const raw of text.split("\n")) {
+  for (const [index, raw] of text.split("\n").entries()) {
     const line = raw.trim();
     if (!line) continue;
     let o: unknown;
     try {
       o = JSON.parse(line);
     } catch {
+      if (strict) return { entries: [], error: `invalid ledger JSON at line ${index + 1}` };
       continue; // torn line from a concurrent/interrupted writer
     }
     const e = coerceEntry(o);
+    if (strict && (!e || !validSpendFields(o))) {
+      return { entries: [], error: `invalid ledger entry at line ${index + 1}` };
+    }
     if (!e) continue;
     if (opts.since !== undefined && e.ts < opts.since) continue;
     if (opts.adapter !== undefined && e.adapter !== opts.adapter) continue;
     out.push(e);
   }
   return { entries: out, error: null };
+}
+
+function validSpendFields(value: unknown): boolean {
+  if (!value || typeof value !== "object" || !("usage" in value) || value.usage === null) return true;
+  const u = value.usage;
+  if (!u || typeof u !== "object" || Array.isArray(u)) return false;
+  if ("calls" in u && (typeof u.calls !== "number" || !Number.isSafeInteger(u.calls) || u.calls < 0)) return false;
+  return !("costUsd" in u) || u.costUsd === null ||
+    (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0);
 }
 
 function coerceEntry(o: unknown): LedgerEntry | null {

@@ -116,6 +116,7 @@ export interface AdapterObservation {
   visionSpend?: SpendSummary | null;
   /** Set when a budgeted adapter's spend ledger could not be read (fail closed). */
   spendUnavailable?: string;
+  budgetRefusal?: string;
   /** True when the adapter is currently running on a metered API key rather than subscription quota. */
   apiKeyBilling?: boolean;
 }
@@ -708,6 +709,9 @@ export function evaluateCandidate(
   }
   if (!obs.binaryPresent) {
     return { adapter: obs.adapter, tier, healthy: false, tight: false, status: "MISSING", headroomPct: null, reason: "binary not found on PATH" };
+  }
+  if (obs.budgetRefusal) {
+    return { adapter: obs.adapter, tier, healthy: false, tight: true, status: "STOP", headroomPct: 0, reason: obs.budgetRefusal };
   }
   if (obs.cooldown && obs.cooldown.untilMs > nowMs) {
     const eta = formatCooldownEta(obs.cooldown.untilMs, nowMs);

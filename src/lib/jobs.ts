@@ -56,7 +56,7 @@ const NORMAL_PIPE_DRAIN_GRACE_MS = 2000;
 /** Absolute upper bound on post-exit pipe draining regardless of ongoing output. */
 const MAX_POST_EXIT_DRAIN_MS = 10_000;
 /** Max hard job timeoutMs (24h, well below setTimeout's 2^31-1 ms overflow). */
-const MAX_JOB_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+export const MAX_JOB_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 /** Max retained characters per stream (stdout/stderr) in memory; full stream still hits disk. */
 const DEFAULT_MAX_OUTPUT_CHARS = 2 * 1024 * 1024;
 /** Max settled jobs kept in memory before oldest terminal jobs are evicted. */
@@ -191,8 +191,8 @@ export function buildChildEnv(
 export interface JobStoreOptions {
   /** Synchronous, once per new dispatch. Throw to veto before spawn. */
   admit?: (request: { id: string; adapter: WorkUnit; prompt: string; opts: DispatchOpts }) => void;
-  /** Called once after terminal usage is recorded or if setup fails after admission. */
-  onSettle?: (job: Readonly<Job>) => void;
+  /** Safe to release a hold only after a confirmed write or a failed pre-spawn setup. */
+  onSettle?: (job: Readonly<Job>, canRelease: boolean) => void;
   /** Number of recent events available for replay (default 500). */
   eventBufferSize?: number;
   /** Maximum retry keys, including active jobs (default 1000). */
@@ -208,9 +208,9 @@ export interface JobStoreOptions {
   /**
    * Sink for one ledger line per terminal job. Defaults to a no-op so unit tests
    * never touch the real ~/.local/state; the server passes `appendLedger`.
-   * Must not throw (appendLedger never does); a throw is contained anyway.
+   * Only literal true confirms a write. A throw is contained and leaves the hold in place.
    */
-  ledger?: (entry: LedgerInput) => void;
+  ledger?: (entry: LedgerInput) => unknown;
   /** Grace between SIGTERM and SIGKILL on cancel/shutdown, ms. Default 1500. */
   killGraceMs?: number;
   /** Max time to wait for pipes to close after child exit, ms. Default 300. */
@@ -311,7 +311,7 @@ export class JobStore {
   readonly #logDir: string;
   readonly #defaultTimeoutMs: number;
   readonly #maxTimeoutMs: number;
-  readonly #ledger: (entry: LedgerInput) => void;
+  readonly #ledger: (entry: LedgerInput) => unknown;
   readonly #killGraceMs: number;
   readonly #pipeDrainGraceMs: number;
   readonly #maxOutputChars: number;
@@ -487,7 +487,7 @@ export class JobStore {
           raw: "",
           errorCode: "spawn_error",
         };
-        this.#notifySettle(job);
+        this.#notifySettle(job, true); // setup failed before spawn, no spend
       }
       if (worktree) removeWorktreeBestEffort(worktree);
       throw e;
@@ -671,9 +671,9 @@ export class JobStore {
     return argv;
   }
 
-  #notifySettle(job: Job): void {
+  #notifySettle(job: Job, canRelease: boolean): void {
     try {
-      this.#onSettle?.({ ...job });
+      this.#onSettle?.({ ...job }, canRelease);
     } catch (e) {
       log(`job ${job.id}: onSettle failed: ${errMessage(e)}`);
     }
@@ -856,8 +856,8 @@ export class JobStore {
           recordCooldown(job.adapter, job.result.summary, undefined, this.#cooldownPath);
         }
         job.finishedAt = Date.now();
-        this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
-        this.#notifySettle(job);
+        const confirmed = this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
+        this.#notifySettle(job, confirmed);
         if (this.#historyPath) appendJobHistory(this.#historyPath, job);
         tracked.stdout.clear();
         tracked.stderr.clear();
@@ -1036,7 +1036,7 @@ export class JobStore {
    * signal-killed, cancelled and parseResult-threw alike; touches no job state,
    * so it can never change a classification.
    */
-  #record(tracked: TrackedJob): void {
+  #record(tracked: TrackedJob): boolean {
     const { job, adapter } = tracked;
     let usage: UsageRecord | null = null;
     try {
@@ -1046,7 +1046,7 @@ export class JobStore {
     }
     try {
       const ts = job.finishedAt ?? Date.now();
-      this.#ledger({
+      return this.#ledger({
         ts,
         jobId: job.id,
         adapter: job.adapter,
@@ -1058,9 +1058,10 @@ export class JobStore {
         durationMs: Math.max(0, ts - job.createdAt),
         summary: job.result?.summary ?? "",
         usage,
-      });
+      }) === true;
     } catch (e) {
       log(`job ${job.id}: ledger write failed: ${errMessage(e)}`);
+      return false;
     }
   }
 

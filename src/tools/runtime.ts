@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "../adapters/discover.ts";
 import type { Adapter } from "../adapters/types.ts";
+import { guardedStoreOptions } from "../lib/spend-guard.ts";
 import { JobStore, type JobStoreOptions } from "../lib/jobs.ts";
 import type { DaemonAccess } from "./daemon-access.ts";
 import { LocalJobBackend, type JobBackend } from "./job-backend.ts";
@@ -64,7 +65,7 @@ export interface RuntimeOptions {
 }
 
 export function createRuntime(opts: RuntimeOptions = {}): Runtime {
-  const jobStore = new JobStore(opts.jobStoreOptions);
+  const jobStore = new JobStore(guardedStoreOptions(opts, opts.jobStoreOptions));
   return {
     jobStore,
     jobBackend: new LocalJobBackend(jobStore),

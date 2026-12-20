@@ -14,7 +14,8 @@
 import { z } from "zod";
 import type { DaemonClient } from "../daemon/client.ts";
 import type { UsageSnapshot } from "../types.ts";
-import type { Adapter } from "../adapters/types.ts";
+import { assessSpend } from "../lib/spend-guard.ts";
+import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { activeCooldown, defaultCooldownPath, type CooldownEntry } from "../lib/cooldown.ts";
 import {
   type AdapterObservation,
@@ -29,7 +30,7 @@ import {
   readRecentAdapterCounts,
 } from "../lib/credit-policy.ts";
 import { applyExcludeFilter, getTaskProfile } from "../lib/task-profiles.ts";
-import { loadBudget, readLedgerChecked, summarizeSpend } from "../lib/ledger.ts";
+import { loadBudget, readLedgerStrict, summarizeSpend } from "../lib/ledger.ts";
 import { readAdapterLimits, readCachedAdapterLimits } from "../lib/limits.ts";
 import { listAdapters, type Runtime } from "./runtime.ts";
 import { ok, type ToolModule } from "./shared.ts";
@@ -190,7 +191,7 @@ export async function runGate(
   }
 
   const budget = loadBudget(rt.budgetPath);
-  const ledger = readLedgerChecked({ path: rt.ledgerPath });
+  const ledger = readLedgerStrict({ path: rt.ledgerPath });
   const disabledSet = new Set(config.disabled);
 
   const discoveredNames = [...candidateNames].filter((n) => {
@@ -250,9 +251,9 @@ export async function runGate(
     const cooldown = daemonCooldown && daemonCooldown.untilMs > (local?.untilMs ?? evalNowMs)
       ? daemonCooldown
       : local;
-    const hasSpendBudget =
-      budget[adapterName] !== undefined ||
-      Object.values(adapter.capabilities).some((c) => typeof c.parseUsage === "function");
+    const unit = resolveWorkUnit(adapter, args.kind);
+    const admission = "error" in unit ? null : assessSpend(rt, unit, undefined, {}).budget;
+    const hasSpendBudget = admission !== null || Object.hasOwn(budget, adapterName);
     const spendUnavailable = hasSpendBudget && ledger.error !== null ? ledger.error : undefined;
     const spend =
       hasSpendBudget && ledger.error === null
@@ -279,6 +280,7 @@ export async function runGate(
       spend,
       visionSpend,
       spendUnavailable,
+      budgetRefusal: admission?.reason ?? undefined,
       apiKeyBilling,
     };
   });

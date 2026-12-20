@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSddHttpClient, SddHttpError } from "../src/client.ts";
 import { createHttpApiHandler } from "../src/daemon/http-api.ts";
+import { DaemonJobBackend } from "../src/tools/job-backend.ts";
 import { createRuntime } from "../src/tools/runtime.ts";
 
 test("all routes, encoded IDs, JSON bodies and independent deadlines", async () => {
@@ -117,7 +118,14 @@ test("client and createHttpApiHandler round-trip a real job and daemon errors", 
     expect((await client.health()).version).toBe("test");
     expect((await client.adapters()).adapters.map(a => a.name)).toEqual(["plain"]);
     expect((await client.profiles()).ok).toBe(true);
-    const { jobId } = await client.dispatch({ adapter: "plain", prompt: "hello", cwd: dir });
+    const preview = await new DaemonJobBackend(client).dispatch({
+      adapter: "plain", prompt: "hello", cwd: dir, dryRun: true, maxCostUsd: 1,
+    });
+    expect(preview.structuredContent).toMatchObject({ dryRun: true, budget: null, estimateUsd: null });
+    expect(runtime.jobStore.list()).toEqual([]);
+    const started = await client.dispatch({ adapter: "plain", prompt: "hello", cwd: dir });
+    if (started.dryRun) throw new Error("Expected a started job");
+    const { jobId } = started;
     expect(await client.waitJobs({ jobIds: [jobId, "missing"], mode: "any", timeoutMs: 5000 }))
       .toMatchObject({ done: [jobId], unknown: ["missing"] });
     expect((await client.waitJob(jobId)).done).toContain(jobId);

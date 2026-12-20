@@ -1,6 +1,7 @@
 import type { DecisionBatchOutcome } from "../decisions/engine.ts";
 import type { DecisionResponse } from "../decisions/types.ts";
 import type { GateDecision } from "../lib/credit-policy.ts";
+import type { SpendPreview } from "../lib/spend-guard.ts";
 import type { WaitResult } from "../lib/jobs.ts";
 import type {
   AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
@@ -20,18 +21,22 @@ export type DecideResponse = ToolResponse & (
   | (DecisionResponse & Omit<Extract<DecisionBatchOutcome, { dryRun: false }>, "response"> & { timedOut?: true })
   | (Extract<DecisionBatchOutcome, { dryRun: true }> & { calibration: "native"; results: []; usage: DecisionResponse["usage"] })
 );
-export interface DispatchResponse extends ToolResponse {
-  jobId: string;
-  adapter: string;
-  profile?: string;
-  model?: string;
-  effort?: string;
-  kind?: string;
-  routedFrom?: string;
-  routeReason?: string;
-  completed?: boolean;
-  job?: JobReport;
-}
+export type DispatchResponse = ToolResponse & (
+  | ({ dryRun: true; adapter: string; kind?: string } & SpendPreview)
+  | {
+      dryRun?: false;
+      jobId: string;
+      adapter: string;
+      profile?: string;
+      model?: string;
+      effort?: string;
+      kind?: string;
+      routedFrom?: string;
+      routeReason?: string;
+      completed?: boolean;
+      job?: JobReport;
+    }
+);
 export interface JobsResponse extends ToolResponse {
   jobs: Array<Omit<JobReport, "result" | "finishedAt"> & { durationMs: number; summary?: string; errorCode?: string }>;
 }
