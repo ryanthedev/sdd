@@ -30,6 +30,7 @@ export const WAIT_EXIT_TIMEOUT = 124;
 /** Server-side cap on one `POST /v1/jobs/wait` (MAX_HTTP_WAIT_MS). */
 const MAX_CHUNK_MS = 600_000;
 const DEFAULT_CHUNK_MS = 60_000;
+const DEFAULT_CHUNK_GRACE_MS = 5_000;
 const SUMMARY_TEXT_MAX = 300;
 
 export interface WaitIo {
@@ -45,6 +46,12 @@ export interface WaitCliDeps {
   now(): number;
   /** Max length of one server wait chunk (clamped to 1..600000 ms). */
   chunkMs: number;
+  /**
+   * How long past a chunk's own timeout to wait for the server's reply before
+   * aborting the request, so a stalled daemon cannot hold the CLI past its
+   * overall deadline by the client's 11-minute transport limit.
+   */
+  chunkGraceMs: number;
 }
 
 export const DEFAULT_WAIT_CLI_DEPS: WaitCliDeps = {
@@ -56,6 +63,7 @@ export const DEFAULT_WAIT_CLI_DEPS: WaitCliDeps = {
   },
   now: () => Date.now(),
   chunkMs: DEFAULT_CHUNK_MS,
+  chunkGraceMs: DEFAULT_CHUNK_GRACE_MS,
 };
 
 type Outcome = "done" | "failed" | "timeout" | "unknown_job" | "daemon_unavailable" | "daemon_restarted" | "invalid_request";
@@ -194,8 +202,18 @@ export async function runWait(argv: readonly string[], io: WaitIo, deps: WaitCli
     const timeoutMs = Math.min(Math.max(remaining, 1), chunkMs);
     let res: JobWaitResponse;
     try {
-      res = await client.waitJobs({ jobIds: args.jobIds, mode: args.mode, timeoutMs });
+      res = await client.waitJobs(
+        { jobIds: args.jobIds, mode: args.mode, timeoutMs },
+        { signal: AbortSignal.timeout(timeoutMs + Math.max(0, deps.chunkGraceMs)) },
+      );
     } catch (e) {
+      if (deadline !== undefined && deps.now() >= deadline) {
+        return finish(
+          "timeout",
+          WAIT_EXIT_TIMEOUT,
+          `timed out after ${args.timeoutMs}ms (the daemon did not answer the last wait: ${messageOf(e)})`,
+        );
+      }
       const refused = clientRefusal(e);
       if (refused) {
         return finish("invalid_request", WAIT_EXIT_USAGE, `daemon refused the wait (HTTP ${refused.status} ${refused.code}): ${messageOf(e)}`);

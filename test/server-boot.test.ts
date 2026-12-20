@@ -91,3 +91,41 @@ test(
   },
   30_000,
 );
+
+test(
+  "an invalid SDD_JOB_PLANE refuses to start instead of guessing a job plane",
+  async () => {
+    const proc = Bun.spawn(["bun", "run", SERVER_PATH], {
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "pipe",
+      env: { ...process.env, SDD_JOB_PLANE: "bogus" },
+    });
+    try {
+      const stderr = await waitForStderr(proc.stderr, "invalid SDD_JOB_PLANE", 20_000);
+      expect(stderr).toContain('expected "local" or "daemon"');
+      expect(await proc.exited).toBe(1);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }
+  },
+  30_000,
+);
+
+test(
+  "the local job plane keeps the standalone banner unchanged",
+  async () => {
+    const env: Record<string, string | undefined> = { ...process.env };
+    delete env.SDD_JOB_PLANE;
+    const proc = Bun.spawn(["bun", "run", SERVER_PATH], { stdin: "pipe", stdout: "ignore", stderr: "pipe", env });
+    try {
+      const banner = await waitForStderr(proc.stderr, "16 tools)", 20_000);
+      expect(banner).not.toContain("job plane");
+      proc.kill("SIGINT");
+      expect(await proc.exited).toBe(0);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }
+  },
+  30_000,
+);

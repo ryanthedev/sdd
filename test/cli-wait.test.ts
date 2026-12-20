@@ -118,6 +118,7 @@ function harness(fetch: (url: string, init: RequestInit) => Promise<Response>, c
     },
     now: () => clock.t,
     chunkMs,
+    chunkGraceMs: 5_000,
   };
   const io = { stdout: (s: string) => out.push(s), stderr: (s: string) => errOut.push(s) };
   return {
@@ -308,6 +309,45 @@ describe("daemon restart detection", () => {
     const h = harness(s.fetch);
     expect(await h.run(["--json", "a"])).toBe(WAIT_EXIT_USAGE);
     expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "daemon_unavailable", instanceId: "inst-1" });
+  });
+});
+
+describe("stalled daemon", () => {
+  /** Accepts the wait request but never answers until the request is aborted. */
+  function stalled() {
+    let waits = 0;
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      if (new URL(url).pathname === "/v1/health") {
+        return Response.json({ ok: true, instanceId: "inst-1", apiVersion: "v1", version: "t", services: [], endpoints: [] });
+      }
+      waits++;
+      const signal = init.signal;
+      return new Promise<Response>((_, reject) => {
+        if (!signal) return;
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    };
+    return { fetch, waits: () => waits };
+  }
+
+  test("--timeout-ms is honored even when the daemon never answers: exits 124 near the deadline", async () => {
+    const s = stalled();
+    const h = harness(s.fetch);
+    h.deps.now = () => Date.now();
+    h.deps.chunkGraceMs = 20;
+    const started = Date.now();
+    expect(await h.run(["--timeout-ms", "50", "--json", "a"])).toBe(WAIT_EXIT_TIMEOUT);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(s.waits()).toBe(1);
+    expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "timeout", stillRunning: ["a"] });
+  });
+
+  test("without --timeout-ms a chunk that overruns its grace is reported as daemon_unavailable", async () => {
+    const s = stalled();
+    const h = harness(s.fetch, { t: 0 }, 30);
+    h.deps.chunkGraceMs = 20;
+    expect(await h.run(["--json", "a"])).toBe(WAIT_EXIT_USAGE);
+    expect(JSON.parse(h.stdout())).toMatchObject({ outcome: "daemon_unavailable" });
   });
 });
 

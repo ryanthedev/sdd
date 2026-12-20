@@ -168,7 +168,7 @@ export async function startServer(): Promise<void> {
   const transport = new StdioServerTransport();
   installShutdownHandlers(server, runtime, transport);
   await server.connect(transport);
-  log(`sdd ${version} connected (${tools.length} tools) [job plane: ${plane}]`);
+  log(`sdd ${version} connected (${tools.length} tools)${plane === "daemon" ? " [job plane: daemon]" : ""}`);
 }
 
 /** Hard ceiling for shutdown reaping before forcing process exit. */
