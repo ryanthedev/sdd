@@ -58,8 +58,8 @@ test(
     });
 
     try {
-      const banner = await waitForStderr(proc.stderr, "15 tools", 20_000);
-      expect(banner).toContain("connected (15 tools)");
+      const banner = await waitForStderr(proc.stderr, "16 tools", 20_000);
+      expect(banner).toContain("connected (16 tools)");
 
       proc.kill("SIGINT");
       const exitCode = await proc.exited;
@@ -81,7 +81,7 @@ test(
     });
 
     try {
-      await waitForStderr(proc.stderr, "15 tools", 20_000);
+      await waitForStderr(proc.stderr, "16 tools", 20_000);
       proc.stdin.end();
       const exitCode = await proc.exited;
       expect(exitCode).toBe(0);

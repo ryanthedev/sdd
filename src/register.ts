@@ -1,7 +1,7 @@
 /**
- * MCP server construction. Builds an McpServer, registers the fifteen tools
+ * MCP server construction. Builds an McpServer, registers the sixteen tools
  * (dispatch/ensemble/status/result/wait/cancel/list_adapters/list_jobs/list_models/check_adapter/usage/gate/
- * preflight plus the daemon-backed session/workflow) over one shared Runtime
+ * preflight, the daemon-backed session/workflow, and the in-process decide) over one shared Runtime
  * (JobStore + adapters dir), and connects the stdio transport. Imported
  * dynamically by server.ts so a missing node_modules yields a clear startup
  * error instead of a cryptic module-resolution stack.
@@ -22,6 +22,7 @@ import { log } from "./lib/log.ts";
 import { defaultPidRegistryPath } from "./lib/pid-registry.ts";
 import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
+import { createDecideTool } from "./tools/decide.ts";
 import { createDispatchTool } from "./tools/dispatch.ts";
 import { createEnsembleTool } from "./tools/ensemble.ts";
 import { createGateTool } from "./tools/gate.ts";
@@ -94,7 +95,7 @@ function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): Regist
   };
 }
 
-/** Build the fifteen registration records over one shared Runtime. */
+/** Build the sixteen registration records over one shared Runtime. */
 function buildTools(rt: Runtime): RegisteredTool[] {
   return [
     defineTool(createDispatchTool(rt)),
@@ -112,11 +113,12 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createPreflightTool()),
     defineTool(createSessionTool(rt)),
     defineTool(createWorkflowTool(rt)),
+    defineTool(createDecideTool(rt)),
   ];
 }
 
 /**
- * Build the server, register the fifteen tools over a fresh Runtime, connect
+ * Build the server, register the sixteen tools over a fresh Runtime, connect
  * stdio, and install clean-shutdown handlers. Resolves once the transport is
  * connected.
  */

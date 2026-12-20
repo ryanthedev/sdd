@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 15 MCP tools, 11 adapters, billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
+Detailed reference for `sdd`'s 16 MCP tools, 11 adapters, billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
 
 ## Why not a shell one-liner?
 
@@ -57,7 +57,7 @@ Three moves drive the async loop, and the first one never blocks:
 
 Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposable git worktree, runs the adapter there, captures committed, uncommitted, untracked, and binary changes (`git diff --binary`) into a `.patch` artifact, and cleans up. If patch capture fails, the worktree stays on disk so work isn't lost. Without `isolation: "worktree"`, writable dispatches in the same `cwd` run in parallel with no server-side lock. Pass `readOnly: true` for reviews (enforced natively on `claude`, `codex`, `agy`, `grok`, and `mistral`; agy readOnly reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff), and serialize overlapping writers yourself.
 
-### The 15 MCP tools
+### The 16 MCP tools
 
 | Tool | What it does |
 |---|---|
@@ -75,6 +75,7 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 | `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
 | `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `readOnly`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`) |
+| `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath`; optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}` |
 | `workflow` | Durable multi-step run on the daemon (`action: start \| status \| signal`, `runId`, `steps` of `dispatch`/`session_turn`/`sleep`/`wait_signal`, `signalName` + `payload`). Daemon stopped: every action returns `daemon_unavailable` (`sdd daemon is not running — run sdd daemon start`) |
 
 ### Quota, cooldowns, and pacing
