@@ -10,7 +10,7 @@
  * Dependency direction (Clean Architecture): this boundary imports the core
  * domain types inward. Nothing in the core imports this port.
  */
-import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot } from "../types.ts";
+import type { AdapterModalities, AdapterResult, CostEstimate, ParamSchema, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot } from "../types.ts";
 
 /**
  * Pure DATA describing how to read a harness's account limits. The adapter
@@ -96,6 +96,10 @@ export interface RunContext {
 }
 
 export interface Capability {
+  paramSchema?: ParamSchema;
+  /** Pure preflight estimate. No I/O or billable calls. Disables live probes. */
+  estimateCost?(prompt: string, opts: DispatchOpts): CostEstimate;
+
   /**
    * Build the child-process argv for this work unit.
    *

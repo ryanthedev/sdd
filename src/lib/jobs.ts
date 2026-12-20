@@ -33,6 +33,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
+import { isJsonObject, validateJsonSchema } from "./json-schema.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -188,6 +189,10 @@ export function buildChildEnv(
 
 /** Tunables for a JobStore instance. All optional; sane defaults for production. */
 export interface JobStoreOptions {
+  /** Synchronous, once per new dispatch. Throw to veto before spawn. */
+  admit?: (request: { id: string; adapter: WorkUnit; prompt: string; opts: DispatchOpts }) => void;
+  /** Called once after terminal usage is recorded, including failures. */
+  onSettle?: (job: Readonly<Job>) => void;
   /** Number of recent events available for replay (default 500). */
   eventBufferSize?: number;
   /** Maximum retry keys, including active jobs (default 1000). */
@@ -294,6 +299,8 @@ function fingerprint(adapter: WorkUnit, prompt: string, opts: DispatchOpts): str
 
 export class JobStore {
   readonly instanceId = randomUUID();
+  readonly #admit: JobStoreOptions["admit"];
+  readonly #onSettle: JobStoreOptions["onSettle"];
   readonly #keys = new Map<string, { jobId: string; fingerprint: string }>();
   readonly #maxKeys: number;
   readonly #events: JobEvent[] = [];
@@ -319,6 +326,8 @@ export class JobStore {
   #shutdownPromise?: Promise<void>;
 
   constructor(opts: JobStoreOptions = {}) {
+    this.#admit = opts.admit;
+    this.#onSettle = opts.onSettle;
     this.#eventCapacity = opts.eventBufferSize ?? 500;
     this.#maxKeys = opts.maxIdempotencyKeys ?? 1000;
     for (const size of [this.#eventCapacity, this.#maxKeys]) {
@@ -415,6 +424,13 @@ export class JobStore {
     this.#assertValidAdapter(adapter);
     if (typeof prompt !== "string") throw new TypeError("dispatch: prompt must be a string");
 
+    if (opts.params !== undefined || adapter.paramSchema !== undefined) {
+      const params = opts.params === undefined ? {} : opts.params;
+      if (!isJsonObject(params)) throw new TypeError("dispatch: params must be a plain JSON object");
+      const error = validateJsonSchema(params, adapter.paramSchema ?? {}, "$.params");
+      if (error) throw new TypeError(`dispatch: ${error}`);
+    }
+
     const baseCwd = this.#resolveCwd(opts.cwd);
     const key = opts.idempotencyKey;
     let digest: string | undefined;
@@ -450,6 +466,7 @@ export class JobStore {
 
     try {
       const argv = this.#buildArgv(adapter, prompt, effectiveOpts);
+      this.#admit?.({ id, adapter, prompt, opts: effectiveOpts });
       const logPath = this.#openLogPath(id);
       this.#spawnAndTrack(id, adapter, effectiveCwd, logPath, argv, effectiveOpts, currentDepth + 1, worktree);
     } catch (e) {
@@ -623,6 +640,9 @@ export class JobStore {
       throw new TypeError(`dispatch: adapter "${adapter.name}" buildArgs must return a non-empty argv array`);
     }
     for (const arg of argv) {
+      if (typeof arg === "string" && arg.includes("\0")) {
+        throw new TypeError(`dispatch: adapter "${adapter.name}" returned a NUL byte in argv`);
+      }
       if (typeof arg !== "string") {
         throw new TypeError(
           `dispatch: adapter "${adapter.name}" buildArgs must return only strings (argv array, never a shell string)`,
@@ -823,6 +843,11 @@ export class JobStore {
         }
         job.finishedAt = Date.now();
         this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
+        try {
+          this.#onSettle?.({ ...job });
+        } catch (e) {
+          log(`job ${id}: onSettle failed: ${errMessage(e)}`);
+        }
         if (this.#historyPath) appendJobHistory(this.#historyPath, job);
         tracked.stdout.clear();
         tracked.stderr.clear();
@@ -1109,100 +1134,6 @@ function extractAndValidateJson(
   const err = validateJsonSchema(value, schema, "$");
   if (err) return { ok: false, error: err };
   return { ok: true, value };
-}
-
-function matchesJsonType(value: unknown, typeName: string): boolean {
-  switch (typeName) {
-    case "null":
-      return value === null;
-    case "boolean":
-      return typeof value === "boolean";
-    case "string":
-      return typeof value === "string";
-    case "number":
-      return typeof value === "number" && Number.isFinite(value);
-    case "integer":
-      return typeof value === "number" && Number.isInteger(value);
-    case "array":
-      return Array.isArray(value);
-    case "object":
-      return typeof value === "object" && value !== null && !Array.isArray(value);
-    default:
-      return true;
-  }
-}
-
-function validateJsonSchema(value: unknown, schema: Record<string, unknown>, path: string): string | null {
-  if ("const" in schema && !Object.is(value, schema.const)) {
-    return `${path}: expected constant ${JSON.stringify(schema.const)}`;
-  }
-  if (Array.isArray(schema.enum) && !schema.enum.some((e) => Object.is(e, value) || JSON.stringify(e) === JSON.stringify(value))) {
-    return `${path}: value must be one of ${JSON.stringify(schema.enum)}`;
-  }
-  if (schema.type !== undefined) {
-    const types = Array.isArray(schema.type) ? schema.type.filter((t): t is string => typeof t === "string") : typeof schema.type === "string" ? [schema.type] : [];
-    if (types.length > 0 && !types.some((t) => matchesJsonType(value, t))) {
-      return `${path}: expected type ${types.join(" | ")}`;
-    }
-  }
-  if (typeof value === "string") {
-    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
-      return `${path}: string shorter than minLength ${schema.minLength}`;
-    }
-    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
-      return `${path}: string longer than maxLength ${schema.maxLength}`;
-    }
-  }
-  if (typeof value === "number") {
-    if (typeof schema.minimum === "number" && value < schema.minimum) {
-      return `${path}: number ${value} < minimum ${schema.minimum}`;
-    }
-    if (typeof schema.maximum === "number" && value > schema.maximum) {
-      return `${path}: number ${value} > maximum ${schema.maximum}`;
-    }
-  }
-  if (Array.isArray(value)) {
-    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
-      return `${path}: array shorter than minItems ${schema.minItems}`;
-    }
-    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
-      return `${path}: array longer than maxItems ${schema.maxItems}`;
-    }
-    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
-      const itemSchema = schema.items as Record<string, unknown>;
-      for (let i = 0; i < value.length; i++) {
-        const err = validateJsonSchema(value[i], itemSchema, `${path}[${i}]`);
-        if (err) return err;
-      }
-    }
-  }
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    const rec = value as Record<string, unknown>;
-    if (Array.isArray(schema.required)) {
-      const missing = schema.required.filter((k): k is string => typeof k === "string" && !Object.hasOwn(rec, k));
-      if (missing.length > 0) {
-        return `${path}: missing required field(s): ${missing.join(", ")}`;
-      }
-    }
-    const props =
-      schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
-        ? (schema.properties as Record<string, unknown>)
-        : undefined;
-    if (props) {
-      for (const [k, propSchema] of Object.entries(props)) {
-        if (!Object.hasOwn(rec, k)) continue;
-        if (propSchema && typeof propSchema === "object" && !Array.isArray(propSchema)) {
-          const err = validateJsonSchema(rec[k], propSchema as Record<string, unknown>, `${path}.${k}`);
-          if (err) return err;
-        }
-      }
-    }
-    if (schema.additionalProperties === false && props) {
-      const extras = Object.keys(rec).filter((k) => !Object.hasOwn(props, k));
-      if (extras.length > 0) return `${path}: unexpected property(ies): ${extras.join(", ")}`;
-    }
-  }
-  return null;
 }
 
 function errMessage(e: unknown): string {

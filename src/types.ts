@@ -55,6 +55,13 @@ export interface AdapterModalities {
   video?: boolean;
 }
 
+/** JSON Schema subset supported by validateJsonSchema. */
+export type ParamSchema = Record<string, unknown>;
+
+export interface CostEstimate {
+  costUsd: number;
+}
+
 /**
  * Options threaded from a dispatch call down into an adapter's buildArgs. The
  * base fields are common to every adapter; the open index signature lets each
@@ -62,6 +69,8 @@ export interface AdapterModalities {
  * core type having to know about them.
  */
 export interface DispatchOpts {
+  /** Adapter inputs stay nested and cannot override dispatch controls. */
+  params?: Record<string, unknown>;
   /** Nesting depth forwarded by a caller across a process boundary. */
   callerDepth?: number;
   /** Store-local retry key for a single dispatch request. */

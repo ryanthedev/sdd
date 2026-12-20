@@ -19,6 +19,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { isJsonObject, validateJsonSchema } from "../lib/json-schema.ts";
 import { log } from "../lib/log.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Adapter, Capability, LimitsProbe, ModelsProbe } from "./types.ts";
@@ -39,6 +40,25 @@ function isCandidate(fileName: string): boolean {
   if (fileName.endsWith(".d.ts") || fileName.endsWith(".test.ts")) return false;
   if (fileName.startsWith(".") || fileName.startsWith("_")) return false;
   return !INFRA_FILES.has(fileName);
+}
+
+function capabilityMetadata(raw: Record<string, unknown>): Pick<Capability, "paramSchema" | "estimateCost"> | null {
+  const { paramSchema, estimateCost } = raw;
+  if (paramSchema !== undefined && (!isJsonObject(paramSchema) || validateJsonSchema(paramSchema, {}))) return null;
+  if (estimateCost !== undefined && typeof estimateCost !== "function") return null;
+  const metadata: Pick<Capability, "paramSchema" | "estimateCost"> = {};
+  if (paramSchema !== undefined) metadata.paramSchema = paramSchema;
+  if (estimateCost !== undefined) {
+    metadata.estimateCost = (prompt, opts) => {
+      const result: unknown = estimateCost(prompt, opts);
+      const costUsd = isJsonObject(result) ? result.costUsd : undefined;
+      if (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd < 0) {
+        throw new TypeError("estimateCost must return a finite non-negative costUsd");
+      }
+      return { costUsd };
+    };
+  }
+  return metadata;
 }
 
 /**
@@ -65,6 +85,8 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
   // the ability to unit-test that function by name.
   const capabilities = toCapabilities(mod.capabilities);
 
+  const flatMetadata = mod.capabilities === undefined ? capabilityMetadata(mod) : undefined;
+  if (flatMetadata === null) missing.push("paramSchema/estimateCost");
   if (mod.capabilities !== undefined) {
     if (!capabilities) missing.push("capabilities");
   } else {
@@ -158,14 +180,19 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
 
   if (missing.length > 0) return { missing };
 
+  const priced = capabilities
+    ? Object.values(capabilities).some(cap => cap.estimateCost !== undefined)
+    : flatMetadata?.estimateCost !== undefined;
+
   // Assemble a cohesive Adapter object rather than leaking the raw module
   // namespace, so downstream (Phase 2 JobStore) holds a single well-typed value.
   return {
     name: name as string,
     binary: typeof binary === "string" ? binary : undefined,
-    probeable: typeof probeable === "boolean" ? probeable : undefined,
+    probeable: priced ? false : typeof probeable === "boolean" ? probeable : undefined,
     capabilities: capabilities ?? {
       [DEFAULT_KIND]: {
+        ...flatMetadata,
         buildArgs: mod.buildArgs as Capability["buildArgs"],
         injectContract: mod.injectContract as Capability["injectContract"],
         parseResult: mod.parseResult as Capability["parseResult"],
@@ -204,7 +231,7 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
 
   const out: Record<string, Capability> = {};
   for (const [kind, raw] of entries) {
-    if (kind.length === 0) return null;
+    if (kind.length === 0 || kind === "__proto__") return null;
     if (typeof raw !== "object" || raw === null) return null;
     const cap = raw as Record<string, unknown>;
     if (typeof cap.buildArgs !== "function") return null;
@@ -213,7 +240,10 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
     if (cap.parseUsage !== undefined && typeof cap.parseUsage !== "function") return null;
     const capModalities = cap.modalities === undefined ? undefined : toModalities(cap.modalities);
     if (capModalities === null) return null;
+    const metadata = capabilityMetadata(cap);
+    if (!metadata) return null;
     out[kind] = {
+      ...metadata,
       buildArgs: cap.buildArgs as Capability["buildArgs"],
       injectContract: cap.injectContract as Capability["injectContract"],
       parseResult: cap.parseResult as Capability["parseResult"],
@@ -365,13 +395,19 @@ export function extraAdapterDirs(): string[] {
 }
 
 /**
- * Discover adapters across an ordered list of directories. Later directories
- * extend or override earlier ones by `adapter.name` (deterministic precedence).
+ * Built-in names are reserved. Later external directories may override earlier external ones.
  */
 export function discoverAdaptersFromDirs(dirs: string[]): Adapter[] {
   const byName = new Map<string, Adapter>();
+  const reserved = new Set<string>();
   for (const dir of dirs) {
+    const builtin = resolve(dir) === import.meta.dir;
     for (const adapter of discoverAdapters(dir)) {
+      if (!builtin && reserved.has(adapter.name)) {
+        log(`adapter discovery: skipping "${adapter.name}" from ${dir} — reserved built-in name`);
+        continue;
+      }
+      if (builtin) reserved.add(adapter.name);
       if (byName.has(adapter.name)) {
         log(`adapter discovery: overriding "${adapter.name}" from ${dir}`);
       }
