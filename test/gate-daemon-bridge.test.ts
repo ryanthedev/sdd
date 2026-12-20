@@ -38,12 +38,17 @@ afterEach(() => {
   rmSync(rt.adaptersDir, { recursive: true });
 });
 
-function warm(spendControlReached = false) {
+function warm(spendControlReached = false, exhaustedBucket = false) {
   const now = Date.now();
   const snapshot = snapshotToPoolState({
     adapter: "codex", plan: "plus", credits: null, limitReached: null, fetchedAt: now,
     individualLimit: null, resetCredits: null, spendControlReached,
-    windows: [{ name: "5h", usedPercent: 35, resetsAt: null, windowMinutes: 300 }],
+    windows: [
+      { name: "5h", usedPercent: 35, resetsAt: null, windowMinutes: 300 },
+      ...(exhaustedBucket ? [{
+        name: "spark", usedPercent: 100, resetsAt: Math.floor(now / 1000) + 3600, windowMinutes: 300,
+      }] : []),
+    ],
   }, undefined, now);
   return { ...emptyQuotaPoolObjectState("codex"), snapshot, lastRefreshedAt: now };
 }
@@ -106,4 +111,33 @@ test("offline, empty and stalled reads return the local decision", async () => {
     expect(performance.now() - start).toBeLessThan(300);
   }
   expect(calls).toBe(4);
+});
+
+test("an exhausted Codex bucket only blocks its own model", async () => {
+  const state = warm(false, true);
+  expect(state.snapshot.cooldownUntilMs).toBeGreaterThan(Date.now());
+  const daemonClient = { getQuotaPoolState: async () => state };
+  const standard = await runGate(rt, { ...args, daemonClient });
+  expect(standard.allow).toBe(true);
+  expect(standard.candidates[0]?.headroomPct).toBe(65);
+  expect((await runGate(rt, { ...args, daemonClient, model: "spark" })).allow).toBe(false);
+});
+
+test("a cleared daemon cooldown stays cleared until the next poll", async () => {
+  const state = warm();
+  state.snapshot.cooldownUntilMs = Date.now() + 60_000;
+  state.snapshot.healthy = false;
+  const daemonClient = { getQuotaPoolState: async () => ({ ...state, cooldown: null }) };
+  const decision = await runGate(rt, { ...args, daemonClient });
+  expect(decision.allow).toBe(true);
+  expect(decision.candidates[0]?.headroomPct).toBe(65);
+});
+
+test("invalid daemon poll intervals force local quota reads", async () => {
+  const live = await runGate(rt, { ...args, refresh: true });
+  for (const pollIntervalMs of [NaN, Infinity, 0, -1]) {
+    clearLimitsCache();
+    const daemonClient = { getQuotaPoolState: async () => ({ ...warm(), pollIntervalMs }) };
+    expect(await runGate(rt, { ...args, daemonClient })).toEqual(live);
+  }
 });
