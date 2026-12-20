@@ -162,8 +162,16 @@ export async function probeDaemonHealth(
   doFetch: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<DaemonHealth> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<DaemonHealth>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({ healthy: false, worker: false, restate: false });
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  const probe = (async (): Promise<DaemonHealth> => {
     const [workerRes, restateRes] = await Promise.all([
       fetchWithin(doFetch, `${trimBase(workerUrl)}/healthz`, controller.signal),
       fetchWithin(doFetch, `${trimBase(ingressUrl)}/restate/health`, controller.signal),
@@ -192,8 +200,13 @@ export async function probeDaemonHealth(
       ...(version !== undefined ? { version } : {}),
       ...(services !== undefined ? { services } : {}),
     };
+  })();
+
+  try {
+    return await Promise.race([probe, timedOut]);
   } finally {
-    clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
+    controller.abort();
   }
 }
 

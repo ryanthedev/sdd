@@ -245,8 +245,14 @@ describe("daemon client", () => {
 
   test("a hung endpoint reads unhealthy within the timeout", async () => {
     const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const resolvers: Array<() => void> = [];
     const slow = serveLocal(
-      () => new Promise<Response>((resolve) => timers.push(setTimeout(() => resolve(new Response("{}")), 2_000))),
+      () =>
+        new Promise<Response>((resolve) => {
+          const finish = () => resolve(new Response("{}"));
+          resolvers.push(finish);
+          timers.push(setTimeout(finish, 2_000));
+        }),
     );
     try {
       const started = performance.now();
@@ -254,6 +260,7 @@ describe("daemon client", () => {
       expect(performance.now() - started).toBeLessThan(1_000);
     } finally {
       for (const t of timers) clearTimeout(t);
+      for (const finish of resolvers) finish();
       await slow.stop(true);
     }
   });
