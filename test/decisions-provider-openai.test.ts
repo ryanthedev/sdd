@@ -123,3 +123,28 @@ test("rejects excessive choice, instruction and JSON sizes locally", async () =>
   ]) expect(await provider.evaluateItem(invalid)).toMatchObject({ ok: false, retryable: false });
   expect(calls).toBe(0);
 });
+
+test("billed failures carry usage; unbilled failures carry none", async () => {
+  const run = (fetch: () => Promise<Response>, signal?: AbortSignal) =>
+    createOpenAIDecisionProvider({ resolveKey: () => secret, fetch }).evaluateItem({ ...input, ...(signal ? { signal } : {}) });
+  const known = { input_tokens: 1000, output_tokens: 0 };
+  const unknown = { calls: 1, inputTokens: null, costUsd: null, unknownCalls: 1 };
+  // A refusal on a 2xx is billed at the reported usage.
+  const refused = await run(async () => Response.json({ answers: [{ name: "p", type: "refusal" }], usage: known }));
+  expect(refused).toMatchObject({ ok: false, errorCode: "bad_response", usage: { calls: 1, inputTokens: 1000 } });
+  // A 2xx whose answers do not parse is billed at the reported usage.
+  const mismatched = await run(async () => Response.json({ answers: [answers[0]], usage: known }));
+  expect(mismatched).toMatchObject({ ok: false, errorCode: "bad_response", usage: { calls: 1, inputTokens: 1000 } });
+  // A 2xx with an unreadable body is billed as unknown (fail-closed flat rate in the engine).
+  const garbage = await run(async () => new Response("not json", { status: 200 }));
+  expect(garbage).toMatchObject({ ok: false, errorCode: "bad_response", usage: unknown });
+  // An abort while in flight may already be billed.
+  const ctl = new AbortController();
+  const aborted = await run(async () => { ctl.abort(); throw new DOMException("aborted", "AbortError"); }, ctl.signal);
+  expect(aborted).toMatchObject({ ok: false, errorCode: "cancelled", usage: unknown });
+  // Non-2xx and plain network errors were not billed.
+  const limited = await run(async () => Response.json({ error: { code: "rate_limit" } }, { status: 429 }));
+  expect(limited.ok === false && limited.usage).toBe(undefined);
+  const network = await run(async () => { throw new Error("ECONNRESET"); });
+  expect(network.ok === false && network.usage).toBe(undefined);
+});

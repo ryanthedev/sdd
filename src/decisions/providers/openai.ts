@@ -146,13 +146,15 @@ const tokens = z.number().int().nonnegative();
 const usageSchema = z.object({
   input_tokens: tokens, input_tokens_details: z.object({ cached_tokens: tokens }).optional(), output_tokens: tokens.optional(),
 });
+/** A billed call whose usage could not be read: cost unknown, charged the flat rate by the engine. */
+function unknownUsage(): DecisionUsage {
+  return { calls: 1, inputTokens: null, outputTokens: null, costUsd: null, unknownCalls: 1 };
+}
 function usage(raw: unknown): DecisionUsage {
   const data = usageSchema.safeParse(raw).data;
   const inputTokens = data?.input_tokens ?? null;
   const cached = data?.input_tokens_details?.cached_tokens ?? 0;
-  if (inputTokens === null || cached > inputTokens) {
-    return { calls: 1, inputTokens: null, outputTokens: null, costUsd: null, unknownCalls: 1 };
-  }
+  if (inputTokens === null || cached > inputTokens) return unknownUsage();
   const uncached = inputTokens - cached;
   return { calls: 1, inputTokens, cachedInputTokens: cached, uncachedInputTokens: uncached,
     outputTokens: data?.output_tokens ?? null, costUsd: (uncached * inputPrice + cached * cachedPrice) / 1e6 };
@@ -188,8 +190,8 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
       const start = performance.now();
       const secret = key();
       const id = secret && input.item.id.includes(secret) ? "[redacted]" : input.item.id;
-      const fail = (error: string, errorCode: DecisionErrorCode, retryable = false) =>
-        ({ id, ok: false as const, error, errorCode, retryable });
+      const fail = (error: string, errorCode: DecisionErrorCode, retryable = false, billed?: DecisionUsage) =>
+        ({ id, ok: false as const, error, errorCode, retryable, ...(billed !== undefined ? { usage: billed } : {}) });
       if (!secret) return fail("OpenAI authentication key missing or unreadable", "auth");
       if (input.model !== model) return fail("Unsupported OpenAI Decisions model", "invalid_model");
       if (!input.questions.length || input.questions.length > maxQuestions ||
@@ -197,6 +199,7 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
         return fail("OpenAI requires 1–400 uniquely named questions", "invalid_request");
       }
       let phase: "input" | "fetch" | "response" = "input";
+      let billed: DecisionUsage | undefined;
       try {
         const questions = input.questions.map(question);
         questions.forEach(validateQuestion);
@@ -210,16 +213,25 @@ export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}
         });
         phase = "response";
         if (!response.ok) return { id, ok: false, ...await httpFailure(response) };
+        // A 2xx reached the server and is billed: from here every failure carries usage,
+        // unknown (charged the fail-closed flat rate) until the body's usage is read.
+        billed = unknownUsage();
         const parsed = responseSchema.parse(await response.json());
-        if (parsed.answers.some(a => a.type === "refusal")) return fail("OpenAI refused a question", "bad_response");
+        billed = usage(parsed.usage);
+        if (parsed.answers.some(a => a.type === "refusal")) return fail("OpenAI refused a question", "bad_response", false, billed);
         const answers = parseAnswers(questions, parsed);
-        return { id, ok: true, answers, usage: usage(parsed.usage), seconds: (performance.now() - start) / 1000 };
+        return { id, ok: true, answers, usage: billed, seconds: (performance.now() - start) / 1000 };
       } catch (error) {
-        if (input.signal?.aborted) return fail("OpenAI request aborted", "cancelled");
+        // An abort while the request was in flight may already have been processed (and billed).
+        if (input.signal?.aborted) {
+          return fail("OpenAI request aborted", "cancelled", false, phase === "input" ? undefined : billed ?? unknownUsage());
+        }
         if (phase === "input") {
           return fail(error instanceof InvalidInput ? error.message : "Invalid or unreadable OpenAI input", "invalid_request");
         }
-        return phase === "fetch" ? fail("OpenAI network failure", "transient", true) : fail("Invalid OpenAI Decisions response", "bad_response");
+        return phase === "fetch"
+          ? fail("OpenAI network failure", "transient", true)
+          : fail("Invalid OpenAI Decisions response", "bad_response", false, billed);
       }
     },
   };
