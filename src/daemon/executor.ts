@@ -468,6 +468,14 @@ export function snapshotToPoolState(
       plan: snapshot.plan,
       spendControlReached: snapshot.spendControlReached,
       windowMinutes: snapshot.windows.map((w) => w.windowMinutes),
+      // Emitted only when some window carries identity, so older journals and
+      // identity-less harnesses round-trip unchanged.
+      ...(snapshot.windows.some((w) => w.bucketId !== undefined) && {
+        bucketIds: snapshot.windows.map((w) => w.bucketId ?? null),
+      }),
+      ...(snapshot.windows.some((w) => w.slot !== undefined) && {
+        slots: snapshot.windows.map((w) => w.slot ?? null),
+      }),
     },
     healthy,
     headroomPct,

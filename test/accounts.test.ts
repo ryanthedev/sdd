@@ -213,3 +213,81 @@ test("an explicit account overrides active selection and reaches the child throu
     await jobStore.shutdown();
   }
 });
+
+test("legacy entries without capacity metadata still load and resolve unchanged", () => {
+  writeFileSync(path, JSON.stringify({
+    version: 1, active: { codex: "work" },
+    accounts: { codex: { work: { kind: "codex_home", dir, label: "Work", priority: 2 } }, claude: { base: { kind: "ambient" } } },
+  }), { mode: 0o600 });
+  const config = loadAccounts(path);
+  const resolved = resolveAccount(config, "codex");
+  expect(resolved).toEqual({
+    adapter: "codex", account: "work", kind: "codex_home", poolKey: "codex@work", extraArgs: [],
+    priority: 2, envOverrides: { CODEX_HOME: dir },
+  });
+  expect(sanitizeAccountMetadata(config).accounts).toEqual({
+    codex: { work: { kind: "codex_home", priority: 2 } }, claude: { base: { kind: "ambient" } },
+  });
+});
+
+test("planTier, capacity and reservePct validate, resolve and survive a save", () => {
+  updateAccounts(path, config => {
+    config.accounts.claude = {
+      max: { kind: "claude_config_dir", dir, planTier: "max_20x", reservePct: 10 },
+      split: { kind: "ambient", capacity: { weekly: 10, "5h": 20 } },
+    };
+    config.accounts.codex = { team: { kind: "codex_home", dir, capacity: 3.5, reservePct: 0 } };
+  });
+  const config = loadAccounts(path);
+  expect(resolveAccount(config, "claude", "max")).toMatchObject({ planTier: "max_20x", reservePct: 10 });
+  expect(resolveAccount(config, "claude", "split").capacity).toEqual({ weekly: 10, "5h": 20 });
+  expect(resolveAccount(config, "codex", "team")).toMatchObject({ capacity: 3.5, reservePct: 0 });
+  expect(resolveAccount(config, "codex", "team").planTier).toBeUndefined();
+});
+
+test("invalid capacity metadata is rejected without touching the file", () => {
+  updateAccounts(path, config => { config.accounts.claude = { a: { kind: "ambient" } }; });
+  const original = readFileSync(path, "utf8");
+  const bad: unknown[] = [
+    { planTier: "Max" }, { planTier: "-max" }, { planTier: "a".repeat(33) }, { planTier: "max 5x" },
+    { capacity: 0 }, { capacity: -1 }, { capacity: Number.POSITIVE_INFINITY }, { capacity: Number.NaN },
+    { capacity: { weekly: 0 } }, { capacity: { weekly: "5" } }, { capacity: { "Bad Key": 1 } }, { capacity: "5" },
+    { reservePct: -1 }, { reservePct: 101 }, { reservePct: Number.NaN }, { reservePct: Number.POSITIVE_INFINITY },
+  ];
+  for (const extra of bad) {
+    const config = loadAccounts(path);
+    const next = { ...config, accounts: { claude: { a: { kind: "ambient", ...(extra as object) } } } };
+    expect(() => saveAccounts(next as never, path)).toThrow();
+    expect(readFileSync(path, "utf8")).toBe(original);
+  }
+  for (const ok of [{ planTier: "max_20x" }, { planTier: "a".repeat(32) }, { reservePct: 0 }, { reservePct: 100 }, { capacity: 0.5 }]) {
+    const config = loadAccounts(path);
+    saveAccounts({ ...config, accounts: { claude: { a: { kind: "ambient", ...ok } } } }, path);
+  }
+});
+
+test("sanitized metadata exposes routing fields only, never label, paths or identity", () => {
+  const envFile = join(dir, "secret.env");
+  const config = loadAccounts(path);
+  config.accounts.claude = {
+    work: {
+      kind: "claude_config_dir", dir, label: "person@example.com", planTier: "max_5x",
+      capacity: { weekly: 5 }, priority: 3, explicitOnly: true, reservePct: 15,
+    },
+  };
+  config.accounts.codex = { key: { kind: "env_file", envFile, label: "Personal" } };
+  config.active.claude = "work";
+  const sanitized = sanitizeAccountMetadata(config);
+  expect(sanitized.accounts).toEqual({
+    claude: { work: { kind: "claude_config_dir", planTier: "max_5x", capacity: { weekly: 5 }, priority: 3, explicitOnly: true, reservePct: 15 } },
+    codex: { key: { kind: "env_file" } },
+  });
+  const json = JSON.stringify(sanitized);
+  for (const leak of [dir, envFile, "person@example.com", "@", "Personal", "label", "envFile", "\"dir\""]) {
+    expect(json).not.toContain(leak);
+  }
+  // The exposed capacity map is a copy, not a live reference into config.
+  const cap = sanitized.accounts.claude?.work?.capacity;
+  if (typeof cap === "object") cap.weekly = 99;
+  expect(config.accounts.claude.work?.capacity).toEqual({ weekly: 5 });
+});

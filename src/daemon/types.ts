@@ -58,6 +58,10 @@ export interface QuotaPoolState {
     plan: string | null;
     spendControlReached: boolean | null;
     windowMinutes: (number | null)[];
+    /** Vendor bucket identity per window, in window order (null = none reported). */
+    bucketIds?: (string | null)[];
+    /** Bucket slot per window, in window order (null = none reported). */
+    slots?: ("primary" | "secondary" | null)[];
   };
   adapter: string;
   healthy: boolean;

@@ -53,8 +53,11 @@ test("parseLimits maps the real multi-bucket payload", () => {
   expect(s.limitReached).toBeNull();
   expect(s.credits).toEqual({ hasCredits: false, unlimited: false, balance: "0" });
   expect(s.windows).toEqual([
-    { name: "codex", usedPercent: 1, windowMinutes: 10080, resetsAt: 1785081793 },
-    { name: "GPT-5.3-Codex-Spark", usedPercent: 0, windowMinutes: 10080, resetsAt: 1785210557 },
+    { name: "codex", usedPercent: 1, windowMinutes: 10080, resetsAt: 1785081793, bucketId: "codex", slot: "primary" },
+    {
+      name: "GPT-5.3-Codex-Spark", usedPercent: 0, windowMinutes: 10080, resetsAt: 1785210557,
+      bucketId: "codex_bengalfox", slot: "primary",
+    },
   ]);
 });
 
@@ -71,6 +74,16 @@ test("parseLimits emits a secondary window when the harness reports one", () => 
   });
   expect(s.windows.map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
   expect(s.windows[1]?.usedPercent).toBe(40);
+  expect(s.windows.map((w) => [w.bucketId, w.slot])).toEqual([["codex", "primary"], ["codex", "secondary"]]);
+});
+
+test("parseLimits takes bucketId from the map key, then limitId, never limitName", () => {
+  const keyed = parse({ rateLimitsByLimitId: { spark: bucket({ limitId: null, limitName: "Spark" }) } });
+  expect(keyed.windows[0]).toMatchObject({ name: "Spark", bucketId: "spark", slot: "primary" });
+  const single = parse({ rateLimits: bucket({ limitId: "codex_x", limitName: "X" }) });
+  expect(single.windows[0]).toMatchObject({ name: "X", bucketId: "codex_x" });
+  const bare = parse({ rateLimits: bucket({ limitId: null, limitName: "Named" }) });
+  expect(bare.windows[0]).toMatchObject({ name: "Named", bucketId: "codex" });
 });
 
 test("parseLimits surfaces a currently-exceeded limit", () => {
@@ -161,7 +174,9 @@ test("parseLimits drops a window with no usedPercent rather than reporting 0%", 
 
 test("parseLimits keeps a window whose length/reset are unreported", () => {
   const s = parse({ rateLimits: bucket({ primary: { usedPercent: 55 } }) });
-  expect(s.windows).toEqual([{ name: "codex", usedPercent: 55, windowMinutes: null, resetsAt: null }]);
+  expect(s.windows).toEqual([
+    { name: "codex", usedPercent: 55, windowMinutes: null, resetsAt: null, bucketId: "codex", slot: "primary" },
+  ]);
 });
 
 // A plain loop, not test.each: each() SPREADS an array case as arguments, so a

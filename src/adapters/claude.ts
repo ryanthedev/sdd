@@ -23,7 +23,8 @@
  * Account limits (`readLimits` / `parseLimits`):
  *   Runs `claude -p "/usage" --no-session-persistence --output-format text`
  *   (zero tokens, no model call) via `limits.ts`'s `"cli-stdout"` transport and
- *   parses weekly usage meters (`all models`, `Fable`, etc.) into UsageSnapshot.
+ *   parses weekly usage meters (`all models`, `Fable`, etc.) and, when present,
+ *   the 5h `Current session` meter into UsageSnapshot.
  */
 import { dirname, resolve } from "node:path";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
@@ -156,6 +157,14 @@ export const readLimits: LimitsProbe = {
 
 const USAGE_LINE_RE =
   /Current\s+week\s*\(([^)]+)\):\s*(\d+(?:\.\d+)?)%\s*used(?:[^\r\n]*?·\s*resets\s+([^\r\n]+))?/gi;
+/**
+ * 5h session meter. Not present in Claude Code's `-p /usage` text as of
+ * 2026-12-21 (verified live: weekly lines only), so this is deliberately
+ * tolerant and LINE-ANCHORED: the same output carries `· 105 sessions` chips,
+ * which a loose "session" match would misread.
+ */
+const SESSION_LINE_RE =
+  /^[ \t]*Current\s+(?:session|5h(?:\s+session)?)(?:\s*\([^)]*\))?:\s*(\d+(?:\.\d+)?)%\s*used(?:[^\r\n]*?·\s*resets\s+([^\r\n]+))?/gim;
 const RESET_DATE_RE =
   /([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:\s+at\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m))?(?:\s*\(([^)]+)\))?/i;
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -283,9 +292,22 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
     });
   }
 
+  // Appended after the weekly windows so index-based readers keep their order.
+  const sessionRe = new RegExp(SESSION_LINE_RE.source, SESSION_LINE_RE.flags);
+  while ((match = sessionRe.exec(raw)) !== null) {
+    const pct = Number.parseFloat(match[1] ?? "");
+    if (!Number.isFinite(pct) || pct < 0 || seen.has("5h")) continue;
+    seen.add("5h");
+    // A time-only reset ("resets 3pm") has no date to anchor; it stays null.
+    windows.push({ name: "5h", usedPercent: pct, windowMinutes: 300, resetsAt: parseClaudeResetEpoch(match[2]?.trim()) });
+  }
+
   const plan = /using your subscription/i.test(raw) ? "subscription" : null;
   const primary = windows.find((w) => w.name === "weekly");
-  const limitReached = primary && primary.usedPercent >= 100 ? "weekly" : null;
+  const session = windows.find((w) => w.name === "5h");
+  const limitReached = primary && primary.usedPercent >= 100
+    ? "weekly"
+    : session && session.usedPercent >= 100 ? "5h" : null;
   return {
     plan,
     windows,

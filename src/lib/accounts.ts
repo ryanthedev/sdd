@@ -9,7 +9,19 @@ import { z } from "zod";
 
 export const accountNameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const localPath = z.string().refine(value => isAbsolute(value) && !value.includes("\0"));
-const routing = { label: z.string().optional(), explicitOnly: z.boolean().optional(), priority: z.number().optional() };
+const planTierSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
+const positiveUnits = z.number().finite().positive();
+/** A single capacity for every window, or per-window capacities keyed like `5h` / `weekly`. */
+const capacitySchema = z.union([positiveUnits, z.record(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/), positiveUnits)]);
+const routing = {
+  label: z.string().optional(),
+  explicitOnly: z.boolean().optional(),
+  priority: z.number().optional(),
+  planTier: planTierSchema.optional(),
+  capacity: capacitySchema.optional(),
+  reservePct: z.number().finite().min(0).max(100).optional(),
+};
+export type AccountCapacity = z.infer<typeof capacitySchema>;
 const entrySchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...routing, kind: z.literal("ambient") }),
   z.strictObject({ ...routing, kind: z.enum(["claude_config_dir", "codex_home", "agy_home"]), dir: localPath }),
@@ -142,6 +154,9 @@ export interface ResolvedAccount extends AccountEnvironment {
   extraArgs: string[];
   explicitOnly?: boolean;
   priority?: number;
+  planTier?: string;
+  capacity?: AccountCapacity;
+  reservePct?: number;
 }
 
 function own<T>(record: Record<string, T>, key: string): T | undefined {
@@ -157,6 +172,9 @@ export function resolveAccount(config: AccountsConfig, adapter: string, requeste
   const result: ResolvedAccount = { adapter, account, kind: entry.kind, poolKey: poolKey(adapter, account, entry), extraArgs: [] };
   if (entry.explicitOnly !== undefined) result.explicitOnly = entry.explicitOnly;
   if (entry.priority !== undefined) result.priority = entry.priority;
+  if (entry.planTier !== undefined) result.planTier = entry.planTier;
+  if (entry.capacity !== undefined) result.capacity = copyCapacity(entry.capacity);
+  if (entry.reservePct !== undefined) result.reservePct = entry.reservePct;
   switch (entry.kind) {
     case "ambient": return result;
     case "env_file": return { ...result, envFile: entry.envFile, envFileOverridesAmbient: true };
@@ -193,12 +211,41 @@ export const isolationKeys: ReadonlySet<string> = new Set([
   "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 ]);
 
-export function sanitizeAccountMetadata(config: AccountsConfig) {
+function copyCapacity(capacity: AccountCapacity): AccountCapacity {
+  return typeof capacity === "number" ? capacity : { ...capacity };
+}
+
+/** Routing metadata safe to expose over MCP/HTTP. Never label, dir, envFile or secrets. */
+export interface SanitizedAccountEntry {
+  kind: AccountEntry["kind"];
+  planTier?: string;
+  capacity?: AccountCapacity;
+  priority?: number;
+  explicitOnly?: boolean;
+  reservePct?: number;
+}
+
+/** Allowlist, not denylist: a field added to the schema later stays private until named here. */
+function sanitizeEntry(entry: AccountEntry): SanitizedAccountEntry {
+  const out: SanitizedAccountEntry = { kind: entry.kind };
+  if (entry.planTier !== undefined) out.planTier = entry.planTier;
+  if (entry.capacity !== undefined) out.capacity = copyCapacity(entry.capacity);
+  if (entry.priority !== undefined) out.priority = entry.priority;
+  if (entry.explicitOnly !== undefined) out.explicitOnly = entry.explicitOnly;
+  if (entry.reservePct !== undefined) out.reservePct = entry.reservePct;
+  return out;
+}
+
+export function sanitizeAccountMetadata(config: AccountsConfig): {
+  version: AccountsConfig["version"];
+  active: Record<string, string>;
+  accounts: Record<string, Record<string, SanitizedAccountEntry>>;
+} {
   const { version, active, accounts } = validate(config);
   return {
     version, active,
     accounts: Object.fromEntries(Object.entries(accounts).map(([adapter, entries]) => [
-      adapter, Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, { kind: entry.kind }])),
+      adapter, Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, sanitizeEntry(entry)])),
     ])),
   };
 }

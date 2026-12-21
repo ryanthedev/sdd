@@ -6,7 +6,7 @@ import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
 import { snapshotToPoolState } from "../src/daemon/executor.ts";
 import { readQuotaSamples } from "../src/lib/credit-policy.ts";
 import { clearLimitsCache } from "../src/lib/limits.ts";
-import { runGate } from "../src/tools/gate.ts";
+import { runGate, warmSnapshot } from "../src/tools/gate.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 
 let rt: Runtime;
@@ -171,4 +171,33 @@ test("out-of-range daemon percentages fall back to local limits", async () => {
     const decision = await runGate(rt, { ...args, daemonClient });
     expect(decision.candidates[0]?.headroomPct).toBe(80);
   }
+});
+
+test("warm pool reads preserve window bucket identity and slot", async () => {
+  const now = Date.now();
+  const base = { adapter: "codex", plan: "plus", credits: null, limitReached: null, fetchedAt: now,
+    individualLimit: null, resetCredits: null, spendControlReached: false };
+  const snapshot = snapshotToPoolState({ ...base, windows: [
+    { name: "codex", usedPercent: 10, resetsAt: null, windowMinutes: 10080, bucketId: "codex", slot: "primary" },
+    { name: "codex (secondary)", usedPercent: 20, resetsAt: null, windowMinutes: 300, bucketId: "codex", slot: "secondary" },
+    { name: "Spark", usedPercent: 5, resetsAt: null, windowMinutes: 10080, bucketId: "codex_bengalfox", slot: "primary" },
+  ] }, undefined, now);
+  expect(snapshot.gate?.bucketIds).toEqual(["codex", "codex", "codex_bengalfox"]);
+  expect(snapshot.gate?.slots).toEqual(["primary", "secondary", "primary"]);
+  // JSON round-trip, as the Restate journal does.
+  const state = JSON.parse(JSON.stringify({ ...emptyQuotaPoolObjectState("codex"), snapshot, lastRefreshedAt: now }));
+  const read = await warmSnapshot({ getQuotaPoolState: async () => state },
+    { adapter: "codex", kind: "ambient", poolKey: "codex", extraArgs: [] });
+  expect(read?.snapshot.windows.map((w) => [w.name, w.bucketId, w.slot, w.windowMinutes])).toEqual([
+    ["codex", "codex", "primary", 10080],
+    ["codex (secondary)", "codex", "secondary", 300],
+    ["Spark", "codex_bengalfox", "primary", 10080],
+  ]);
+
+  // Identity-less harnesses and older journals keep the old shape exactly.
+  const plain = snapshotToPoolState({ ...base, windows: [{ name: "5h", usedPercent: 1, resetsAt: null, windowMinutes: 300 }] }, undefined, now);
+  expect(plain.gate).toEqual({ plan: "plus", spendControlReached: false, windowMinutes: [300] });
+  const legacy = await warmSnapshot({ getQuotaPoolState: async () => ({ ...emptyQuotaPoolObjectState("codex"), snapshot: plain, lastRefreshedAt: now }) },
+    { adapter: "codex", kind: "ambient", poolKey: "codex", extraArgs: [] });
+  expect(legacy?.snapshot.windows).toEqual([{ name: "5h", usedPercent: 1, resetsAt: null, windowMinutes: 300 }]);
 });

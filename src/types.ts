@@ -147,6 +147,68 @@ export interface UsageWindow {
   windowMinutes: number | null;
   /** Unix epoch SECONDS at which the window resets, or null when unreported. */
   resetsAt: number | null;
+  /**
+   * Stable vendor bucket identity (e.g. codex's `limitId` / map key), distinct
+   * from the display `name`. Absent when the harness has no bucket concept.
+   */
+  bucketId?: string;
+  /** Which slot of its bucket this window came from, when the harness reports slots. */
+  slot?: "primary" | "secondary";
+}
+
+/**
+ * Where a window's capacity figure came from. `vendor` = reported by the
+ * harness; `documented` = the published plan catalog; `configured` = the
+ * account's own accounts.json entry; `estimated` = derived; `unknown` = no
+ * credible figure (never a fabricated number).
+ */
+export type CapacitySource = "vendor" | "documented" | "configured" | "estimated" | "unknown";
+
+/** A window's total allowance in some vendor-relative unit (e.g. Claude Pro-equivalents). */
+export interface WindowCapacity {
+  units: number;
+  unit: string;
+  source: CapacitySource;
+}
+
+/**
+ * One quota window of one account, normalized for capacity-aware routing.
+ * Unit fields are null whenever `capacity` is null — an unknown capacity is
+ * never reported as 0 units.
+ */
+export interface QuotaConstraint {
+  /** Unique per account, e.g. `weekly`, `codex:primary`. */
+  id: string;
+  /** Vendor bucket the window belongs to. */
+  bucket: string;
+  period: "5h" | "weekly" | "rolling" | "other";
+  /** Percent consumed, 0-100. */
+  usedPct: number;
+  /** Percent at which this window is treated as exhausted (hard stop H). */
+  stopPct: number;
+  /** Epoch ms of the next reset, or null when unreported. */
+  resetsAt: number | null;
+  capacity: WindowCapacity | null;
+  /** C * (100 - U) / 100. */
+  remainingUnits: number | null;
+  /** C * max(0, (min(H, 100 - reserve) - U) / 100). */
+  usableUnits: number | null;
+  /** Bounded weekly pacing surplus that will expire unused at reset; null when not credible. */
+  expiringUnits: number | null;
+}
+
+/** Capacity-aware view of one account's quota. */
+export interface AccountQuota {
+  planTier: string | null;
+  planSource: "vendor" | "configured" | "unknown";
+  constraints: QuotaConstraint[];
+  /** Id of the account's primary (headline) constraint. */
+  primaryConstraint: string | null;
+  /** Id of the constraint with the least slack. */
+  limitingConstraint: string | null;
+  /** min over constraints of (H - U) / H, or null with no constraints. */
+  minimumSlack: number | null;
+  observedAtMs: number | null;
 }
 
 /**

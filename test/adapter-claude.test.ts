@@ -160,3 +160,48 @@ test("claude preserves plain reviews starting with braces and ignores unrelated 
   expect(claude.parseResult(raw, "", 0)).toEqual({ status: "done", summary: raw.trim(), raw, artifacts: [] });
   expect(claude.parseResult(JSON.stringify({ result: raw }), "", 0).status).toBe("failed");
 });
+
+test("claude parseLimits reads a 5h session meter alongside weekly windows", () => {
+  const raw = [
+    "You are currently using your subscription to power your Claude Code usage",
+    "",
+    "Current session: 42% used · resets Dec 23 at 3pm (UTC)",
+    "Current week (all models): 26% used · day 5 of 7 · resets Dec 23 at 8am (America/Chicago)",
+    "Current week (Fable): 4% used · resets Dec 23 at 8am (America/Chicago)",
+    "",
+    "Last 24h · 3230 requests · 105 sessions",
+  ].join("\n");
+  const parsed = claude.parseLimits(raw);
+  expect(parsed.plan).toBe("subscription");
+  expect(parsed.windows.map((w) => [w.name, w.usedPercent, w.windowMinutes])).toEqual([
+    ["weekly", 26, 10080],
+    ["weekly-fable", 4, 10080],
+    ["5h", 42, 300],
+  ]);
+  expect(parsed.windows[2]?.resetsAt).toEqual(expect.any(Number));
+  expect(parsed.limitReached).toBeNull();
+});
+
+test("claude parseLimits keeps the live weekly-only shape and ignores `sessions` chips", () => {
+  const raw = [
+    "You are currently using your subscription to power your Claude Code usage",
+    "Current week (all models): 26% used · day 5 of 7 · resets Dec 23 at 8am (America/Chicago)",
+    "Last 24h · 3230 requests · 105 sessions",
+    "Approximate · sessions on this machine only · shares overlap",
+  ].join("\n");
+  const parsed = claude.parseLimits(raw);
+  expect(parsed.windows.map((w) => w.name)).toEqual(["weekly"]);
+  expect(parsed.plan).toBe("subscription");
+});
+
+test("claude parseLimits session variants: time-only reset is null, 100% marks 5h reached", () => {
+  const timeOnly = claude.parseLimits("Current session (5h): 12.5% used · resets 3pm (America/Chicago)");
+  expect(timeOnly.windows).toEqual([{ name: "5h", usedPercent: 12.5, windowMinutes: 300, resetsAt: null }]);
+  expect(timeOnly.plan).toBeNull();
+  const full = claude.parseLimits("Current 5h session: 100% used\nCurrent week (all models): 50% used");
+  expect(full.limitReached).toBe("5h");
+  const both = claude.parseLimits("Current session: 100% used\nCurrent week (all models): 100% used");
+  expect(both.limitReached).toBe("weekly");
+  // Only the first session meter counts.
+  expect(claude.parseLimits("Current session: 10% used\nCurrent session: 90% used").windows).toHaveLength(1);
+});

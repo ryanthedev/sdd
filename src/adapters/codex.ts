@@ -393,7 +393,12 @@ function asNumber(value: unknown): number | null {
  * window meaningful. A window we cannot quantify is dropped rather than reported
  * as 0% used, which would read as "plenty left" on a payload we didn't understand.
  */
-function toWindow(raw: unknown, name: string): UsageWindow | null {
+function toWindow(
+  raw: unknown,
+  name: string,
+  bucketId: string,
+  slot: "primary" | "secondary",
+): UsageWindow | null {
   const w = asRecord(raw);
   if (!w) return null;
   const usedPercent = asNumber(w.usedPercent);
@@ -403,6 +408,8 @@ function toWindow(raw: unknown, name: string): UsageWindow | null {
     usedPercent,
     windowMinutes: asNumber(w.windowDurationMins),
     resetsAt: asNumber(w.resetsAt),
+    bucketId,
+    slot,
   };
 }
 
@@ -441,9 +448,11 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
   const windows: UsageWindow[] = [];
   for (const { bucket, key } of buckets) {
     const label = asString(bucket.limitName) ?? asString(bucket.limitId) ?? asString(key) ?? "codex";
-    const primary = toWindow(bucket.primary, label);
+    // Identity is the stable id (map key, then limitId), never the display name.
+    const bucketId = asString(key) ?? asString(bucket.limitId) ?? "codex";
+    const primary = toWindow(bucket.primary, label, bucketId, "primary");
     if (primary) windows.push(primary);
-    const secondary = toWindow(bucket.secondary, `${label} (secondary)`);
+    const secondary = toWindow(bucket.secondary, `${label} (secondary)`, bucketId, "secondary");
     if (secondary) windows.push(secondary);
   }
 

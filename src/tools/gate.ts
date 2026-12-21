@@ -15,7 +15,7 @@ import { loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/acco
 import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { z } from "zod";
 import type { DaemonClient } from "../daemon/client.ts";
-import type { UsageSnapshot } from "../types.ts";
+import type { UsageSnapshot, UsageWindow } from "../types.ts";
 import { assessSpend } from "../lib/spend-guard.ts";
 import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
 import { activeCooldown, defaultCooldownPath, type CooldownEntry } from "../lib/cooldown.ts";
@@ -118,7 +118,7 @@ async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
   }
 }
 
-async function warmSnapshot(
+export async function warmSnapshot(
   client: QuotaReader,
   { adapter, account, poolKey }: ResolvedAccount,
 ): Promise<{ snapshot: UsageSnapshot; daemonCooldown: CooldownEntry | null } | null> {
@@ -146,12 +146,19 @@ async function warmSnapshot(
       plan: pool.gate?.plan ?? null,
       spendControlReached: pool.gate?.spendControlReached ?? null,
       limitReached: pool.limitReached,
-      windows: pool.windows.map((w, i) => ({
-        name: w.name,
-        usedPercent: w.usedPercent,
-        resetsAt: w.resetsAtMs === null ? null : Math.floor(w.resetsAtMs / 1000),
-        windowMinutes: pool.gate?.windowMinutes[i] ?? null,
-      })),
+      windows: pool.windows.map((w, i) => {
+        const window: UsageWindow = {
+          name: w.name,
+          usedPercent: w.usedPercent,
+          resetsAt: w.resetsAtMs === null ? null : Math.floor(w.resetsAtMs / 1000),
+          windowMinutes: pool.gate?.windowMinutes[i] ?? null,
+        };
+        const bucketId = pool.gate?.bucketIds?.[i];
+        if (typeof bucketId === "string") window.bucketId = bucketId;
+        const slot = pool.gate?.slots?.[i];
+        if (slot === "primary" || slot === "secondary") window.slot = slot;
+        return window;
+      }),
       credits: null,
       individualLimit: null,
       resetCredits: null,
