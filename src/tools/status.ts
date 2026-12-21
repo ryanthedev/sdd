@@ -42,6 +42,7 @@ export function createStatusTool(rt: Runtime): ToolModule<typeof inputShape> {
       return ok(`job ${job.id} (${job.adapter}): ${job.state}`, {
         jobId: job.id,
         adapter: job.adapter,
+        ...(job.account && { account: job.account }),
         state: job.state,
         logPath: job.logPath,
         ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),

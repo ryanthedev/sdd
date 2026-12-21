@@ -14,8 +14,8 @@ import { missingModalities, requestedModalities, type MediaModality } from "../l
 import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
-import { activeCooldown } from "../lib/cooldown.ts";
-import { appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
+import { loadAccounts, routingAccounts } from "../lib/accounts.ts";
+import { compareAccounts, appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
   applyExcludeFilter,
@@ -39,6 +39,7 @@ export const description =
   "is given, so deciding which jobs can safely share a cwd — and serializing the ones that can't — is YOUR job.";
 
 export const inputShape = {
+  account: z.string().min(1).optional(),
   adapter: z
     .string()
     .min(1)
@@ -300,6 +301,7 @@ export function createDispatchTool(
       };
 
       const callerOverrides = {
+        ...(args.account && { account: args.account }),
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
         ...(args.kind !== undefined ? { kind: args.kind } : {}),
@@ -330,6 +332,7 @@ export function createDispatchTool(
         // The route-history commit is deferred until jobStore.dispatch succeeds.
         const decision = await runGate(rt, {
           adapter: "auto",
+          account: args.account,
           profile: profileName,
           ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
           model: args.model,
@@ -355,6 +358,7 @@ export function createDispatchTool(
             ? decision.target
             : (targetFor(chosenName) ?? { adapter: chosenName });
         commitTarget = winner;
+        if (winner.account) resolved = { ...resolved, account: winner.account };
         if (explicitProfile !== undefined) {
           const bad = applyTarget(winner);
           if (bad) return err(`auto-route target invalid: ${bad}`, { code: "invalid_target" });
@@ -384,59 +388,75 @@ export function createDispatchTool(
         }
       }
 
-      if (routedFrom === undefined && args.fallback && args.fallback.length > 0) {
-        const check = await runGate(rt, {
-          adapter: chosenName,
-          profile: profileName,
-          model: resolved.model,
-          kind: resolved.kind,
-          candidates: [chosenName, ...args.fallback],
-          allowMetered: true,
-          cachedOnly: true,
-          filterAdapter: compatible,
-        });
-        if (!check.allow) {
-          const evalByName = new Map(check.candidates.map((c) => [c.adapter, c]));
-          let picked: Adapter | undefined;
-          for (const candidateName of args.fallback) {
-            const candidate = findAdapter(rt, candidateName);
-            if (!candidate || !compatible(candidate)) continue;
-            const ev = evalByName.get(candidateName);
-            if (ev && !ev.healthy) continue;
-            if (activeCooldown(candidateName, rt.cooldownPath)) continue;
-            if (Bun.which(candidate.binary ?? candidate.name) === null) continue;
-            routedFrom = chosenName;
-            routeReason = check.reason;
-            chosenName = candidateName;
-            picked = candidate;
-            break;
-          }
-          if (!picked) {
-            return err(
-              `dispatch blocked: primary "${chosenName}" unavailable (${check.reason}) and no healthy compatible fallback in [${args.fallback.join(", ")}]`,
-              { code: "no_healthy_adapter", decision: check },
+      if (routedFrom === undefined) {
+        const pools = routingAccounts(loadAccounts(rt.accountsConfigPath), chosenName);
+        const fallback = args.fallback ?? [];
+        const pinned = resolved.account !== undefined || pools[0]?.explicitOnly;
+        if (resolved.account && !pools.some(p => p.account === resolved.account)) {
+          return err(`unknown account ${chosenName}@${resolved.account}`, { code: "unknown_account" });
+        }
+        if (fallback.length || pools.length > 1) {
+          const check = await runGate(rt, {
+            adapter: chosenName,
+            account: resolved.account,
+            profile: profileName,
+            model: resolved.model,
+            kind: resolved.kind,
+            candidates: [chosenName, ...fallback],
+            allowMetered: true,
+            cachedOnly: true,
+            filterAdapter: compatible,
+          });
+          if (check.allow) {
+            if (check.account) resolved = { ...resolved, account: check.account };
+          } else {
+            let pickedAccount: string | undefined;
+            let picked: Adapter | undefined;
+            for (const candidateName of pinned ? [] : fallback) {
+              if (candidateName === chosenName) continue;
+              const candidate = findAdapter(rt, candidateName);
+              if (!candidate || !compatible(candidate)) continue;
+              const ev = check.candidates.filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly)
+                .sort(compareAccounts)[0];
+              if (!ev) continue;
+              pickedAccount = ev.account;
+              routedFrom = chosenName;
+              routeReason = check.reason;
+              chosenName = candidateName;
+              picked = candidate;
+              break;
+            }
+            if (!picked) {
+              return err(
+                `dispatch blocked: primary "${chosenName}" unavailable (${check.reason}) and no healthy compatible fallback in [${fallback.join(", ")}]`,
+                { code: "no_healthy_adapter", decision: check },
+              );
+            }
+            adapter = picked;
+            // Switch to the fallback's OWN spec: the primary's model / serviceTier
+            // never cross harnesses. kind + readOnly are caller requirements and
+            // carry over; a caller effort carries over only when the fallback
+            // accepts it (compatible() checked) and its model doesn't pin a tier.
+            const own = targetFor(chosenName) ?? { adapter: chosenName };
+            const { adapter: _a, ...spec } = resolveTargetOptions(
+              own,
+              {
+                ...(args.kind !== undefined ? { kind: args.kind } : {}),
+                ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
+              },
+              explicitProfile !== undefined ? profile : undefined,
             );
+            if (args.effort !== undefined && !agyModelPinsEffort(chosenName, spec.model)) spec.effort = args.effort;
+            resolved = { ...spec, account: pickedAccount };
           }
-          adapter = picked;
-          // Switch to the fallback's OWN spec: the primary's model / serviceTier
-          // never cross harnesses. kind + readOnly are caller requirements and
-          // carry over; a caller effort carries over only when the fallback
-          // accepts it (compatible() checked) and its model doesn't pin a tier.
-          const own = targetFor(chosenName) ?? { adapter: chosenName };
-          const { adapter: _a, ...spec } = resolveTargetOptions(
-            own,
-            {
-              ...(args.kind !== undefined ? { kind: args.kind } : {}),
-              ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
-            },
-            explicitProfile !== undefined ? profile : undefined,
-          );
-          if (args.effort !== undefined && !agyModelPinsEffort(chosenName, spec.model)) spec.effort = args.effort;
-          resolved = spec;
+        } else if (pools[0]?.account && !resolved.account) {
+          resolved = { ...resolved, account: pools[0].account };
         }
       }
 
+      const account = resolved.account ? { account: resolved.account } : {};
       const opts: DispatchOpts = {
+        ...account,
         ...(args.maxCostUsd !== undefined ? { maxCostUsd: args.maxCostUsd } : {}),
         ...(args.params !== undefined ? { params: args.params } : {}),
         ...(callerDepth !== undefined ? { callerDepth } : {}),
@@ -478,7 +498,7 @@ export function createDispatchTool(
       try {
         if (args.dryRun) {
           const preview = assessSpend(rt, unit, args.prompt, opts);
-          return ok(`dry run for "${adapter.name}"`, { dryRun: true, adapter: adapter.name, kind: unit.kind, ...preview });
+          return ok(`dry run for "${adapter.name}"`, { dryRun: true, ...account, adapter: adapter.name, kind: unit.kind, ...preview });
         }
         const jobId = backend.spawn(unit, args.prompt, opts);
         // Route-history commit only after a successful spawn of an auto-routed target.
@@ -486,6 +506,7 @@ export function createDispatchTool(
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";
         return ok(`dispatched "${adapter.name}" as ${jobId}${note}`, {
           jobId,
+          ...account,
           adapter: adapter.name,
           ...(explicitProfile !== undefined ? { profile: profileName } : {}),
           ...(resolved.model !== undefined ? { model: resolved.model } : {}),

@@ -484,6 +484,8 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
         "turn",
         "sess-1",
         "review diff",
+        "--account",
+        "work",
         "--adapter",
         "codex",
         "--profile",
@@ -514,6 +516,7 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     expect(fake.calls[0]?.path).toBe("/Session/sess-1/turn");
     expect(fake.calls[0]?.body).toEqual({
       prompt: "review diff",
+      account: "work",
       adapter: "codex",
       profile: "review",
       cwd: "/tmp/repo",

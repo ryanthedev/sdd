@@ -36,6 +36,7 @@ import {
   type SpendWindow,
   summarizeSpend,
 } from "../lib/ledger.ts";
+import { loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { formatSnapshot, readAdapterLimits } from "../lib/limits.ts";
 import { allActiveCooldowns } from "../lib/cooldown.ts";
 import { appendQuotaSample } from "../lib/credit-policy.ts";
@@ -63,6 +64,7 @@ export const description =
   "with jobs, failures, items, calls, input tokens and dollars, gemini's decision and vision pools reported separately.";
 
 export const inputShape = {
+  account: z.string().min(1).optional(),
   adapter: z
     .string()
     .min(1)
@@ -105,13 +107,13 @@ export interface SpendReport extends SpendWindow {
   unavailable?: string;
 }
 
-type Report =
+type Report = { account?: string } & (
   | { adapter: string; supported: true; ok: true; snapshot: UsageSnapshot }
   | { adapter: string; supported: true; ok: false; error: string }
-  | { adapter: string; supported: false };
+  | { adapter: string; supported: false });
 
 /** `spend` is the decision pool (or the whole adapter when it has no pools); `vision` is the vision pool, when the adapter has one. */
-type SpendEntry = { adapter: string; spend: SpendReport; vision?: SpendReport };
+type SpendEntry = { account?: string; adapter: string; spend: SpendReport; vision?: SpendReport };
 
 export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
   return {
@@ -123,14 +125,29 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
       if (args.recent !== undefined && args.breakdown === true) {
         return err("pass either `recent` or `breakdown`, not both.", { code: "conflicting_args" });
       }
-      if (args.recent !== undefined) return recentRows(rt, args.adapter, args.recent);
-      if (args.breakdown === true) return breakdownReport(rt, args.adapter, args.days ?? 7);
+      if (args.account && !args.adapter) return err("account requires an adapter", { code: "conflicting_args" });
+      if (args.recent !== undefined) return recentRows(rt, args.adapter, args.recent, args.account);
+      if (args.breakdown === true) return breakdownReport(rt, args.adapter, args.days ?? 7, args.account);
       if (args.days !== undefined) return err("`days` only applies with `breakdown: true`.", { code: "conflicting_args" });
 
       const refresh = args.refresh === true;
       const now = Date.now();
       const budget = loadBudget(rt.budgetPath);
       const ledger = lazyLedger(rt);
+      const config = loadAccounts(rt.accountsConfigPath);
+      const pools = (adapter: Adapter) => routingAccounts(config, adapter.name)
+        .filter(p => !args.account || p.account === args.account);
+      const limits = (adapter: Adapter) => pools(adapter).map(p => reportFor(adapter, p, refresh, rt.quotaSamplesPath));
+      const spend = (adapter: Adapter) => {
+        const entries = ledger();
+        const reports = args.account ? [] : [spendFor(adapter.name, entries, budget, now)];
+        for (const { account } of pools(adapter)) {
+          if (!account) continue;
+          const rows = Object.assign(entries.filter(e => e.account === account), { error: entries.error });
+          reports.push({ ...spendFor(adapter.name, rows, budget, now), account });
+        }
+        return reports;
+      };
 
       // A named adapter that doesn't exist is a caller mistake worth erroring on;
       // a named adapter that exists but reports nothing is a legitimate answer.
@@ -141,17 +158,18 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
             code: "unknown_adapter",
           });
         }
+        if (!pools(adapter).length) return err("unknown account", { code: "unknown_account" });
         const reports: unknown[] = [];
         const lines: string[] = [];
         if (hasLimits(adapter)) {
-          const r = await reportFor(adapter, refresh, rt.quotaSamplesPath);
-          reports.push(r);
-          lines.push(renderReport(r));
+          const rows = await Promise.all(limits(adapter));
+          reports.push(...rows);
+          lines.push(...rows.map(renderReport));
         }
         if (hasSpend(adapter, budget, ledger())) {
-          const s = spendFor(adapter.name, ledger(), budget, now);
-          reports.push(s);
-          lines.push(...renderSpendEntry(s));
+          const rows = spend(adapter);
+          reports.push(...rows);
+          lines.push(...rows.flatMap(renderSpendEntry));
         }
         if (reports.length === 0) {
           const r: Report = { adapter: adapter.name, supported: false };
@@ -175,8 +193,8 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
         return ok("no discovered adapter reports account limits.", { reports: [] });
       }
 
-      const limitReports = await Promise.all(limitCapable.map((a) => reportFor(a, refresh, rt.quotaSamplesPath)));
-      const spendReports = spendCapable.map((a) => spendFor(a.name, ledger(), budget, now));
+      const limitReports = await Promise.all(limitCapable.flatMap(limits));
+      const spendReports = spendCapable.flatMap(spend);
       const unsupported: Report[] = all
         .filter((a) => !limitCapable.includes(a) && !spendCapable.includes(a))
         .map((a) => ({ adapter: a.name, supported: false as const }));
@@ -239,22 +257,17 @@ function spendFor(adapter: string, entries: LedgerEntry[] & { error?: string }, 
   return pooled ? { adapter, spend: report("decision"), vision: report("vision") } : { adapter, spend: report() };
 }
 
-async function reportFor(adapter: { name: string }, refresh: boolean, quotaSamplesPath?: string): Promise<Report> {
-  const full = adapter as Parameters<typeof readAdapterLimits>[0];
-  if (full.readLimits === undefined || full.parseLimits === undefined) {
-    return { adapter: adapter.name, supported: false };
-  }
-  const result = await readAdapterLimits(full, { refresh });
-  if (result.ok) appendQuotaSample(result.snapshot, quotaSamplesPath);
-  return result.ok
-    ? { adapter: adapter.name, supported: true, ok: true, snapshot: result.snapshot }
-    : { adapter: adapter.name, supported: true, ok: false, error: result.error };
+async function reportFor(adapter: Adapter, pool: ResolvedAccount, refresh: boolean, quotaSamplesPath?: string): Promise<Report> {
+  const result = await readAdapterLimits(adapter, { ...pool, refresh });
+  if (result.ok) appendQuotaSample(result.snapshot, quotaSamplesPath, pool.poolKey);
+  return { adapter: adapter.name, ...(pool.account && { account: pool.account }), supported: true, ...result };
 }
 
 function renderReport(report: Report): string {
-  if (!report.supported) return `${report.adapter}: does not report account limits`;
-  if (!report.ok) return `${report.adapter}: could not read limits — ${report.error}`;
-  return formatSnapshot(report.snapshot);
+  const label = report.account ? report.adapter + "@" + report.account : report.adapter;
+  if (!report.supported) return `${label}: does not report account limits`;
+  if (!report.ok) return `${label}: could not read limits — ${report.error}`;
+  return formatSnapshot({ ...report.snapshot, adapter: label });
 }
 
 /** Dollars for display. A known tiny cost keeps its precision; it is never rounded to look free. */
@@ -265,9 +278,10 @@ export function usd(n: number): string {
 }
 
 function renderSpendEntry(e: SpendEntry): string[] {
+  const label = e.account ? e.adapter + "@" + e.account : e.adapter;
   return e.vision
-    ? [renderSpend(e.spend, `${e.adapter} decision spend`), renderSpend(e.vision, `${e.adapter} vision spend`)]
-    : [renderSpend(e.spend)];
+    ? [renderSpend(e.spend, `${label} decision spend`), renderSpend(e.vision, `${label} vision spend`)]
+    : [renderSpend(e.spend, `${label} spend`)];
 }
 
 function renderSpend(s: SpendReport, label: string = `${s.adapter} spend`): string {
@@ -290,15 +304,16 @@ function renderSpend(s: SpendReport, label: string = `${s.adapter} spend`): stri
   return out;
 }
 
-function recentRows(rt: Runtime, adapter: string | undefined, n: number) {
+function recentRows(rt: Runtime, adapter: string | undefined, n: number, account?: string) {
   const { entries, error } = readLedgerChecked({ path: rt.ledgerPath, adapter });
   if (error !== null) {
     return err(`job history unavailable: the ledger could not be read (${error})`, { code: "ledger_unreadable" });
   }
-  const rows = entries.slice(-n).reverse().map((e) => ({
+  const rows = entries.filter(e => !account || e.account === account).slice(-n).reverse().map((e) => ({
     ts: e.ts,
     jobId: e.jobId,
     adapter: e.adapter,
+    ...(e.account && { account: e.account }),
     kind: e.kind,
     state: e.state,
     durationMs: e.durationMs,
@@ -312,12 +327,12 @@ function recentRows(rt: Runtime, adapter: string | undefined, n: number) {
   const lines = rows.map((r) => {
     const cost = r.costUsd === null ? "cost unknown" : usd(r.costUsd);
     const summary = r.summary.replace(/\s+/g, " ").slice(0, SUMMARY_MAX);
-    return `${new Date(r.ts).toISOString()} ${r.adapter}/${r.kind} ${r.state} ${r.durationMs}ms ${cost} — ${summary}`;
+    return `${new Date(r.ts).toISOString()} ${r.adapter}${r.account ? "@" + r.account : ""}/${r.kind} ${r.state} ${r.durationMs}ms ${cost} — ${summary}`;
   });
   return ok(lines.join("\n"), { rows });
 }
 
-function breakdownReport(rt: Runtime, adapterName: string | undefined, days: number) {
+function breakdownReport(rt: Runtime, adapterName: string | undefined, days: number, account?: string) {
   let targets: Adapter[];
   if (adapterName !== undefined) {
     const a = findAdapter(rt, adapterName);
@@ -326,7 +341,8 @@ function breakdownReport(rt: Runtime, adapterName: string | undefined, days: num
     }
     targets = [a];
   } else targets = [];
-  const { entries, error } = readLedgerChecked({ path: rt.ledgerPath });
+  const { entries: all, error } = readLedgerChecked({ path: rt.ledgerPath });
+  const entries = account ? all.filter(e => e.account === account) : all;
   if (error !== null) {
     return err(`usage breakdown unavailable: the ledger could not be read (${error}); spend is unknown, not $0`, { code: "ledger_unreadable" });
   }

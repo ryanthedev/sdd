@@ -37,8 +37,8 @@ import type { DispatchOpts } from "../types.ts";
 export const AGY_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 const AGY_EFFORT_SET: ReadonlySet<string> = new Set(AGY_EFFORT_LEVELS);
 
-export function buildAgyArgv(subcommandFlags: string[], prompt: string): string[] {
-  return ["agy", ...subcommandFlags, "--print", prompt];
+export function buildAgyArgv(subcommandFlags: string[], prompt: string, noServer = false): string[] {
+  return ["agy", ...(noServer ? ["--no-server"] : []), ...subcommandFlags, "--print", prompt];
 }
 
 /** Validate and append `--effort <level>` for any agy capability. */

@@ -235,3 +235,9 @@ Gotchas:
 - **No fallback after send.** A daemon-plane `dispatch` is never retried or run locally. `daemon_unavailable` means nothing started. `dispatch_outcome_unknown` means it may be running: check `list_jobs` first, because a second `dispatch` gets a fresh `idempotencyKey` and would start a duplicate.
 - **Loopback only.** `/v1/*` answers loopback peers whose `Host` (and `Origin`, when sent) is `127.0.0.1`, `localhost` or `[::1]`; anything else gets `403 forbidden_remote_client`. Point `--url` and SSE clients at `http://127.0.0.1:9080`.
 - **A daemon restart drops jobs.** The worker's job store is in memory. `sdd wait` reports `daemon_restarted` rather than `unknown_job` when the `instanceId` changed.
+
+### Use a separate Codex account for a review
+
+Run `sdd account add codex work` and `sdd account login codex work` locally.
+Check `sdd account status codex work --refresh`, then pass `account: "work"`
+to dispatch. Use `sdd account use codex work` only to change the shared default.

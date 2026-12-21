@@ -26,6 +26,7 @@
  */
 import type { Adapter } from "../adapters/types.ts";
 import type { UsageSnapshot } from "../types.ts";
+import { type AccountEnvironment, poolKey } from "./accounts.ts";
 import { probeEnv } from "./jobs.ts";
 import { redactSecrets } from "./review-contract.ts";
 
@@ -40,7 +41,10 @@ export type LimitsCapableAdapter = Pick<Adapter, "name" | "readLimits" | "parseL
 /** Outcome of a limits read: never throws to the caller, always classified. */
 export type LimitsResult = { ok: true; snapshot: UsageSnapshot } | { ok: false; error: string };
 
-export interface ReadLimitsOptions {
+export interface ReadLimitsOptions extends AccountEnvironment {
+  account?: string;
+  poolKey?: string;
+  extraArgs?: readonly string[];
   /** Hard ceiling on the whole exchange, in ms. */
   timeoutMs?: number;
   /** Bypass the cache and force a live read. */
@@ -111,10 +115,14 @@ let cacheGeneration = 0;
  * serve one adapter's quota as another's. The probe is what actually determines
  * the answer, so it belongs in the key.
  */
-function cacheKey(adapter: LimitsCapableAdapter): string {
+function cacheKey(adapter: LimitsCapableAdapter, opts: ReadLimitsOptions): string {
   const p = adapter.readLimits;
   const method = p && p.transport === "app-server-jsonrpc" ? p.method : "";
-  return [adapter.name, p?.transport ?? "", p?.binary ?? "", (p?.args ?? []).join(ARG_SEP), method].join(FIELD_SEP);
+  const pool = opts.poolKey ?? (opts.account === undefined ? adapter.name : poolKey(adapter.name, opts.account));
+  return [
+    adapter.name, pool, opts.account ?? "", (opts.extraArgs ?? []).join(ARG_SEP),
+    p?.transport ?? "", p?.binary ?? "", (p?.args ?? []).join(ARG_SEP), method,
+  ].join(FIELD_SEP);
 }
 
 /**
@@ -139,7 +147,7 @@ export function readCachedAdapterLimits(
   opts: ReadLimitsOptions = {},
 ): LimitsResult | undefined {
   if (!adapter.readLimits || !adapter.parseLimits) return undefined;
-  const hit = cache.get(cacheKey(adapter));
+  const hit = cache.get(cacheKey(adapter, opts));
   if (hit && Date.now() - hit.at < entryTtl(hit.result, opts)) return hit.result;
   return undefined;
 }
@@ -156,7 +164,7 @@ export async function readAdapterLimits(adapter: LimitsCapableAdapter, opts: Rea
     return { ok: false, error: `${adapter.name}: does not report account limits` };
   }
 
-  const key = cacheKey(adapter);
+  const key = cacheKey(adapter, opts);
   if (!opts.refresh) {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < entryTtl(hit.result, opts)) return hit.result;
@@ -177,7 +185,7 @@ export async function readAdapterLimits(adapter: LimitsCapableAdapter, opts: Rea
   }
 
   const gen = cacheGeneration;
-  const pending: Promise<LimitsResult> = performRead(adapter, probe, parse, timeoutMs, key, gen).finally(() => {
+  const pending: Promise<LimitsResult> = performRead(adapter, probe, parse, timeoutMs, key, gen, opts).finally(() => {
     if (inFlight.get(key) === pending) inFlight.delete(key);
   });
   inFlight.set(key, pending);
@@ -203,6 +211,7 @@ async function performRead(
   timeoutMs: number,
   key: string,
   gen: number,
+  opts: ReadLimitsOptions,
 ): Promise<LimitsResult> {
   if (Bun.which(probe.binary) === null) {
     return { ok: false, error: `${adapter.name}: "${probe.binary}" is not on PATH` };
@@ -210,8 +219,8 @@ async function performRead(
 
   const raw =
     probe.transport === "cli-stdout"
-      ? await runCliStdout(probe.binary, probe.args, timeoutMs, adapter.envAllowlist)
-      : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, null, adapter.envAllowlist);
+      ? await runCliStdout(probe.binary, [...(opts.extraArgs ?? []), ...probe.args], timeoutMs, adapter.envAllowlist, opts)
+      : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, null, adapter.envAllowlist, opts);
   if (!raw.ok) return remember(key, { ok: false, error: redactSecrets(raw.error) }, gen);
 
   // A vendor payload that shifts shape must degrade, not explode: parseLimits is
@@ -224,7 +233,7 @@ async function performRead(
     return remember(key, { ok: false, error: `${adapter.name}: could not parse limits payload — ${message(e)}` }, gen);
   }
 
-  const snapshot: UsageSnapshot = { ...parsed, adapter: adapter.name, fetchedAt: Date.now() };
+  const snapshot: UsageSnapshot = { ...parsed, adapter: adapter.name, ...(opts.account && { account: opts.account }), fetchedAt: Date.now() };
   return remember(key, { ok: true, snapshot }, gen);
 }
 
@@ -288,13 +297,14 @@ export async function requestJsonRpc(
   timeoutMs: number,
   params: unknown = null,
   envAllowlist?: readonly string[],
+  options?: AccountEnvironment,
 ): Promise<RpcResult> {
   let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
     // `detached: true` puts the child in its own process GROUP so `reap` can
     // signal its descendants as well, the same mechanism JobStore uses
     // (`src/lib/jobs.ts`).
-    const env = probeEnv(envAllowlist);
+    const env = probeEnv(envAllowlist, options);
     child = Bun.spawn([binary, ...args], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
   } catch (e) {
     return { ok: false, error: `failed to start "${binary} ${args.join(" ")}": ${message(e)}` };
@@ -403,10 +413,11 @@ export async function runCliStdout(
   args: string[],
   timeoutMs: number,
   envAllowlist?: readonly string[],
+  options?: AccountEnvironment,
 ): Promise<RpcResult> {
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    const env = probeEnv(envAllowlist);
+    const env = probeEnv(envAllowlist, options);
     child = Bun.spawn([binary, ...args], {
       stdin: "ignore",
       stdout: "pipe",

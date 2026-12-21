@@ -30,6 +30,7 @@ import { parseDepth, type JobStore, type WaitResult } from "../lib/jobs.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState } from "../types.ts";
 import type { DispatchInput } from "./dispatch.ts";
+import type { EnsembleInput } from "./ensemble.ts";
 import type { Runtime } from "./runtime.ts";
 import { err, ok, type ToolResult } from "./shared.ts";
 
@@ -40,6 +41,7 @@ export type WaitMode = "all" | "any";
 export interface JobListRow {
   jobId: string;
   adapter: string;
+  account?: string;
   kind: string;
   state: JobState;
   cwd: string;
@@ -55,6 +57,7 @@ export interface JobListRow {
 export interface JobWaitEntry {
   jobId: string;
   adapter: string;
+  account?: string;
   kind: string;
   status: JobState;
   summary: string;
@@ -90,6 +93,7 @@ export interface LocalJobPlane extends JobQueries {
 export interface DaemonJobPlane extends JobQueries {
   readonly plane: "daemon";
   dispatch(args: DispatchInput, identity?: DispatchIdentity): Promise<ToolResult>;
+  ensemble?(args: EnsembleInput): Promise<ToolResult>;
 }
 
 export type JobBackend = LocalJobPlane | DaemonJobPlane;
@@ -120,6 +124,7 @@ export function listRow(j: Job, now: number): JobListRow {
   return {
     jobId: j.id,
     adapter: j.adapter,
+    ...(j.account && { account: j.account }),
     kind: j.kind,
     state: j.state,
     cwd: j.cwd,
@@ -158,6 +163,7 @@ export class LocalJobBackend implements LocalJobPlane {
         {
           jobId,
           adapter: job.adapter,
+          ...(job.account && { account: job.account }),
           kind: job.kind,
           status: job.result?.status ?? job.state,
           summary: job.result?.summary ?? "",
@@ -252,6 +258,7 @@ export function jobFromReport(r: JobReport): Job {
   return {
     id: r.jobId,
     adapter: r.adapter,
+    ...(r.account && { account: r.account }),
     kind: r.kind,
     cwd: r.cwd,
     state,
@@ -269,6 +276,7 @@ function rowFromResponse(r: JobsResponse["jobs"][number]): JobListRow {
   return {
     jobId: r.jobId,
     adapter: r.adapter,
+    ...(r.account && { account: r.account }),
     kind: r.kind,
     state: narrowState(r.state, "job row"),
     cwd: r.cwd,
@@ -286,6 +294,7 @@ function entryFromResponse(r: JobWaitResponse["results"][number]): JobWaitEntry 
   return {
     jobId: r.jobId,
     adapter: r.adapter,
+    ...(r.account && { account: r.account }),
     kind: r.kind,
     status: narrowState(r.status, "wait result"),
     summary: r.summary,
@@ -422,11 +431,12 @@ function invalidDispatchReply(res: DispatchResponse, preview: boolean): string |
 function dispatchSuccess(res: DispatchResponse): ToolResult {
   if (res.dryRun) {
     const { adapter, kind, estimateUsd, budget } = res;
-    return ok(res.message, { dryRun: true, adapter, kind, estimateUsd, budget });
+    return ok(res.message, { dryRun: true, adapter, ...(res.account && { account: res.account }), kind, estimateUsd, budget });
   }
   return ok(res.message, {
     jobId: res.jobId,
     adapter: res.adapter,
+    ...(res.account && { account: res.account }),
     ...(res.profile !== undefined ? { profile: res.profile } : {}),
     ...(res.model !== undefined ? { model: res.model } : {}),
     ...(res.effort !== undefined ? { effort: res.effort } : {}),
@@ -457,6 +467,19 @@ export class DaemonJobBackend implements DaemonJobPlane {
     this.#cwd = opts.cwd ?? (() => process.cwd());
     this.#sddDepth = opts.sddDepth ?? (() => process.env.SDD_DEPTH);
     this.#newKey = opts.newIdempotencyKey ?? (() => randomUUID());
+  }
+
+  async ensemble(args: EnsembleInput): Promise<ToolResult> {
+    try {
+      const { message, done, stillRunning, dispatchErrors, results } = await this.#client.ensemble({
+        ...args, cwd: resolve(this.#cwd(), args.cwd ?? "."), callerDepth: parseDepth(this.#sddDepth()),
+      });
+      return ok(message, { done, stillRunning, dispatchErrors, results });
+    } catch (e) {
+      const http = httpFailure(e);
+      if (http && http.status < 500) return err(http.message, { ...http.details, code: http.code });
+      return err("ensemble outcome unknown, jobs may be running: " + messageOf(e), { code: "dispatch_outcome_unknown" });
+    }
   }
 
   async dispatch(args: DispatchInput, identity: DispatchIdentity = {}): Promise<ToolResult> {

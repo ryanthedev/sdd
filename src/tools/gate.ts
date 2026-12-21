@@ -11,6 +11,7 @@
  * reason, ... }` is directly compatible with external control planes such as
  * Omni Floor's `QuotaPort`.
  */
+import { loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { z } from "zod";
 import type { DaemonClient } from "../daemon/client.ts";
@@ -45,6 +46,7 @@ export const description =
   "with optional `task` (default|review|code|spec) to pick the best healthy prepaid adapter.";
 
 export const inputShape = {
+  account: z.string().min(1).optional(),
   adapter: z
     .string()
     .min(1)
@@ -118,18 +120,18 @@ async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
 
 async function warmSnapshot(
   client: QuotaReader,
-  adapter: string,
+  { adapter, account, poolKey }: ResolvedAccount,
 ): Promise<{ snapshot: UsageSnapshot; daemonCooldown: CooldownEntry | null } | null> {
   const controller = new AbortController();
   // Bound even injected clients that ignore cancellation. The read doubles as the health probe.
   const timer = setTimeout(() => controller.abort(), 200);
   try {
     const state = await Promise.race([
-      client.getQuotaPoolState(adapter, controller.signal),
+      client.getQuotaPoolState(poolKey, controller.signal),
       new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null), { once: true })),
     ]);
     const pool = state?.snapshot;
-    if (!pool || state.adapter !== adapter || pool.adapter !== adapter || state.limitsError || pool.error ||
+    if (!pool || state.adapter !== poolKey || (pool.adapter !== poolKey && pool.adapter !== adapter) || state.limitsError || pool.error ||
         !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" &&
           Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100)) {
       return null;
@@ -139,6 +141,7 @@ async function warmSnapshot(
     if (!Number.isFinite(age) || age < 0 || age > state.pollIntervalMs) return null;
     const snapshot: UsageSnapshot = {
       adapter,
+      ...(account && { account }),
       fetchedAt: pool.probedAtMs,
       plan: pool.gate?.plan ?? null,
       spendControlReached: pool.gate?.spendControlReached ?? null,
@@ -177,6 +180,9 @@ export async function runGate(
     panel?: number | true;
     /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
     cachedOnly?: boolean;
+    warmDaemon?: boolean;
+    /** Pool keys, including bare ambient pools that share an adapter with named accounts. */
+    excludePools?: readonly string[];
     daemonClient?: QuotaReader;
     filterAdapter?: (adapter: Adapter) => boolean;
     /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
@@ -209,13 +215,17 @@ export async function runGate(
   });
 
   // Phase 1: run live (or cached-only) limits probes in parallel.
-  const daemon = args.cachedOnly || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
+  const accounts = loadAccounts(rt.accountsConfigPath);
+  const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
+  const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
+    .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));
   const probed = await Promise.all(
-    discoveredNames.map(async (adapterName) => {
+    pools.map(async (pool) => {
+      const adapterName = pool.adapter;
       const adapter = byName.get(adapterName)!;
       const bin = adapter.binary ?? adapter.name;
       const binaryPresent = Bun.which(bin) !== null;
-      const preCooldown = activeCooldown(adapterName, rt.cooldownPath, probeStartMs);
+      const preCooldown = activeCooldown(pool.poolKey, rt.cooldownPath, probeStartMs);
 
       let snapshot = null;
       let limitsError: string | undefined;
@@ -227,34 +237,34 @@ export async function runGate(
         adapter.parseLimits
       ) {
         if (daemon) {
-          const warm = await warmSnapshot(daemon, adapterName);
+          const warm = await warmSnapshot(daemon, pool);
           if (warm) {
-            appendQuotaSample(warm.snapshot, rt.quotaSamplesPath);
-            return { adapterName, adapter, binaryPresent, ...warm, limitsError };
+            appendQuotaSample(warm.snapshot, rt.quotaSamplesPath, pool.poolKey);
+            return { pool, adapterName, adapter, binaryPresent, ...warm, limitsError };
           }
         }
         const lim = args.cachedOnly
-          ? readCachedAdapterLimits(adapter)
-          : await readAdapterLimits(adapter, { refresh: args.refresh === true });
+          ? readCachedAdapterLimits(adapter, pool)
+          : await readAdapterLimits(adapter, { ...pool, refresh: args.refresh === true });
         if (lim) {
           if (lim.ok) {
             snapshot = lim.snapshot;
-            if (!args.cachedOnly) appendQuotaSample(lim.snapshot, rt.quotaSamplesPath);
+            if (!args.cachedOnly) appendQuotaSample(lim.snapshot, rt.quotaSamplesPath, pool.poolKey);
           } else {
             limitsError = lim.error;
           }
         }
       }
 
-      return { adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown: null };
+      return { pool, adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown: null };
     }),
   );
 
   // Phase 2: capture evaluation timestamp AFTER probes complete and re-read cooldowns/samples
   // so newly probed snapshots are never treated as future-dated and concurrent cooldowns are seen.
   const evalNowMs = Date.now();
-  const observations: AdapterObservation[] = probed.map(({ adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown }) => {
-    const local = activeCooldown(adapterName, rt.cooldownPath, evalNowMs);
+  const observations: AdapterObservation[] = probed.map(({ pool, adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown }) => {
+    const local = activeCooldown(pool.poolKey, rt.cooldownPath, evalNowMs);
     const cooldown = daemonCooldown && daemonCooldown.untilMs > (local?.untilMs ?? evalNowMs)
       ? daemonCooldown
       : local;
@@ -280,6 +290,7 @@ export async function runGate(
 
     return {
       adapter: adapterName,
+      ...(pool.account && { account: pool.account, poolKey: pool.poolKey, explicitOnly: pool.explicitOnly, priority: pool.priority }),
       binaryPresent,
       snapshot,
       limitsError,
@@ -296,6 +307,7 @@ export async function runGate(
   const recentCounts = readRecentAdapterCounts(rt.routeHistoryPath, config.pacing.windowSeconds, evalNowMs);
   const decision = evaluateGate({
     preferredAdapter: args.adapter,
+    account: args.account,
     profile: profileName,
     exclude: args.exclude,
     panel: args.panel === true ? observations.length : args.panel,
@@ -317,29 +329,30 @@ export async function runGate(
 }
 
 export function formatGateDecision(d: GateDecision): string {
+  const label = (adapter: string, account?: string) => account ? adapter + "@" + account : adapter;
   const shiftNote =
-    d.recommendedAdapter && d.recommendedAdapter !== d.adapter
-      ? ` -> recommend ${d.recommendedAdapter}`
+    d.recommendedAdapter && (d.recommendedAdapter !== d.adapter || d.recommendedAccount !== d.account)
+      ? ` -> recommend ${label(d.recommendedAdapter, d.recommendedAccount)}`
       : "";
-  const head = `${d.adapter}: ${d.decision}${shiftNote} (${d.reason})`;
+  const head = `${label(d.adapter, d.account)}: ${d.decision}${shiftNote} (${d.reason})`;
   const meta: string[] = [];
   if (d.profile) meta.push(`profile ${d.profile}`);
   if (d.target) {
     const t = d.target;
-    meta.push(`target ${t.adapter}${t.model ? `:${t.model}` : ""}${t.effort ? ` effort ${t.effort}` : ""}${t.kind ? ` kind ${t.kind}` : ""}`);
+    meta.push(`target ${label(t.adapter, t.account)}${t.model ? `:${t.model}` : ""}${t.effort ? ` effort ${t.effort}` : ""}${t.kind ? ` kind ${t.kind}` : ""}`);
   }
   if (typeof d.effectiveWeight === "number") {
     const pct = (x: number | undefined) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "?");
     meta.push(`weight ${d.effectiveWeight} (target ${pct(d.targetShare)}, actual ${pct(d.actualShare)})`);
   }
-  if (d.panel) meta.push(`panel ${d.panel.map((p) => (p.model ? `${p.adapter}:${p.model}` : p.adapter)).join(", ")}`);
+  if (d.panel) meta.push(`panel ${d.panel.map((p) => label(p.adapter, p.account) + (p.model ? ":" + p.model : "")).join(", ")}`);
   const metaLine = meta.length > 0 ? [`  ${meta.join(" · ")}`] : [];
   const rows = d.candidates.map((c) => {
     const hr = c.headroomPct !== null ? `${c.headroomPct}% headroom` : "unmeasured";
     const burst = typeof c.used24hPct === "number" ? `, 24h +${c.used24hPct}%` : "";
     // Lowercase candidate status so a naive text regex for overall "STOP" never trips on another candidate row.
     const statusLabel = c.status.toLowerCase();
-    return `  ${c.adapter} [${c.tier}] ${statusLabel} (${hr}${burst}) — ${c.reason}`;
+    return `  ${label(c.adapter, c.account)} [${c.tier}] ${statusLabel} (${hr}${burst}) — ${c.reason}`;
   });
   return [head, ...metaLine, ...rows].join("\n");
 }
@@ -353,7 +366,7 @@ export function createGateTool(rt: Runtime): ToolModule<typeof inputShape> {
     handler: async (args: GateInput) => {
       // Read-only: the MCP tool never commits a route selection.
       const decision = await runGate(rt, { ...args, commit: false });
-      return ok(formatGateDecision(decision), decision as unknown as Record<string, unknown>);
+      return ok(formatGateDecision(decision), { ...decision });
     },
   };
 }

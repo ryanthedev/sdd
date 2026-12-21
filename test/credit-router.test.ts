@@ -807,10 +807,16 @@ describe("task profiles, weights, exclude, panel, and route history in the gate"
 
   test("gate MCP tool is read-only; runGate commit:true records; cachedOnly stays non-blocking", async () => {
     const { runGate } = await import("../src/tools/gate.ts");
-    const { existsSync, readFileSync } = await import("node:fs");
+    const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
     const dir = freshDir();
+    const adaptersDir = join(dir, "adapters");
+    mkdirSync(adaptersDir, { recursive: true });
+    writeFileSync(
+      join(adaptersDir, "codex.ts"),
+      `export const name = "codex"; export const binary = "sh"; export const buildArgs = () => ["sh", "-c", "true"]; export const injectContract = (p: string) => p; export const parseResult = () => ({ status: "done", summary: "ok", artifacts: [], raw: "" });\n`,
+    );
     const routeHistoryPath = join(dir, "route-history.jsonl");
-    const rt = createRuntime({ routeHistoryPath, cooldownPath: join(dir, "cd.json"), ledgerPath: join(dir, "ledger.jsonl"), budgetPath: join(dir, "budget.json") });
+    const rt = createRuntime({ adaptersDir, routeHistoryPath, cooldownPath: join(dir, "cd.json"), ledgerPath: join(dir, "ledger.jsonl"), budgetPath: join(dir, "budget.json") });
     const tool = createGateTool(rt);
     await tool.handler({ adapter: "auto", profile: "fast" } as never);
     expect(existsSync(routeHistoryPath)).toBe(false);
@@ -820,13 +826,10 @@ describe("task profiles, weights, exclude, panel, and route history in the gate"
     const t0 = Date.now();
     const d = await runGate(rt, { profile: "fast", cachedOnly: true, commit: true });
     expect(Date.now() - t0).toBeLessThan(1000);
-    if (d.allow) {
-      const line = JSON.parse(readFileSync(routeHistoryPath, "utf8").trim());
-      expect(line.profile).toBe("fast");
-      expect(line.adapter).toBe(d.recommendedAdapter);
-    } else {
-      expect(existsSync(routeHistoryPath)).toBe(false);
-    }
+    expect(d.allow).toBe(true);
+    const line = JSON.parse(readFileSync(routeHistoryPath, "utf8").trim());
+    expect(line.profile).toBe("fast");
+    expect(line.adapter).toBe(d.recommendedAdapter);
     expect(formatGateDecision(d)).toContain("profile fast");
   });
 });

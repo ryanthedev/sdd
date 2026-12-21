@@ -105,6 +105,10 @@ export interface QuotaSample {
 }
 
 export interface AdapterObservation {
+  account?: string;
+  poolKey?: string;
+  explicitOnly?: boolean;
+  priority?: number;
   adapter: string;
   binaryPresent: boolean;
   snapshot?: UsageSnapshot | null;
@@ -126,6 +130,10 @@ export type CandidateStatus = "RUN" | "TIGHT" | "STOP" | "COOLDOWN" | "MISSING" 
 export interface CandidateEvaluation {
   /** A configuration, authorization or budget refusal, not a quota wait. */
   policyRefusal?: boolean;
+  account?: string;
+  poolKey?: string;
+  explicitOnly?: boolean;
+  priority?: number;
   adapter: string;
   tier: BillingTier;
   healthy: boolean;
@@ -143,6 +151,8 @@ export interface CandidateEvaluation {
 export interface GateDecision {
   /** A configuration, authorization or budget refusal, not a quota wait. */
   policyRefusal?: boolean;
+  account?: string;
+  recommendedAccount?: string;
   /** Resolved task profile name. */
   profile?: string;
   /** Dispatch-ready options for the selected/recommended target. */
@@ -405,7 +415,7 @@ export function readQuotaSamples(samplesPath?: string): QuotaSample[] {
   return out;
 }
 
-export function snapshotToSample(snapshot: UsageSnapshot): QuotaSample | null {
+export function snapshotToSample(snapshot: UsageSnapshot, poolKey?: string): QuotaSample | null {
   if (snapshot.windows.length === 0) return null;
   const windows: Record<string, { pct: number; resetsAt: number | null }> = {};
   for (const w of snapshot.windows) {
@@ -414,7 +424,7 @@ export function snapshotToSample(snapshot: UsageSnapshot): QuotaSample | null {
     }
   }
   if (Object.keys(windows).length === 0) return null;
-  return { t: Math.floor(snapshot.fetchedAt / 1000), adapter: snapshot.adapter, windows };
+  return { t: Math.floor(snapshot.fetchedAt / 1000), adapter: poolKey ?? snapshot.adapter, windows };
 }
 
 function withSamplesLock(samplesPath: string, fn: () => void): void {
@@ -456,9 +466,9 @@ function withSamplesLock(samplesPath: string, fn: () => void): void {
  * Append a quota snapshot sample to disk (best-effort, 0600, O(1) dedupe in RAM,
  * and lock-serialized compaction only when the file exceeds 128 KiB).
  */
-export function appendQuotaSample(snapshot: UsageSnapshot, samplesPath?: string): void {
+export function appendQuotaSample(snapshot: UsageSnapshot, samplesPath?: string, poolKey?: string): void {
   if (!samplesPath) return;
-  const sample = snapshotToSample(snapshot);
+  const sample = snapshotToSample(snapshot, poolKey);
   if (!sample) return;
 
   const sig = JSON.stringify(sample.windows);
@@ -709,6 +719,18 @@ export function evaluateCandidate(
   nowMs: number,
   opts: { model?: string; kind?: string } = {},
 ): CandidateEvaluation {
+  const result = evaluateHealth(obs, samples, config, nowMs, opts);
+  if (obs.account !== undefined) result.account = obs.account;
+  if (obs.poolKey !== undefined) result.poolKey = obs.poolKey;
+  if (obs.explicitOnly !== undefined) result.explicitOnly = obs.explicitOnly;
+  if (obs.priority !== undefined) result.priority = obs.priority;
+  return result;
+}
+
+function evaluateHealth(
+  obs: AdapterObservation, samples: readonly QuotaSample[], config: RouterConfig,
+  nowMs: number, opts: { model?: string; kind?: string },
+): CandidateEvaluation {
   const tier = billingTierOf(obs.adapter, config, obs);
   const disabledSet = new Set(config.disabled);
 
@@ -792,9 +814,9 @@ export function evaluateCandidate(
       };
     }
     const nowSec = Math.max(Math.floor(nowMs / 1000), Math.floor(snap.fetchedAt / 1000));
-    const liveSample = snapshotToSample(snap);
+    const liveSample = snapshotToSample(snap, obs.poolKey);
     const combinedSamples = liveSample ? [...samples, liveSample] : samples;
-    const used24h = usedInWindow(combinedSamples, "claude", "weekly", nowSec, config.pacing.windowSeconds);
+    const used24h = usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly", nowSec, config.pacing.windowSeconds);
     const c = config.pacing.claude;
     const sh = config.pacing.shift;
     let headroomPct = Math.max(0, Math.round(100 - weekly.usedPercent));
@@ -810,7 +832,7 @@ export function evaluateCandidate(
     const wantsFable = typeof opts.model === "string" && opts.model.toLowerCase().includes("fable");
     const fableWin = snap.windows.find((w) => w.name === "weekly-fable");
     const fableUsed24h = fableWin
-      ? usedInWindow(combinedSamples, "claude", "weekly-fable", nowSec, config.pacing.windowSeconds)
+      ? usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly-fable", nowSec, config.pacing.windowSeconds)
       : null;
 
     if (wantsFable && fableWin) {
@@ -1112,11 +1134,21 @@ function rankHealthyCandidates(
     for (let i = 0; i < 4; i++) {
       if (ka[i] !== kb[i]) return (ka[i] as number) - (kb[i] as number);
     }
-    return ka[4].localeCompare(kb[4]);
+    return ka[4].localeCompare(kb[4]) || compareAccounts(a.ev, b.ev);
   });
 }
 
+/** Within one harness, prefer verified headroom, then lower priority numbers, then active-first input order. */
+export function compareAccounts(a: CandidateEvaluation, b: CandidateEvaluation): number {
+  return Number(a.tight) - Number(b.tight) ||
+    Number(!!a.limitsUnavailable) - Number(!!b.limitsUnavailable) ||
+    (b.headroomPct ?? -1) - (a.headroomPct ?? -1) ||
+    (a.priority ?? Infinity) - (b.priority ?? Infinity) || 0;
+}
+
 export interface EvaluateGateInput {
+  account?: string;
+  recommendedAccount?: string;
   preferredAdapter?: string;
   /** Task profile name (built-in or router.json). Wins over `task`. */
   profile?: string;
@@ -1179,7 +1211,13 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     };
   }
 
-  const obsByAdapter = new Map(input.observations.map((o) => [o.adapter, o]));
+  // The first observation for each adapter is its active account.
+  const obsByAdapter = new Map<string, AdapterObservation[]>();
+  for (const obs of input.observations) {
+    const group = obsByAdapter.get(obs.adapter) ?? [];
+    group.push(obs);
+    obsByAdapter.set(obs.adapter, group);
+  }
   // Profile targets first, then any observed adapter the profile doesn't name (bare target).
   const allTargets: ProfileTarget[] = profile.targets.map((t) => ({ ...t }));
   for (const o of input.observations) {
@@ -1187,20 +1225,20 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
   }
   const targets = applyExcludeFilter(allTargets, input.exclude).filter((t) => obsByAdapter.has(t.adapter));
 
-  const evalTarget = (target: ProfileTarget, isPref: boolean): TargetEval => {
-    const obs = obsByAdapter.get(target.adapter);
+  const evalTarget = (target: ProfileTarget, obs: AdapterObservation, isPref: boolean): TargetEval => {
     const model = isPref ? (input.model ?? target.model) : target.model;
     const kind = input.kind ?? target.kind ?? profile.kind;
     const bound: ProfileTarget = { ...target };
+    if (obs.account !== undefined) bound.account = obs.account;
     if (model !== undefined) bound.model = model;
     if (kind !== undefined) bound.kind = kind;
-    const ev = obs
-      ? evaluateCandidate(obs, input.samples, config, nowMs, { model, kind })
-      : evaluateCandidate({ adapter: target.adapter, binaryPresent: false }, input.samples, config, nowMs, { model, kind });
+    const ev = evaluateCandidate(obs, input.samples, config, nowMs, { model, kind });
     return { key: targetKey(target), target: bound, ev };
   };
 
-  const evals = targets.map((t) => evalTarget(t, false));
+  const evals = targets.flatMap(t => (obsByAdapter.get(t.adapter) ?? [])
+    .filter(o => t.account === undefined || t.account === o.account || t.adapter === pref)
+    .map(o => evalTarget(t, o, t.adapter === pref)));
   const enabledSet = config.enabled ? new Set(config.enabled) : null;
 
   const ranking: RankedTarget[] = computeWeightedDeficitRank({
@@ -1216,7 +1254,11 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
   });
   const rankByKey = new Map(ranking.map((r) => [targetKey(r.target), r]));
   // Weight-0 targets are absent from `ranking` and never auto-routed.
-  const poolForAuto = evals.filter((e) => rankByKey.has(e.key) && (!enabledSet || enabledSet.has(e.ev.adapter)));
+  const poolForAuto = evals.filter((e) =>
+    !e.ev.explicitOnly &&
+    (pref !== undefined || input.account === undefined || e.ev.account === input.account) &&
+    rankByKey.has(e.key) && (!enabledSet || enabledSet.has(e.ev.adapter))
+  );
   const rankedKeyed = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered);
 
   const candidates = evals.map((e) => e.ev);
@@ -1236,6 +1278,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     if (!sel) return out;
     const resolved = resolveTargetOptions(sel.target, {}, profile);
     out.target = resolved;
+    if (resolved.account !== undefined) out.recommendedAccount = resolved.account;
     if (resolved.model !== undefined) out.recommendedModel = resolved.model;
     if (resolved.effort !== undefined) out.recommendedEffort = resolved.effort;
     const r = rankByKey.get(sel.key);
@@ -1266,6 +1309,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       allow: true,
       decision: "RUN",
       adapter: best.ev.adapter,
+      ...(best.ev.account && { account: best.ev.account }),
       recommendedAdapter: best.ev.adapter,
       reason: `selected ${best.ev.adapter} (${best.ev.reason})`,
       task,
@@ -1276,16 +1320,20 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     };
   }
 
-  const prefObs = obsByAdapter.get(pref);
-  if (!prefObs) {
-    const fallback = rankedKeyed[0];
+  const prefTarget = allTargets.find(t => t.adapter === pref) ?? { adapter: pref };
+  const requested = input.account ?? prefTarget.account;
+  const group = obsByAdapter.get(pref) ?? [];
+  const active = requested === undefined ? group[0] : group.find(o => o.account === requested);
+  if (!active) {
+    const fallback = requested === undefined ? rankedKeyed[0] : undefined;
     return {
       allow: false,
       decision: "STOP",
       adapter: pref,
+      ...(requested && { account: requested }),
       ...(fallback ? { recommendedAdapter: fallback.ev.adapter } : {}),
       policyRefusal: true,
-      reason: `adapter "${pref}" not discovered`,
+      reason: requested ? `unknown account ${pref}@${requested}` : `adapter "${pref}" not discovered`,
       task,
       tier: billingTierOf(pref, config),
       headroomPct: null,
@@ -1294,18 +1342,26 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     };
   }
 
-  const prefTarget = allTargets.find((t) => t.adapter === pref) ?? { adapter: pref };
-  const prefEval = evalTarget(prefTarget, true);
+  let prefEval = evalTarget(prefTarget, active, true);
+  if (!evals.some(e => e.ev.adapter === pref && e.ev.account === active.account)) candidates.push(prefEval.ev);
+  const pinned = requested !== undefined || active.explicitOnly;
+  const status = prefEval.ev.status;
+  if (!pinned && (status === "STOP" || status === "COOLDOWN" || status === "TIGHT")) {
+    const replacement = group.filter(o => o !== active && !o.explicitOnly)
+      .map(o => evalTarget(prefTarget, o, true))
+      .filter(({ ev }) => ev.healthy && (allowMetered || ev.tier !== "metered") &&
+        (status !== "TIGHT" || (!ev.tight && !ev.limitsUnavailable)))
+      .sort((a, b) => compareAccounts(a.ev, b.ev))[0];
+    if (replacement) prefEval = replacement;
+  }
   const target = prefEval.ev;
-  const prefIdx = evals.findIndex((e) => e.ev.adapter === pref);
-  if (prefIdx >= 0) candidates[prefIdx] = target;
-  else candidates.push(target);
-
-  const altEntry = rankedKeyed.find((e) => e.ev.adapter !== pref && !e.ev.tight && !e.ev.limitsUnavailable);
+  const identity = target.account ? { account: target.account } : {};
+  const alternatives = pinned || target.account !== active.account ? [] : rankedKeyed.filter(e => e.ev.adapter !== pref);
+  const altEntry = alternatives.find(e => !e.ev.tight && !e.ev.limitsUnavailable);
   const alt = altEntry?.ev;
 
   if (!target.healthy) {
-    const anyAltEntry = altEntry ?? rankedKeyed.find((e) => e.ev.adapter !== pref);
+    const anyAltEntry = altEntry ?? alternatives[0];
     const anyAlt = anyAltEntry?.ev;
     return {
       allow: false,
@@ -1315,6 +1371,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       ...(target.policyRefusal ? { policyRefusal: true } : {}),
       reason: anyAlt ? `${target.reason}; shift to ${anyAlt.adapter} (${anyAlt.reason})` : target.reason,
       task,
+      ...identity,
       tier: target.tier,
       headroomPct: target.headroomPct,
       ...(anyAlt ? { shiftAdvisory: { on: true, reason: `${pref} stopped; ${anyAlt.adapter} available` } } : {}),
@@ -1333,6 +1390,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       recommendedAdapter: alt.adapter,
       reason: `${pref} RUN (recommends shift to ${alt.adapter}: ${target.reason})`,
       task,
+      ...identity,
       tier: target.tier,
       headroomPct: target.headroomPct,
       shiftAdvisory: { on: true, reason: shiftReason },
@@ -1345,8 +1403,12 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     allow: true,
     decision: "RUN",
     adapter: pref,
-    reason: `${pref} RUN: ${target.reason}`,
+    ...(target.account !== active.account && { recommendedAdapter: pref }),
+    reason: target.account !== active.account
+      ? `${pref}@${active.account ?? "ambient"} ${status.toLowerCase()}; selected ${pref}@${target.account ?? "ambient"} (${target.reason})`
+      : `${pref} RUN: ${target.reason}`,
     task,
+    ...identity,
     tier: target.tier,
     headroomPct: target.headroomPct,
     shiftAdvisory: { on: false, reason: target.tight ? "no healthier shift target available" : `${pref} has headroom` },

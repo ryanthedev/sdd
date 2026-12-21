@@ -4,7 +4,7 @@ import type { GateDecision } from "../lib/credit-policy.ts";
 import type { SpendPreview } from "../lib/spend-guard.ts";
 import type { WaitResult } from "../lib/jobs.ts";
 import type {
-  AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
+  AccountsResponse, AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
   HttpMethod, JobReport, JobWaitRequest, JobsWaitRequest, OverviewResponse, PluginsResponse, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
   SessionTurnResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
 } from "./http-api.ts";
@@ -21,7 +21,7 @@ export type DecideResponse = ToolResponse & (
   | (DecisionResponse & Omit<Extract<DecisionBatchOutcome, { dryRun: false }>, "response"> & { timedOut?: true })
   | (Extract<DecisionBatchOutcome, { dryRun: true }> & { calibration: "native"; results: []; usage: DecisionResponse["usage"] })
 );
-export type DispatchResponse = ToolResponse & (
+export type DispatchResponse = ToolResponse & { account?: string } & (
   | ({ dryRun: true; adapter: string; kind?: string } & SpendPreview)
   | {
       dryRun?: false;
@@ -45,6 +45,7 @@ export interface JobResponse {
   job: JobReport;
 }
 interface ResultSummary {
+  account?: string;
   jobId: string;
   adapter: string;
   status: string;
@@ -99,6 +100,8 @@ export interface SddHttpClient {
   overview(opts?: RequestOptions): Promise<OverviewResponse>;
   plugins(opts?: RequestOptions): Promise<PluginsResponse>;
   health(opts?: RequestOptions): Promise<HealthResponse>;
+  accounts(opts?: RequestOptions): Promise<AccountsResponse>;
+  useAccount(adapter: string, account: string, opts?: RequestOptions): Promise<AccountsResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
   gate(req: GateRequest): Promise<GateResponse>;
@@ -203,6 +206,8 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     overview: opts => request("GET", "overview", undefined, opts),
     plugins: opts => request("GET", "plugins", undefined, opts),
     health: opts => request("GET", "health", undefined, opts),
+    accounts: opts => request("GET", "accounts", undefined, opts),
+    useAccount: async (adapter, account, opts) => request("POST", `accounts/${segment(adapter)}/use`, { account }, opts),
     adapters: () => request("GET", "adapters"),
     profiles: () => request("GET", "profiles"),
     gate: req => request("POST", "gate", req),

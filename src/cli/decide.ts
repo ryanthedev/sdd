@@ -8,7 +8,7 @@ import { realpathOrNearest, resolveContainedPath } from "../lib/path-barricade.t
 export const EXIT_DONE = 0;
 export const EXIT_FAILED = 1;
 export const EXIT_USAGE = 2;
-export const DECIDE_ARGS = "[--provider auto|gemini|openai] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]";
+export const DECIDE_ARGS = "[--provider auto|gemini|openai] [--account <name>] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]";
 
 export interface DecideIo {
   stdout(text: string): void;
@@ -27,6 +27,7 @@ function parse(argv: readonly string[], cwd: string) {
     strict: true,
     options: {
       provider: { type: "string" },
+      account: { type: "string" },
       model: { type: "string" },
       "dry-run": { type: "boolean" },
       "timeout-ms": { type: "string", default: "600000" },
@@ -47,7 +48,7 @@ function parse(argv: readonly string[], cwd: string) {
   const file = resolveContainedPath("decide", input, cwd, "request");
   if (!statSync(file).isFile()) throw new Error("request must be a file");
   const request = parseDecisionRequest(JSON.parse(readFileSync(file, "utf8")), {
-    cwd, baseDir: dirname(file), model: values.model,
+    cwd, baseDir: dirname(file), account: values.account, model: values.model,
   });
   const outputPath = output ?? `decisions-${newJobId()}.json`;
   if (realpathOrNearest(resolve(cwd, outputPath)) === realpathOrNearest(file)) {

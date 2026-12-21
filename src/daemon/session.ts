@@ -1,6 +1,6 @@
 import { handlers, object, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
 import { remainingBudgetUsd, settledHarnessCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
-import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
+import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, targetFromDecision, type DaemonExecutor } from "./executor.ts";
 import {
   resolveDaemonConfig, type DaemonConfig, type ForkSeed, type HarnessDispatchInput,
   type RouteDecision, type RouteRequest, type RouteTarget, type SessionState, type SessionTurn,
@@ -19,6 +19,10 @@ interface Writer extends Reader {
   rand: { uuidv4(): string };
   run<T>(name: string, action: () => Promise<T>): PromiseLike<T>;
   sleep(ms: number): PromiseLike<void>;
+}
+
+function targetKey({ adapter, account }: RouteTarget) {
+  return account === undefined ? adapter : adapter + "@" + account;
 }
 
 function step<T>(ctx: Writer, name: string, action: () => Promise<T>) {
@@ -51,7 +55,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     if (!state) throw new TerminalError("Cannot fork an unknown session");
     return {
       targetSessionId: req.targetSessionId, turns: state.turns, cwd: state.cwd,
-      profile: state.profile, adapter: state.currentAdapter, vendorSessionId: state.vendorSessionId,
+      profile: state.profile, adapter: state.currentAdapter, account: state.currentAccount, vendorSessionId: state.vendorSessionId,
     };
   }
 
@@ -71,8 +75,8 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     let billingTier: RouteDecision["tier"];
     async function route(request: RouteRequest): Promise<RouteTarget> {
       const decision = await step(ctx, request.exclude ? "route-fallback" : "route", () => exec.route(request));
-      const target = decision.target ?? { adapter: decision.recommendedAdapter ?? decision.adapter };
-      if (!decision.allow || !target.adapter || target.adapter === "auto" || request.exclude?.includes(target.adapter)) {
+      const target = targetFromDecision(decision);
+      if (!target || request.exclude?.includes(targetKey(target))) {
         throw new TerminalError("No healthy session target: " + decision.reason);
       }
       profile = decision.profile;
@@ -84,20 +88,28 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     const current = state.currentAdapter;
     let target: RouteTarget;
     if (current && (!pinned || pinned === current)) {
-      target = state.target ?? { adapter: current };
+      target = { ...state.target, adapter: current, account: req.account ?? state.currentAccount };
     } else if (!pinned || (!current && profile !== undefined)) {
-      target = await route({ adapter: req.adapter, profile, model: req.model, kind: req.kind });
+      target = await route({ adapter: req.adapter, account: req.account, profile, model: req.model, kind: req.kind });
     } else {
-      target = { adapter: pinned };
+      target = { adapter: pinned, account: req.account };
     }
     target = {
       ...target, model: req.model ?? target.model, effort: req.effort ?? target.effort,
       kind: req.kind ?? target.kind, readOnly: req.readOnly ?? target.readOnly,
     };
 
-    let handedOffFrom = current && current !== target.adapter ? current : undefined;
+    // A legacy ambient session may predate a newly configured active account.
+    if (current === target.adapter && target.account === undefined && exec.activeAccount) {
+      const account = await step(ctx, "active-account", async () => exec.activeAccount?.(target.adapter) ?? null);
+      if (account !== null) target.account = account;
+    }
+    function sameDestination(destination: RouteTarget) {
+      return destination.adapter === current && (destination.account ?? undefined) === (state.currentAccount ?? undefined);
+    }
+    let handedOffFrom = sameDestination(target) ? undefined : current;
     function dispatchInput(destination: RouteTarget): HarnessDispatchInput {
-      const resuming = !handedOffFrom && destination.adapter === current;
+      const resuming = !handedOffFrom && sameDestination(destination);
       const resume = resuming ? state.vendorSessionId : undefined;
       if (resuming && !resume) throw new TerminalError("Cannot resume session without a vendor session id");
       return {
@@ -135,7 +147,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     const primaryHandoff = handedOffFrom;
     try {
       if (limited() && policy === "wait") {
-        const pool = await step(ctx, "quota", () => exec.probeLimits(target.adapter, { refresh: true }));
+        const pool = await step(ctx, "quota", () => exec.probeLimits(output.poolKey ?? targetKey(target), { refresh: true }));
         const now = await ctx.date.now();
         const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
           .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
@@ -150,10 +162,10 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
         }
       }
 
-      if (limited() && (policy === "fallback" || req.allowHandoff)) {
+      if (limited() && !output.explicitOnly && (policy === "fallback" || req.allowHandoff)) {
         handedOffFrom = target.adapter;
-        quotaShifts.push(target.adapter);
-        const alternate = await route({ profile, exclude: quotaShifts, candidates: req.fallback, kind: req.kind });
+        quotaShifts.push(output.poolKey ?? targetKey({ ...target, account: output.account ?? target.account }));
+        const alternate = await route({ profile, exclude: quotaShifts, excludePoolsOnly: true, candidates: req.fallback, kind: req.kind });
         target = { ...alternate, readOnly: target.readOnly ?? alternate.readOnly, kind: req.kind ?? alternate.kind };
         input = dispatchInput(target);
         output = await dispatch(`turn-${index}-handoff`);
@@ -167,14 +179,15 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     }
 
     const { adapter, status, summary, jobId, errorCode, startedAtMs, finishedAtMs } = output;
+    const account = output.account ?? input.account;
     const vendorSessionId = output.vendorSessionId ?? input.resumeSessionId ?? input.sessionId;
     const turn: SessionTurn = {
-      index, adapter, model: input.model, prompt: req.prompt, status, summary, jobId, errorCode,
+      index, adapter, account, model: input.model, prompt: req.prompt, status, summary, jobId, errorCode,
       vendorSessionId, startedAtMs, finishedAtMs, handedOffFrom,
     };
     ctx.set("state", {
       ...state, profile, status: "active", turns: [...state.turns, turn], updatedAtMs: await ctx.date.now(),
-      ...(status === "done" ? { currentAdapter: adapter, target, vendorSessionId } : {}),
+      ...(status === "done" ? { currentAdapter: adapter, currentAccount: account, target: { ...target, account }, vendorSessionId } : {}),
     });
     return {
       sessionId: ctx.key, turn, handoff: !!handedOffFrom, quotaShifts, quotaWaitedMs,

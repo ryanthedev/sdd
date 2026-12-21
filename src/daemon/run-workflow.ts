@@ -43,6 +43,8 @@ import type {
 } from "../decisions/types.ts";
 import {
   DaemonExecutorError,
+  orderedFallback,
+  targetFromDecision as resolveTargetFromDecision,
   parseQuotaWaitMs,
   type DaemonExecutor,
   type DaemonExecutorErrorCode,
@@ -92,6 +94,7 @@ export interface DispatchWorkflowStep extends RunWorkflowStepBase, DispatchMedia
   allowMetered?: boolean;
   idempotencyKey?: string;
   kind: "dispatch";
+  account?: string;
   prompt: string;
   /** Explicit adapter name, or omitted / `"auto"` to route by `profile`. */
   adapter?: string;
@@ -159,6 +162,7 @@ export interface DecideWorkflowStep extends RunWorkflowStepBase {
   /** Text supports summaries and signals. Local media paths accept whole `{{steps.<k>.artifacts[0]}}` references. */
   items: DecisionItem[];
   provider?: string;
+  account?: string;
   model?: string;
   maxCostUsd?: number;
   concurrency?: number;
@@ -808,6 +812,7 @@ function buildDispatchInput(
   const serviceTier = attempt === "primary" ? step.serviceTier ?? target.serviceTier : target.serviceTier;
   return {
     adapter: target.adapter,
+    ...(target.account !== undefined && { account: target.account }),
     prompt,
     ...dispatchMedia(step),
     ...(step.params !== undefined ? { params: step.params } : {}),
@@ -833,12 +838,8 @@ function checkRoutePolicy(decision: RouteDecision, allowMetered = false): void {
 
 function targetFromDecision(decision: RouteDecision, allowMetered = false): RouteTarget | null {
   checkRoutePolicy(decision, allowMetered);
-  if (!decision.allow) return null;
-  if (decision.target) return decision.target;
-  const adapter = decision.recommendedAdapter ?? decision.adapter;
-  return adapter ? { adapter } : null;
+  return resolveTargetFromDecision(decision);
 }
-
 // ── Step executors ──────────────────────────────────────────────────────────
 
 function remainingUsd(input: RunWorkflowInput, state: RunWorkflowStatus): number | undefined {
@@ -868,6 +869,7 @@ async function executeHarnessMemoized(
     try {
       return await exec.route({
         adapter: dispatchInput.adapter,
+        ...(dispatchInput.account !== undefined && { account: dispatchInput.account }),
         candidates: [dispatchInput.adapter],
         profile: step.profile,
         kind: dispatchInput.kind,
@@ -945,7 +947,7 @@ async function executeDispatchStep(
   let currentTarget: RouteTarget | null = null;
 
   if (step.adapter !== undefined && step.adapter !== "" && step.adapter !== "auto") {
-    currentTarget = { adapter: step.adapter };
+    currentTarget = { adapter: step.adapter, account: step.account };
   } else {
     let waitedForRouteMs = 0;
     let routeAttempt = 0;
@@ -954,6 +956,7 @@ async function executeDispatchStep(
       const decision = await ctx.run(routeName, () =>
         exec.route({
           allowMetered: step.allowMetered === true,
+          ...(step.account !== undefined && { account: step.account }),
           ...(step.profile !== undefined ? { profile: step.profile } : {}),
           ...(step.model !== undefined ? { model: step.model } : {}),
           ...(step.dispatchKind !== undefined ? { kind: step.dispatchKind } : {}),
@@ -998,8 +1001,9 @@ async function executeDispatchStep(
       while (canRetryQuota(output) && waitedMs < maxQuotaWaitMs) {
         const nowMs = await ctx.date.now();
         const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
-        const cooldown = output.status === "unavailable" ? null : await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
-          exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
+        const cooldownTarget = output.status === "unavailable" ? null : (output.poolKey ?? dispatchInput.adapter);
+        const cooldown = cooldownTarget === null ? null : await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
+          exec.recordCooldown(cooldownTarget, output.summary, hintMs ?? undefined),
         );
         const waitMs = parseQuotaWaitMs(output.summary, cooldown?.untilMs ?? null, nowMs) ?? pollIntervalMs;
         const clampedMs = Math.min(waitMs, maxQuotaWaitMs - waitedMs);
@@ -1021,23 +1025,26 @@ async function executeDispatchStep(
           ctx, exec, `${step.key}:attempt:${attempt}`, step, artifacts, autoRoute, attempt, dispatchInput, input, state,
         );
       }
-    } else if (onQuota === "fallback") {
+    } else if (onQuota === "fallback" && (output.status === "unavailable" || !output.explicitOnly)) {
       const tried = new Set<string>([dispatchInput.adapter]);
       let attempt = 0;
-      while (canRetryQuota(output)) {
+      while (canRetryQuota(output) && (output.status === "unavailable" || !output.explicitOnly)) {
         if (output.status !== "unavailable") {
           const nowMs = await ctx.date.now();
           const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
+          const cooldownTarget = output.poolKey ?? dispatchInput.adapter;
           await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
-            exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
+            exec.recordCooldown(cooldownTarget, output.summary, hintMs ?? undefined),
           );
         }
 
         let nextTarget: RouteTarget | null = null;
         if (step.fallback && step.fallback.length > 0) {
-          const explicit = step.fallback.find((candidate) => !tried.has(candidate));
-          if (explicit !== undefined) {
-            nextTarget = { adapter: explicit };
+          const explicit = step.fallback.filter(candidate => !tried.has(candidate));
+          if (explicit.length) {
+            nextTarget = exec.accountPools
+              ? await ctx.run(`${step.key}:fallback-account:${attempt}`, () => orderedFallback(exec, explicit, step.dispatchKind))
+              : { adapter: explicit[0]! };
           }
         }
         autoRoute = undefined;
@@ -1223,6 +1230,7 @@ async function executeDecideStep(
   rejectTemplates(explicitCwd);
   const interpolatedItems = interpolateDecisionItems(step.items, templateCtx, true);
   const rawReq: Record<string, unknown> = {
+    ...(step.account !== undefined && { account: step.account }),
     ...(step.provider !== undefined ? { provider: step.provider } : {}),
     ...(step.model !== undefined ? { model: step.model } : {}),
     questions: step.questions,

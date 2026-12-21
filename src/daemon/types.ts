@@ -116,6 +116,7 @@ export interface QuotaPoolObjectState {
 
 /** One fully-resolved harness invocation (adapter already chosen). */
 export interface HarnessDispatchInput extends DispatchMedia {
+  account?: string;
   params?: Record<string, unknown>;
   idempotencyKey?: string;
   adapter: string;
@@ -137,6 +138,9 @@ export interface HarnessDispatchInput extends DispatchMedia {
 
 /** Terminal outcome of one harness invocation. */
 export interface HarnessDispatchOutput {
+  poolKey?: string;
+  explicitOnly?: boolean;
+  account?: string;
   jobId: string;
   adapter: string;
   kind: string;
@@ -158,10 +162,13 @@ export interface HarnessDispatchOutput {
 
 /** Input to the router (a JSON-safe subset of the `gate` tool input). */
 export interface RouteRequest {
+  account?: string;
   /** Preferred adapter, or omitted / "auto" to route by profile. */
   adapter?: string;
   profile?: string;
   exclude?: string[];
+  /** Interpret bare exclusions as ambient pools, keeping named siblings eligible. */
+  excludePoolsOnly?: boolean;
   candidates?: string[];
   model?: string;
   kind?: string;
@@ -173,6 +180,7 @@ export interface RouteRequest {
 
 /** A dispatch-ready target picked by the router. */
 export interface RouteTarget {
+  account?: string;
   adapter: string;
   model?: string;
   effort?: DaemonEffort;
@@ -186,12 +194,14 @@ export interface RouteDecision {
   /** Terminal refusal independent of adapter quota or cooldown. */
   policyRefusal?: boolean;
   tier?: import("../lib/credit-policy.ts").BillingTier;
+  account?: string;
   allow: boolean;
   profile: string;
   /** The adapter that was gated (preferred or first candidate). */
   adapter: string;
   /** Adapter to actually run (may differ from `adapter` on a shift). */
   recommendedAdapter?: string;
+  recommendedAccount?: string;
   target?: RouteTarget;
   panel?: RouteTarget[];
   reason: string;
@@ -222,6 +232,7 @@ export interface AdapterSummary {
 
 /** One completed turn of a durable cross-harness session. */
 export interface SessionTurn {
+  account?: string;
   handedOffFrom?: string;
   /** 1-based turn index. */
   index: number;
@@ -246,7 +257,8 @@ export interface SessionState {
   cwd?: string;
   /** Adapter that served the most recent successful turn. */
   currentAdapter?: string;
-  /** Vendor session id of `currentAdapter`, resumable only on that adapter. */
+  currentAccount?: string;
+  /** Resumable only on the same adapter and account. */
   vendorSessionId?: string;
   turns: SessionTurn[];
   createdAtMs: number;
@@ -254,6 +266,7 @@ export interface SessionState {
 }
 
 export interface ForkSeed {
+  account?: string;
   targetSessionId?: string;
   turns: SessionTurn[];
   cwd?: string;
@@ -266,6 +279,7 @@ export interface ForkSeed {
 export interface SessionTurnRequest {
   /** Internal workflow caller needs settlement even without a cap. */
   workflowBudget?: { remainingUsd?: number };
+  account?: string;
   /** Takes precedence over quotaPolicy when both are supplied. */
   onQuota?: QuotaPolicy;
   allowHandoff?: boolean;
@@ -301,6 +315,7 @@ export interface SessionTurnResult {
 // ── Ensemble ────────────────────────────────────────────────────────────────
 
 export interface EnsembleInput {
+  account?: string;
   prompt: string;
   /** Explicit reviewers (2+); omitted = route a healthy `profile` panel. */
   adapters?: string[];
@@ -351,6 +366,7 @@ interface StepBase {
 export interface DispatchStepSpec extends StepBase {
   idempotencyKey?: string;
   allowMetered?: boolean;
+  account?: string;
   maxCostUsd?: number;
   type: "dispatch";
   prompt: string;
@@ -385,6 +401,7 @@ export interface WaitSignalStepSpec extends StepBase {
 }
 
 export interface DecideStepSpec extends StepBase {
+  account?: string;
   kind: "decide";
   type?: "decide";
   /** Unique step key (used for `ctx.run` memoization and `{{steps.<key>.summary}}`). */

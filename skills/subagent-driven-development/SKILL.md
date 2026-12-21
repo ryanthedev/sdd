@@ -3,7 +3,7 @@ name: subagent-driven-development
 description: >-
   Orchestration doctrine for delegating scoped work units to CLI agent
   harnesses (claude, codex, agy, grok, kimi, qwen, mistral)
-  through the sdd MCP server's sixteen tools (dispatch, ensemble, status, result,
+  through the sdd MCP server's seventeen tools (accounts, dispatch, ensemble, status, result,
   wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage, gate,
   preflight, session, workflow, decide). Covers which adapter fits
   which job, the caller-owned concurrency rule, isolation: "worktree",
@@ -229,7 +229,9 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 ## 5. Tool surface
 
-`dispatch(adapter, prompt, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, cwd?, onQuota?, signalName?, payload?)` (daemon-backed; see §7 and the reference), `decide(questions+items | requestPath, provider?, model?, dryRun?, outputPath?, imageResolution?, maxConcurrency?, allowFallback?, timeoutMs?)` (in-process typed decisions, returns when done). Sixteen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+Use `accounts(action: "list")` to inspect named pools. Pin a job with `account` or use `accounts(action: "use", adapter, account)` to change the shared default when requested. Keep credentials and login in the local CLI.
+
+`dispatch(adapter, prompt, account?, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, cwd?, onQuota?, signalName?, payload?)` (daemon-backed; see §7 and the reference), `decide(questions+items | requestPath, provider?, model?, dryRun?, outputPath?, imageResolution?, maxConcurrency?, allowFallback?, timeoutMs?)` (in-process typed decisions, returns when done), `accounts(action, adapter?, account?)` (metadata-only account listing and default switching). Seventeen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 

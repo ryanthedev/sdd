@@ -18,6 +18,7 @@
  * `buildHandoffPrompt` (cross-harness session handoff transcript) and
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
+import { parsePoolKey, resolveAccount, loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { BudgetRefused } from "../lib/spend-guard.ts";
 import { dispatchMedia, missingModalities, requestedModalities } from "../lib/modalities.ts";
@@ -50,13 +51,17 @@ import type {
 export type EvaluateDecisionOptions = Partial<DecisionBatchOpts>;
 
 export interface DaemonExecutor {
+  /** Resolve an unpinned destination before deciding whether to resume. */
+  activeAccount?(adapter: string): string | undefined;
+  /** Configured pool identities for warm reads and ordered fallback. */
+  accountPools?(adapter: string): string[];
   /**
    * Current health of one harness's credit pool (meter + cooldown only). Never
    * throws for probe failures. Narrower than `route`, which also weighs pacing,
    * disabled targets, binary presence and spend caps — `route` is the authority
    * on whether to dispatch; this answers "is the wall still up?" while waiting.
    */
-  probeLimits(adapter: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
+  probeLimits(poolKey: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
   /** Resolve billing for pinned sessions that bypass routing. */
   sessionBillingTier?(adapter: string): RouteDecision["tier"];
   /** Estimate a single attempt before submission. */
@@ -66,15 +71,37 @@ export interface DaemonExecutor {
   /** Pick a healthy target (read-only: never commits route history). */
   route(req: RouteRequest): Promise<RouteDecision>;
   /** Persist a quota cooldown and return the effective (longest active) deadline. */
-  recordCooldown(adapter: string, reason: string, durationMs?: number): Promise<CooldownRecord>;
-  /** Drop one adapter's persisted cooldown so later probes no longer report it. */
-  clearCooldown?(adapter: string): Promise<void>;
+  recordCooldown(poolKey: string, reason: string, durationMs?: number): Promise<CooldownRecord>;
+  /** Drop one pool's persisted cooldown so later probes no longer report it. */
+  clearCooldown?(poolKey: string): Promise<void>;
   /** Append a committed route selection (call only after a successful spawn). */
   recordRouteCommit(commit: RouteCommit): Promise<void>;
   /** Discovered harnesses as JSON summaries. */
   listAdapters(): Promise<AdapterSummary[]>;
   /** Evaluate a typed decision batch via the decision engine. */
   evaluateDecision?(req: DecisionRequest, opts?: EvaluateDecisionOptions): Promise<DecisionBatchOutcome>;
+}
+
+/** A shift may recommend another adapter whose ambient account has no name. */
+export function targetFromDecision(decision: RouteDecision): RouteTarget | null {
+  if (!decision.allow) return null;
+  const adapter = decision.target?.adapter ?? decision.recommendedAdapter ?? decision.adapter;
+  if (!adapter || adapter === "auto") return null;
+  const account = decision.target?.account ?? decision.recommendedAccount ??
+    (adapter === decision.adapter ? decision.account : undefined);
+  return { ...decision.target, adapter, ...(account !== undefined && { account }) };
+}
+
+/** A named fallback adapter is not permission to use its private active account. */
+export async function orderedFallback(
+  exec: DaemonExecutor, names: readonly string[], kind?: string,
+): Promise<RouteTarget | null> {
+  for (const adapter of names) {
+    if (!exec.accountPools?.(adapter).length) return { adapter };
+    const decision = await exec.route({ candidates: [adapter], kind, allowMetered: true });
+    if (decision.allow && decision.target?.adapter === adapter) return { adapter, account: decision.target.account };
+  }
+  return null;
 }
 
 export type DaemonExecutorErrorCode =
@@ -125,9 +152,18 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
   };
 
   return {
+    activeAccount(adapter) {
+      const config = loadAccounts(rt.accountsConfigPath);
+      return Object.hasOwn(config.active, adapter) ? config.active[adapter] : undefined;
+    },
+    accountPools(adapter) {
+      const config = loadAccounts(rt.accountsConfigPath);
+      return Object.hasOwn(config.accounts, adapter) ? routingAccounts(config, adapter).map(p => p.poolKey) : [];
+    },
     async probeLimits(adapterName, probeOpts = {}) {
       const probedAtMs = now();
-      const adapter = findAdapter(rt, adapterName);
+      const pool = adapterName.includes("@") ? parsePoolKey(adapterName) : { adapter: adapterName };
+      const adapter = findAdapter(rt, pool.adapter);
       if (!adapter) {
         return {
           adapter: adapterName,
@@ -158,7 +194,8 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         };
       }
 
-      const lim = await readAdapterLimits(adapter, { refresh: probeOpts.refresh === true });
+      const account = pool.account ? resolveAccount(loadAccounts(rt.accountsConfigPath), pool.adapter, pool.account) : undefined;
+      const lim = await readAdapterLimits(adapter, { ...account, refresh: probeOpts.refresh === true });
       if (!lim.ok) {
         // An unreadable meter is UNKNOWN, not exhausted: health rests on cooldowns only,
         // and the error is surfaced so a service never mistakes it for headroom.
@@ -175,8 +212,8 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         };
       }
 
-      appendQuotaSample(lim.snapshot, rt.quotaSamplesPath);
-      return snapshotToPoolState(lim.snapshot, cooldown ? { untilMs: cooldown.untilMs, reason: cooldown.reason } : undefined, probedAtMs);
+      appendQuotaSample(lim.snapshot, rt.quotaSamplesPath, adapterName);
+      return snapshotToPoolState({ ...lim.snapshot, adapter: adapterName }, cooldown ? { untilMs: cooldown.untilMs, reason: cooldown.reason } : undefined, probedAtMs);
     },
 
     sessionBillingTier(adapter) {
@@ -236,6 +273,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       const dispatchOpts: DispatchOpts = {
         ...dispatchMedia(input),
+        ...(input.account && { account: input.account }),
         ...(input.params !== undefined ? { params: input.params } : {}),
         ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
@@ -252,7 +290,16 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       const startedAtMs = now();
       let jobId: string;
+      let account: ResolvedAccount | undefined;
       try {
+        const config = loadAccounts(rt.accountsConfigPath);
+        if (input.account !== undefined || Object.hasOwn(config.active, adapter.name)) {
+          account = resolveAccount(config, adapter.name, input.account);
+          if (input.resumeSessionId !== undefined && account.account !== input.account) {
+            throw new Error("Cannot resume a vendor session after an account change");
+          }
+          dispatchOpts.account = account.account;
+        }
         jobId = rt.jobStore.dispatch(unit, input.prompt, dispatchOpts);
       } catch (e) {
         throw new DaemonExecutorError(e instanceof BudgetRefused ? e.code : "dispatch_failed", e instanceof Error ? e.message : String(e));
@@ -271,6 +318,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       const out: HarnessDispatchOutput = {
         jobId,
         adapter: adapter.name,
+        ...(account && { account: job.account, poolKey: account.poolKey, explicitOnly: account.explicitOnly }),
         kind: job.kind || unit.kind || DEFAULT_KIND,
         status: job.state === "done" && result?.status === "done" ? "done" : "failed",
         summary: result?.summary ?? `job ${jobId} settled without a result`,
@@ -291,9 +339,10 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
     async route(req) {
       const decision = await runGate(rt, {
+        ...(req.account !== undefined && { account: req.account }),
         ...(req.adapter !== undefined ? { adapter: req.adapter } : {}),
         ...(req.profile !== undefined ? { profile: req.profile } : {}),
-        ...(req.exclude !== undefined ? { exclude: req.exclude } : {}),
+        ...(req.excludePoolsOnly ? { excludePools: req.exclude } : { exclude: req.exclude }),
         ...(req.candidates !== undefined ? { candidates: req.candidates } : {}),
         ...(req.model !== undefined ? { model: req.model } : {}),
         ...(req.kind !== undefined ? { kind: req.kind } : {}),
@@ -307,6 +356,8 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         allow: decision.allow,
         profile: decision.profile ?? req.profile ?? "default",
         adapter: decision.adapter,
+        ...(decision.account && { account: decision.account }),
+        ...(decision.recommendedAccount && { recommendedAccount: decision.recommendedAccount }),
         reason: decision.reason,
         headroomPct: decision.headroomPct,
       };
@@ -354,6 +405,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
     async evaluateDecision(req, evalOpts = {}) {
       const batchOpts: DecisionBatchOpts = {
+        accountsConfigPath: rt.accountsConfigPath,
         ...evalOpts,
         cwd: evalOpts.cwd ?? process.cwd(),
         ...(evalOpts.ledgerPath === undefined && rt.ledgerPath !== undefined ? { ledgerPath: rt.ledgerPath } : {}),
@@ -368,6 +420,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
 function toRouteTarget(t: ResolvedTargetOptions): RouteTarget {
   const out: RouteTarget = { adapter: t.adapter };
+  if (t.account !== undefined) out.account = t.account;
   if (t.model !== undefined) out.model = t.model;
   if (t.effort !== undefined) out.effort = t.effort;
   if (t.kind !== undefined) out.kind = t.kind;

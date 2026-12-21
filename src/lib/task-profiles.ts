@@ -27,6 +27,7 @@ export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" 
 export const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
 export interface ProfileTarget {
+  account?: string;
   adapter: string;
   model?: string;
   effort?: EffortLevel;
@@ -97,6 +98,7 @@ export function agyModelPinsEffort(adapter: string, model: string | undefined): 
  */
 export function normalizeTarget(t: ProfileTarget): ProfileTarget {
   const out: ProfileTarget = { adapter: t.adapter };
+  if (t.account !== undefined) out.account = t.account;
   if (t.model !== undefined) out.model = t.model;
   if (t.effort !== undefined && !agyModelPinsEffort(t.adapter, t.model)) out.effort = t.effort;
   if (t.kind !== undefined) out.kind = t.kind;
@@ -240,6 +242,8 @@ function parseTarget(raw: unknown, where: string, warnings: string[]): ProfileTa
     return undefined;
   }
   const t: ProfileTarget = { adapter };
+  const account = nonEmptyString(raw.account);
+  if (account !== undefined) t.account = account;
   const model = nonEmptyString(raw.model);
   if (model !== undefined) t.model = model;
   if (raw.effort !== undefined) {
@@ -509,6 +513,7 @@ export function applyExcludeFilter(targets: readonly ProfileTarget[], exclude: r
 }
 
 export interface TargetOverrides {
+  account?: string;
   model?: string;
   effort?: EffortLevel;
   kind?: string;
@@ -518,6 +523,7 @@ export interface TargetOverrides {
 
 /** Dispatch-ready options for one target (no routing weight). */
 export interface ResolvedTargetOptions {
+  account?: string;
   adapter: string;
   model?: string;
   effort?: EffortLevel;
@@ -547,6 +553,8 @@ export function resolveTargetOptions(
     );
   }
   const t: ProfileTarget = { adapter: target.adapter };
+  const account = overrides.account ?? target.account;
+  if (account !== undefined) t.account = account;
   if (model !== undefined) t.model = model;
   const effort = overrides.effort ?? target.effort;
   if (effort !== undefined) t.effort = effort;

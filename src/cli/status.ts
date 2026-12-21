@@ -30,10 +30,12 @@ function usd(value: number | null) {
 
 function dashboard({ version, pools, jobs, spend, plugins }: SddOverview, source: string) {
   const prepaid = pools.filter(p => p.tier === "prepaid");
+  const labels = prepaid.map(p => p.account ? p.adapter + "@" + p.account : p.adapter);
+  const width = Math.max(14, ...labels.map(label => label.length));
   return [
     `sdd v${version}  (${source})`,
     "Prepaid headroom",
-    ...prepaid.map(p => `  ${p.adapter.padEnd(14)} ${headroom(p.headroomPct)}  ${p.status}${p.limitsUnavailable ? " (limits unavailable)" : ""}`),
+    ...prepaid.map((p, i) => `  ${labels[i]!.padEnd(width)} ${headroom(p.headroomPct)}  ${p.status}${p.limitsUnavailable ? " (limits unavailable)" : ""}`),
     ...(!prepaid.length ? ["  none"] : []),
     `Jobs  ${jobs.running} running / ${jobs.total} total`,
     ...jobs.recent.map(j => `  ${j.jobId}  ${j.adapter}/${j.kind}  ${j.state} ${j.errorCode ?? ""}`.trimEnd()),

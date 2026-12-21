@@ -10,6 +10,7 @@ import { z } from "zod";
 import { resolveWorkUnit } from "../adapters/types.ts";
 import { agyModelPinsEffort, applyExcludeFilter, EFFORT_LEVELS, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import type { DispatchOpts } from "../types.ts";
+import { jobBackendOf } from "./job-backend.ts";
 import { runGate } from "./gate.ts";
 import { findAdapter, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolExtra, type ToolModule } from "./shared.ts";
@@ -22,6 +23,7 @@ export const description =
   "comparison summary plus per-adapter jobIds, statuses, verdicts, summaries, and logPaths.";
 
 export const inputShape = {
+  account: z.string().min(1).optional(),
   adapters: z
     .array(z.string().min(1))
     .min(2)
@@ -51,7 +53,7 @@ export const inputShape = {
     .describe("Max time to wait for the ensemble in ms (default: 180000, max: 600000)."),
 };
 
-type Input = z.output<z.ZodObject<typeof inputShape>>;
+export type EnsembleInput = z.output<z.ZodObject<typeof inputShape>>;
 
 const DEFAULT_ENSEMBLE_WAIT_MS = 180_000;
 const VERDICT_LINE_RE = /^[ \t]*(?:[*_#>]{1,4}[ \t]*)?VERDICT:[ \t]*(.+)$/gim;
@@ -64,17 +66,23 @@ export function extractVerdict(text: string): string | undefined {
   return last;
 }
 
-export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
+export function createEnsembleTool(rt: Runtime, callerDepth?: number): ToolModule<typeof inputShape> {
   return {
     name,
     title,
     description,
     inputShape,
-    handler: async (args: Input, extra?: ToolExtra) => {
+    handler: async (args: EnsembleInput, extra?: ToolExtra) => {
+      const backend = jobBackendOf(rt);
+      if (backend.plane === "daemon") {
+        if (!backend.ensemble) return err("daemon backend lacks ensemble support", { code: "daemon_unavailable" });
+        return backend.ensemble(args);
+      }
       let targets: ResolvedTargetOptions[];
       if (args.profile) {
         const decision = await runGate(rt, {
           profile: args.profile,
+          account: args.account,
           candidates: args.adapters,
           exclude: args.exclude,
           panel: true,
@@ -88,7 +96,7 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
         if (!args.adapters || args.adapters.length < 2) {
           return err("ensemble requires a profile or at least two adapters", { code: "ensemble_invalid_input" });
         }
-        targets = applyExcludeFilter(args.adapters.map((adapter) => ({ adapter })), args.exclude);
+        targets = applyExcludeFilter(args.adapters.map((adapter) => ({ adapter, account: args.account })), args.exclude);
         if (!targets.length) {
           return err("ensemble: no adapters remain after exclusions", { code: "ensemble_no_targets" });
         }
@@ -112,6 +120,8 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
         }
         const effort = agyModelPinsEffort(adapterName, model) ? undefined : target.effort ?? args.effort;
         const opts: DispatchOpts = {
+          ...(callerDepth !== undefined && { callerDepth }),
+          ...(target.account && { account: target.account }),
           ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
@@ -169,6 +179,7 @@ export function createEnsembleTool(rt: Runtime): ToolModule<typeof inputShape> {
         const verdict = status === "done" ? extractVerdict(summary) : undefined;
         return {
           adapter,
+          ...(job?.account && { account: job.account }),
           jobId,
           status,
           ...(verdict ? { verdict } : {}),

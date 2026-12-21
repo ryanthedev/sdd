@@ -58,8 +58,8 @@ test(
     });
 
     try {
-      const banner = await waitForStderr(proc.stderr, "16 tools", 20_000);
-      expect(banner).toContain("connected (16 tools)");
+      const banner = await waitForStderr(proc.stderr, "17 tools", 20_000);
+      expect(banner).toContain("connected (17 tools)");
 
       proc.kill("SIGINT");
       const exitCode = await proc.exited;
@@ -81,7 +81,7 @@ test(
     });
 
     try {
-      await waitForStderr(proc.stderr, "16 tools", 20_000);
+      await waitForStderr(proc.stderr, "17 tools", 20_000);
       proc.stdin.end();
       const exitCode = await proc.exited;
       expect(exitCode).toBe(0);
@@ -119,7 +119,7 @@ test(
     delete env.SDD_JOB_PLANE;
     const proc = Bun.spawn(["bun", "run", SERVER_PATH], { stdin: "pipe", stdout: "ignore", stderr: "pipe", env });
     try {
-      const banner = await waitForStderr(proc.stderr, "16 tools)", 20_000);
+      const banner = await waitForStderr(proc.stderr, "17 tools)", 20_000);
       expect(banner).not.toContain("job plane");
       proc.kill("SIGINT");
       expect(await proc.exited).toBe(0);

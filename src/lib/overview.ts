@@ -15,6 +15,7 @@ export interface OverviewOptions {
 }
 
 interface OverviewJob {
+  account?: string;
   jobId: string;
   adapter: string;
   kind: string;
@@ -36,7 +37,7 @@ interface ProviderSpend {
 export interface SddOverview {
   version: string;
   instanceId: string;
-  pools: Pick<CandidateEvaluation, "adapter" | "tier" | "status" | "healthy" | "tight" |
+  pools: Pick<CandidateEvaluation, "account" | "adapter" | "tier" | "status" | "healthy" | "tight" |
     "headroomPct" | "used24hPct" | "limitsUnavailable">[];
   jobs: { running: number; total: number; recent: OverviewJob[] };
   spend: { ledgerAvailable: boolean; reservationsAvailable: boolean; providers: ProviderSpend[] };
@@ -53,6 +54,7 @@ function jobMetadata(job: Job, now: number): OverviewJob {
   const end = job.finishedAt ?? (job.state === "running" ? now : null);
   return {
     jobId: identifier(job.id), adapter: identifier(job.adapter), kind: identifier(job.kind),
+    ...(job.account && { account: identifier(job.account) }),
     state: job.state, startedAt: job.createdAt, finishedAt: job.finishedAt ?? null,
     durationMs: end === null ? null : Math.max(0, end - job.createdAt),
     errorCode: ERROR_CODES.find(code => code === job.result?.errorCode) ?? null,
@@ -97,15 +99,15 @@ export async function buildOverview(rt: Runtime, opts: OverviewOptions = {}): Pr
   const context = gateContext(rt, plugins);
   const refresh = opts.refresh === true;
   const gate = await runGate(rt, {
-    candidates: context.all.map(adapter => adapter.name), cachedOnly: !refresh, refresh,
+    candidates: context.all.map(adapter => adapter.name), cachedOnly: !refresh, warmDaemon: true, refresh,
   }, context);
   const now = opts.nowMs ?? Date.now();
   const jobs = rt.jobStore.list();
   return {
     version: opts.version ?? readVersion(),
     instanceId: rt.jobStore.instanceId,
-    pools: gate.candidates.map(({ adapter, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable }) => ({
-      adapter: identifier(adapter), tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable,
+    pools: gate.candidates.map(({ adapter, account, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable }) => ({
+      adapter: identifier(adapter), ...(account && { account: identifier(account) }), tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable,
     })),
     jobs: {
       running: jobs.filter(job => job.state === "running").length,
