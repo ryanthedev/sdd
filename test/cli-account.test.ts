@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAccount, runAuth, type AccountDeps } from "../src/cli/account.ts";
@@ -1040,4 +1040,70 @@ test("--view windows and --view pace judge the customized default profile's mode
   expect(pace.accounts[0].pace.map((p: { window: string }) => p.window)).toContain("weekly-fable");
   const paceText = (await status("status", "claude", "work", "--view", "pace", "--refresh")).out;
   expect(paceText).toContain("weekly-fable");
+});
+
+test("add binds the canonical --dir, never an unresolved symlink, for plain add and --login", async () => {
+  const { dir, config } = fixture();
+  const real = join(dir, "real-home");
+  mkdirSync(real);
+  const realLogin = join(dir, "real-login");
+  mkdirSync(realLogin);
+  symlinkSync(real, join(dir, "link"));
+  symlinkSync(realLogin, join(dir, "link-login"));
+  const homes: (string | undefined)[] = [];
+  const add = runner(dir, {
+    run: async (_cmd, env) => {
+      homes.push(env.CODEX_HOME);
+      return { code: 0, text: "Logged in using ChatGPT" };
+    },
+  });
+  expect((await add("add", "codex", "plain", "--dir", join(dir, "link"))).code).toBe(0);
+  expect((await add("add", "codex", "auth", "--dir", join(dir, "link-login"), "--login")).code).toBe(0);
+  const accounts = config().accounts.codex!;
+  const canon = (p: string) => realpathSync(p);
+  expect(accounts.plain).toMatchObject({ kind: "codex_home", dir: canon(real) });
+  expect(accounts.auth).toMatchObject({ kind: "codex_home", dir: canon(realLogin) });
+  // auth() ran against the same canonical directory accounts.json now binds.
+  expect(homes.length).toBeGreaterThan(0);
+  for (const h of homes) expect(h).toBe(canon(realLogin));
+});
+
+test("status judges the default profile's adapter model even when that target pins another account", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  await run("add", "claude", "b");
+  writeFileSync(join(dir, "router.json"), JSON.stringify({
+    profiles: { default: { targets: [{ adapter: "claude", account: "a", model: "claude-fable-5-2" }] } },
+  }));
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [
+      { name: "weekly", usedPercent: 20, resetsAt: null, windowMinutes: 10080 },
+      { name: "weekly-fable", usedPercent: 90, resetsAt: null, windowMinutes: 10080 },
+    ]),
+  });
+  const windows = (await status("status", "claude", "b", "--view", "windows", "--refresh")).out;
+  expect(windows).toMatch(/\* weekly-fable {2}used 90% \/ stop/);
+  const own = JSON.parse((await status("status", "claude", "b", "--json", "--refresh")).out).accounts[0];
+  expect(own.model).toBe("claude-fable-5-2");
+  expect(own.healthy).toBe(false);
+});
+
+test("pace: one pre-window anchor plus one in-window sample is insufficient history", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sample = (hoursAgo: number, pct: number) =>
+    JSON.stringify({ t: nowSec - hoursAgo * 3600, adapter: "claude@a", windows: { weekly: { pct, resetsAt: null } } });
+  writeFileSync(join(dir, "samples.jsonl"), [sample(30, 10), sample(1, 40)].join("\n") + "\n");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => snapshotOf("claude", [{ name: "weekly", usedPercent: 40, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const res = JSON.parse((await status("status", "claude", "a", "--view", "pace", "--json", "--refresh")).out);
+  expect(res.accounts[0].pace[0]).toMatchObject({ window: "weekly", samples: 1, rise24hPct: null, note: "insufficient history" });
+  // A second in-window sample makes it a measurement again.
+  writeFileSync(join(dir, "samples.jsonl"), [sample(30, 10), sample(5, 25), sample(1, 40)].join("\n") + "\n");
+  const measured = JSON.parse((await status("status", "claude", "a", "--view", "pace", "--json", "--refresh")).out);
+  expect(measured.accounts[0].pace[0].rise24hPct).toBeGreaterThan(0);
 });

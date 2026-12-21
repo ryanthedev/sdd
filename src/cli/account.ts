@@ -514,9 +514,9 @@ async function evaluateStatus(
     const obs = observations[i]!;
     // Same model/kind the gate binds: an explicit --model, else the default
     // profile's target for this adapter (a customized default counts too).
-    const target = defaultProfile?.targets.find(
-      (t) => t.adapter === pool.adapter && (t.account === undefined || t.account === pool.account),
-    );
+    // Matches evaluateGate: the first default-profile target for this adapter,
+    // whatever account it pins, decides the judged model/kind.
+    const target = defaultProfile?.targets.find((t) => t.adapter === pool.adapter);
     const model = opts.model ?? target?.model;
     const kind = target?.kind ?? defaultProfile?.kind;
     evaluated.set(pool, {
@@ -648,10 +648,14 @@ function paceFor(r: StatusRow, report: StatusReport): PaceWindow[] {
   return judgedWindows(r.adapter, snap, report.config, r.effectiveModel).map(({ window: w }) => {
     // Segment at the last weekly reset FIRST (the gate's own series), so a
     // pre-reset sample never pairs with a post-reset one into a fake 0% rise.
-    const used = windowSeries(report.samples, key, w.name, nowSec, windowSeconds).points.map((p) => p.t);
+    // Only samples strictly inside the rolling window count toward sufficiency:
+    // the gate's edge-straddling anchor alone (one old sample) is not history.
+    const used = windowSeries(report.samples, key, w.name, nowSec, windowSeconds).points
+      .map((p) => p.t)
+      .filter((t) => t > start && t <= nowSec);
     // Two samples at one timestamp measure nothing: require distinct times.
     const distinct = new Set(used).size >= 2;
-    const coverageHours = distinct ? Math.round(((used[used.length - 1]! - Math.max(used[0]!, start)) / 3600) * 10) / 10 : 0;
+    const coverageHours = distinct ? Math.round(((used[used.length - 1]! - used[0]!) / 3600) * 10) / 10 : 0;
     if (!distinct) {
       return { window: w.name, samples: used.length, coverageHours, rise24hPct: null, note: "insufficient history" };
     }
@@ -1133,6 +1137,10 @@ async function addAccount(a: {
       }
       assertUnusedPath(loadAccounts(path), canonical);
     }
+    // Bind the canonical path, never an unresolved symlink: auth() and
+    // accounts.json then both see the same directory the locks cover.
+    const canonicalDir = a.dir !== undefined && canonical !== undefined ? canonical : a.dir;
+    const canonicalFile = a.file !== undefined && canonical !== undefined ? canonical : a.file;
     const register = (registered: AccountEntry) =>
       updateAccounts(path, (config) => {
         if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
@@ -1148,7 +1156,7 @@ async function addAccount(a: {
         const entries = config.accounts[adapter]!;
         if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
         if (canonical !== undefined) assertUnusedPath(config, canonical);
-        const created = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+        const created = createEntry(path, adapter, name, a.ambient, canonicalDir, canonicalFile);
         applyMetadata(created, change);
         entries[name] = created;
         entry = created;
@@ -1157,7 +1165,7 @@ async function addAccount(a: {
     } else {
       // A managed home this add creates is removed again if the login fails.
       const fresh = a.dir === undefined && !lstatSync(managed, { throwIfNoEntry: false });
-      const created = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+      const created = createEntry(path, adapter, name, a.ambient, canonicalDir, canonicalFile);
       applyMetadata(created, change);
       const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: created } } }, adapter, name);
       // Affirmative authentication only: the login must report success AND an
