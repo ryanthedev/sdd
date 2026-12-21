@@ -1,5 +1,5 @@
 /**
- * MCP server construction. Builds an McpServer, registers the sixteen tools
+ * MCP server construction. Builds an McpServer, registers the seventeen tools
  * (dispatch/ensemble/status/result/wait/cancel/list_adapters/list_jobs/list_models/check_adapter/usage/gate/
  * preflight, the daemon-backed session/workflow, and the in-process decide) over one shared Runtime
  * (JobStore + adapters dir), and connects the stdio transport. Imported
@@ -13,12 +13,14 @@ import { readVersion } from "./lib/version.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { z } from "zod";
+import { defaultAccountsConfigPath } from "./lib/accounts.ts";
 import { defaultCooldownPath } from "./lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "./lib/credit-policy.ts";
 import { defaultJobHistoryPath } from "./lib/job-history.ts";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
 import { defaultPidRegistryPath } from "./lib/pid-registry.ts";
+import { createAccountsTool } from "./tools/accounts.ts";
 import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
 import { createDecideTool } from "./tools/decide.ts";
@@ -72,7 +74,7 @@ function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): Regist
   };
 }
 
-/** Build the sixteen registration records over one shared Runtime. */
+/** Build the seventeen registration records over one shared Runtime. */
 function buildTools(rt: Runtime): RegisteredTool[] {
   return [
     defineTool(createDispatchTool(rt)),
@@ -91,11 +93,12 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createSessionTool(rt)),
     defineTool(createWorkflowTool(rt)),
     defineTool(createDecideTool(rt)),
+    defineTool(createAccountsTool(rt)),
   ];
 }
 
 /**
- * Build the server, register the sixteen tools over a fresh Runtime, connect
+ * Build the server, register the seventeen tools over a fresh Runtime, connect
  * stdio, and install clean-shutdown handlers. Resolves once the transport is
  * connected.
  */
@@ -105,6 +108,7 @@ export async function startServer(): Promise<void> {
 
   const cooldownPath = defaultCooldownPath();
   const runtime = createRuntime({
+    accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,

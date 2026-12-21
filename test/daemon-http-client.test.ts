@@ -30,6 +30,8 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   await client.overview();
   await client.plugins();
   await client.adapters();
+  await client.accounts();
+  await client.useAccount(id, "work");
   await client.profiles();
   await client.gate({ cachedOnly: true });
   await client.decide({ requestPath: "input" });
@@ -45,9 +47,9 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   await client.workflowStart(id, { steps: [{ kind: "sleep", key: "s", ms: 2 }] });
   await client.workflowStatus(id);
   await client.workflowSignal(id, "go", false);
-  expect(signals.size).toBe(19);
+  expect(signals.size).toBe(21);
   expect(calls).toEqual([
-    ["GET", "health"], ["GET", "overview"], ["GET", "plugins"], ["GET", "adapters"], ["GET", "profiles"],
+    ["GET", "health"], ["GET", "overview"], ["GET", "plugins"], ["GET", "adapters"], ["GET", "accounts"], ["POST", "accounts/" + key + "/use", { account: "work" }], ["GET", "profiles"],
     ["POST", "gate", { cachedOnly: true }], ["POST", "decide", { requestPath: "input" }],
     ["POST", "dispatch", { ...prompt, adapter: "plain", callerDepth: 0, idempotencyKey: "retry" }], ["GET", "jobs"], ["GET", "jobs/" + key],
     ["POST", "jobs/" + key + "/wait", { timeoutMs: 200 }], ["POST", "jobs/" + key + "/cancel", {}],

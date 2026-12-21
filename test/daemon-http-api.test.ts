@@ -307,6 +307,8 @@ describe("GET /v1/health", () => {
       "GET /v1/overview",
       "GET /v1/plugins",
       "GET /v1/adapters",
+      "GET /v1/accounts",
+      "POST /v1/accounts/:adapter/use",
       "GET /v1/profiles",
       "POST /v1/gate",
       "POST /v1/decide",
@@ -319,6 +321,7 @@ describe("GET /v1/health", () => {
       "POST /v1/jobs/:id/cancel",
       "POST /v1/ensemble",
       "POST /v1/sessions/:id/turn",
+      "POST /v1/sessions/:id/turns",
       "GET /v1/sessions/:id",
       "DELETE /v1/sessions/:id",
       "POST /v1/workflows/:id/start",
@@ -1359,4 +1362,21 @@ test("dispatch cap and settled replay metadata cross the job API but stay out of
   for (const secret of [path, args.prompt, "artifactDigests", artifactDigests[path]!, "sha256:"]) {
     expect(events).not.toContain(secret);
   }
+});
+
+test("accounts routes expose only metadata and validate switches", async () => {
+  const env = newEnv();
+  env.rt.accountsConfigPath = join(freshDir("accounts-"),"accounts.json");
+  writeFileSync(env.rt.accountsConfigPath, JSON.stringify({version:1,active:{},accounts:{plain:{work:{kind:"env_file",envFile:"/SECRET"}}}}));
+  const h = api(env);
+  const list = await call(h,get("/v1/accounts"));
+  expect(list.body.accounts).toEqual({plain:{work:{kind:"env_file"}}});
+  expect(JSON.stringify(list.body)).not.toContain("SECRET");
+  expect((await call(h,post("/v1/accounts/plain/use",{account:"missing"}))).status).toBe(400);
+  const used = await call(h,post("/v1/accounts/plain/use",{account:"work"}));
+  expect(used.body.active).toEqual({plain:"work"});
+  expect(JSON.stringify(used.body)).not.toContain("SECRET");
+  const calls = newDaemonCalls();
+  await call(api(env,{daemon:fakeDaemon(calls)}),post("/v1/sessions/s/turns",{prompt:"hi",account:"work"}));
+  expect(calls.turns[0]?.req.account).toBe("work");
 });

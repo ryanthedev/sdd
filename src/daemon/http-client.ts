@@ -4,7 +4,7 @@ import type { GateDecision } from "../lib/credit-policy.ts";
 import type { SpendPreview } from "../lib/spend-guard.ts";
 import type { WaitResult } from "../lib/jobs.ts";
 import type {
-  AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
+  AccountsResponse, AdaptersResponse, DecideRequest, DispatchRequest, EnsembleRequest, GateRequest, HealthResponse,
   HttpMethod, JobReport, JobWaitRequest, JobsWaitRequest, OverviewResponse, PluginsResponse, ProfilesResponse, SessionStateResponse, SessionTurnHttpRequest,
   SessionTurnResponse, WorkflowStartRequest, WorkflowStartResponse, WorkflowStatusResponse,
 } from "./http-api.ts";
@@ -100,6 +100,8 @@ export interface SddHttpClient {
   overview(opts?: RequestOptions): Promise<OverviewResponse>;
   plugins(opts?: RequestOptions): Promise<PluginsResponse>;
   health(opts?: RequestOptions): Promise<HealthResponse>;
+  accounts(): Promise<AccountsResponse>;
+  useAccount(adapter: string, account: string): Promise<AccountsResponse>;
   adapters(): Promise<AdaptersResponse>;
   profiles(): Promise<ProfilesResponse>;
   gate(req: GateRequest): Promise<GateResponse>;
@@ -204,6 +206,8 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     overview: opts => request("GET", "overview", undefined, opts),
     plugins: opts => request("GET", "plugins", undefined, opts),
     health: opts => request("GET", "health", undefined, opts),
+    accounts: () => request("GET", "accounts"),
+    useAccount: async (adapter, account) => request("POST", `accounts/${segment(adapter)}/use`, { account }),
     adapters: () => request("GET", "adapters"),
     profiles: () => request("GET", "profiles"),
     gate: req => request("POST", "gate", req),

@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 16 MCP tools, 11 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
+Detailed reference for `sdd`'s 17 MCP tools, 11 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
 
 ## Why not a shell one-liner?
 
@@ -57,10 +57,27 @@ Three moves drive the async loop, and the first one never blocks:
 
 Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposable git worktree, runs the adapter there, captures committed, uncommitted, untracked, and binary changes (`git diff --binary`) into a `.patch` artifact, and cleans up. If patch capture fails, the worktree stays on disk so work isn't lost. Without `isolation: "worktree"`, writable dispatches in the same `cwd` run in parallel with no server-side lock. Pass `readOnly: true` for reviews (enforced natively on `claude`, `codex`, `agy`, `grok`, and `mistral`; agy readOnly reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff), and serialize overlapping writers yourself.
 
-### The 16 MCP tools
+### Named accounts
+
+```sh
+sdd account add claude work --activate
+sdd account login claude work
+sdd account status claude work --refresh --json
+sdd account list [adapter] [--json]
+sdd account use <adapter> <name> [--json]
+sdd account env <adapter> [name]
+sdd account remove <adapter> <name> [--purge] [--json]
+```
+
+`add <adapter> <name>` accepts one of `--dir <path>`, `--env-file <path>` or `--ambient`, plus `--label <text>`, `--priority <n>`, `--explicit-only`, `--activate` and `--json`. By default Claude, Codex and AGY get private 0700 homes under `$XDG_CONFIG_HOME/sdd/accounts` (normally `~/.config/sdd/accounts`). Other providers get a starter 0600 `.env`. Run `login <adapter> <name>` locally for interactive login or file instructions. `env` prints shell exports for directory accounts and refuses credential files. Removal keeps data unless you request `--purge`, which only deletes verified managed paths.
+
+`status [adapter] [name] [--refresh] [--json]` checks authentication and available quota. Use `--account <name>` on gate, route, usage (with adapter) and session turn. HTTP dispatch, ensemble, gate, decide and session turns accept an optional `account` field. Switching the shared default via `use` updates the running daemon when healthy or the local accounts.json otherwise.
+
+### The 17 MCP tools
 
 | Tool | What it does |
 |---|---|
+| `accounts` | List metadata with `action: "list"` and optional `adapter`, or switch defaults with `action: "use"`, `adapter` and `account` |
 | `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok declares none): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
@@ -307,6 +324,8 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/health` | `GET` | `{ok, apiVersion: "v1", instanceId, version, services, endpoints}` |
 | `/v1/overview` | `GET` | `{ok, version, instanceId, pools, jobs, spend, plugins, profiles}` uses cached pool data and includes up to ten recent jobs with metadata only. Excludes prompts, results and logs. |
 | `/v1/plugins` | `GET` | `{ok, dirs, plugins, skipped}` inspects configured directories using normal plugin trust checks and loads adapter modules. Includes bundle names, numeric versions (otherwise null), profiles, billing tiers and adapter capabilities. Skipped entries contain only the directory. Omits environment settings, preflight commands and raw errors. |
+| `/v1/accounts` | `GET` | Account names, kinds, active selections and schema version only |
+| `/v1/accounts/:adapter/use` | `POST` | Send `{"account":"work"}` to change the default and clear cached limits |
 | `/v1/adapters` | `GET` | `list_adapters` (kinds, capabilities, `modalities`, `PATH` presence) |
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
 | `/v1/gate` | `POST` | `gate`, plus optional `cachedOnly` and `commit`. Read-only by default; `commit: true` appends the chosen route to `route-history.jsonl` when the decision allows (unlike the MCP `gate` tool, which never commits) |
@@ -319,6 +338,7 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/jobs/:id/wait` | `POST` | `wait` (`timeoutMs`, max `600000`) |
 | `/v1/jobs/:id/cancel` | `POST` | `cancel` |
 | `/v1/ensemble` | `POST` | `ensemble` requires absolute `cwd` |
+| `/v1/sessions/:id/turns` | `POST` | Durable turn with optional `account` |
 | `/v1/sessions/:id/turn` | `POST` | `session` `turn` (always durable) |
 | `/v1/sessions/:id` | `GET`, `DELETE` | `session` `status` / `close` |
 | `/v1/workflows/:id/start` | `POST` | `workflow` `start` (all five step kinds). Local media in a `decide` step requires an absolute step or workflow `cwd`. The step value takes precedence. An absent or relative effective root returns 400 `cwd_required` |
@@ -351,6 +371,7 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 | Method | Route |
 |---|---|
 | `overview()`, `plugins()` | `GET /v1/overview`, `GET /v1/plugins` |
+| `accounts()`, `useAccount(adapter, account)` | `GET /v1/accounts`, `POST /v1/accounts/:adapter/use` |
 | `health()`, `adapters()`, `profiles()` | `GET /v1/health`, `/v1/adapters`, `/v1/profiles` |
 | `gate(req)`, `decide(req)`, `dispatch(req)`, `ensemble(req)` | `POST /v1/gate`, `/v1/decide`, `/v1/dispatch`, `/v1/ensemble` |
 | `eventsUrl(opts?)`, `waitJobs(req)` | `GET /v1/events` (URL only), `POST /v1/jobs/wait` |

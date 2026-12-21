@@ -1,3 +1,4 @@
+import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
 import { governorDir } from "../lib/governor.ts";
@@ -8,6 +9,7 @@ import { createRuntime } from "../tools/runtime.ts";
 export function createCliRuntime() {
   const cooldownPath = defaultCooldownPath();
   return createRuntime({
+    accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,

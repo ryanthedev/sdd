@@ -33,6 +33,8 @@ import { discoverPlugins, inspectPlugins, pluginDefaults } from "../lib/plugins.
 import { isAbsolute } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
+import { accountNameSchema } from "../lib/accounts.ts";
+import { accountMetadata, UnknownAccount, useAccount } from "../tools/accounts.ts";
 import { capabilityReports } from "../tools/list-adapters.ts";
 import type { AdapterModalities, ParamSchema, UsageRecord } from "../types.ts";
 import { loadRouterConfig } from "../lib/credit-policy.ts";
@@ -120,6 +122,7 @@ export interface HttpApiEndpoint {
   path: string;
 }
 
+export type AccountsResponse = { ok: true } & ReturnType<typeof accountMetadata>;
 export type OverviewResponse = SddOverview & { ok: true };
 
 export interface PluginsResponse {
@@ -309,6 +312,7 @@ export const sessionTurnRequestSchema = z
   .object({
     prompt: z.string().min(1),
     adapter: z.string().min(1).optional(),
+    account: accountNameSchema.optional(),
     profile: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
     effort: effortSchema.optional(),
@@ -875,6 +879,28 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
   // ── Route handlers ──
 
+  const accounts: RouteHandler = async ctx => {
+    refuseQuery(ctx);
+    try {
+      return json(200, { ok: true, ...accountMetadata(rt.accountsConfigPath) });
+    } catch {
+      throw new HttpError(500, "accounts_error", "Cannot read account configuration");
+    }
+  };
+
+  const switchAccount: RouteHandler = async ctx => {
+    refuseQuery(ctx);
+    const adapter = parseWith(accountNameSchema, param(ctx, "adapter"));
+    const { account } = parseWith(z.strictObject({ account: accountNameSchema }), await body(ctx));
+    try {
+      useAccount(rt.accountsConfigPath, adapter, account);
+    } catch (error) {
+      if (error instanceof UnknownAccount) throw new HttpError(400, "unknown_account", "Unknown account");
+      throw new HttpError(500, "accounts_error", "Cannot update account configuration");
+    }
+    return accounts(ctx);
+  };
+
   const health: RouteHandler = async (ctx) => {
     refuseQuery(ctx);
     version ??= readVersion();
@@ -1125,6 +1151,8 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/overview", { GET: overview }),
     compileRoute("/v1/plugins", { GET: plugins }),
     compileRoute("/v1/adapters", { GET: adapters }),
+    compileRoute("/v1/accounts", { GET: accounts }),
+    compileRoute("/v1/accounts/:adapter/use", { POST: switchAccount }),
     compileRoute("/v1/profiles", { GET: profiles }),
     compileRoute("/v1/gate", { POST: gate }),
     compileRoute("/v1/decide", { POST: decide }),
@@ -1137,6 +1165,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/jobs/:id/cancel", { POST: jobCancel }),
     compileRoute("/v1/ensemble", { POST: ensemble }),
     compileRoute("/v1/sessions/:id/turn", { POST: sessionTurn }),
+    compileRoute("/v1/sessions/:id/turns", { POST: sessionTurn }),
     compileRoute("/v1/sessions/:id", { GET: sessionGet, DELETE: sessionDelete }),
     compileRoute("/v1/workflows/:id/start", { POST: workflowStart }),
     compileRoute("/v1/workflows/:id", { GET: workflowGet }),

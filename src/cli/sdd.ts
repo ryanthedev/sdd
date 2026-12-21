@@ -5,13 +5,13 @@
  * Usage:
  *   sdd list-adapters
  *   sdd list-models [adapter]
- *   sdd usage [adapter] [--refresh] [--json]
+ *   sdd usage [adapter] [--account <name>] [--refresh] [--json]
  *   sdd profiles [--json]
- *   sdd gate [adapter] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
- *   sdd route [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
+ *   sdd gate [adapter] [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
+ *   sdd route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
  *   sdd daemon start|stop|status|install|uninstall [--json]
- *   sdd session turn <sessionId> <prompt> [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+ *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
  *   sdd session status <sessionId> [--json]
  *   sdd session close <sessionId> [--json]
  *   sdd workflow status <runId> [--json]
@@ -63,6 +63,8 @@ import {
   type RoutingMode,
   targetKey,
 } from "../lib/task-profiles.ts";
+import { parseArgs } from "node:util";
+import { runAccount } from "./account.ts";
 import { formatGateDecision, runGate } from "../tools/gate.ts";
 import { createListAdaptersTool } from "../tools/list-adapters.ts";
 import { createListModelsTool } from "../tools/list-models.ts";
@@ -82,17 +84,18 @@ Commands:
                                Run a metered decision batch
   list-adapters                List discovered adapters and PATH presence
   list-models [adapter]        Show live/static model catalogs
-  usage [adapter] [--refresh] [--json]
+  account list|add|login|use|status|remove|env [adapter] [name] [options]
+  usage [adapter] [--account <name>] [--refresh] [--json]
                                Show Claude/Codex account quota, active cooldowns, and spend ledger
   profiles [--json]            Show built-in and router.json merged task profiles with weights and shares
-  gate [adapter] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
+  gate [adapter] [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
                                Check pacing/quota gate and shift recommendation
-  route [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
+  route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
                                Pick the healthiest prepaid adapter/target for a task profile
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
   daemon start|stop|status|install|uninstall [--json]
                                Manage the Restate-backed sdd daemon and LaunchAgents (Admin UI: http://127.0.0.1:9070)
-  session turn <sessionId> <prompt> [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+  session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
                                Show durable session state from the running sdd daemon
@@ -147,6 +150,7 @@ interface ProfilesOutput {
 }
 
 interface ParsedGateRouteArgs {
+  account?: string;
   adapter?: string;
   profile?: string;
   task?: TaskKind;
@@ -337,6 +341,7 @@ function parseGateRouteArgs(cmd: "gate" | "route", args: readonly string[]): Par
     }
 
     if (
+      flag === "--account" ||
       flag === "--profile" ||
       flag === "--task" ||
       flag === "--exclude" ||
@@ -349,7 +354,9 @@ function parseGateRouteArgs(cmd: "gate" | "route", args: readonly string[]): Par
       const { val, nextIdx } = taken.value;
       i = nextIdx;
 
-      if (flag === "--profile") {
+      if (flag === "--account") {
+        out.account = val;
+      } else if (flag === "--profile") {
         out.profile = val;
       } else if (flag === "--task") {
         if (!VALID_TASKS.has(val as TaskKind)) {
@@ -464,6 +471,7 @@ function parseDaemonArgs(args: readonly string[]): ParseResult<ParsedDaemonArgs>
 }
 
 interface ParsedSessionTurnArgs {
+  account?: string;
   sessionId: string;
   prompt: string;
   adapter?: SessionAdapter;
@@ -479,6 +487,7 @@ interface ParsedSessionTurnArgs {
 
 function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessionTurnArgs> {
   const positionals: string[] = [];
+  let account: string | undefined;
   let adapter: SessionAdapter | undefined;
   let profile: string | undefined;
   let cwd: string | undefined;
@@ -536,6 +545,7 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
 
     if (
       flag === "--adapter" ||
+      flag === "--account" ||
       flag === "--profile" ||
       flag === "--cwd" ||
       flag === "--model" ||
@@ -552,6 +562,8 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
           return { ok: false, error: `invalid --adapter "${val}" (expected ${SESSION_ADAPTERS.join("|")})` };
         }
         adapter = val;
+      } else if (flag === "--account") {
+        account = val;
       } else if (flag === "--profile") {
         profile = val;
       } else if (flag === "--cwd") {
@@ -595,6 +607,7 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
     value: {
       sessionId,
       prompt,
+      ...(account !== undefined ? { account } : {}),
       ...(adapter !== undefined ? { adapter } : {}),
       ...(profile !== undefined ? { profile } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
@@ -919,6 +932,7 @@ async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps
     const v = parsed.value;
     const req: SessionTurnRequest = {
       prompt: v.prompt,
+      ...(v.account !== undefined ? { account: v.account } : {}),
       ...(v.adapter !== undefined ? { adapter: v.adapter } : {}),
       ...(v.profile !== undefined ? { profile: v.profile } : {}),
       ...(v.cwd !== undefined ? { cwd: resolve(v.cwd) } : {}),
@@ -1054,6 +1068,7 @@ export async function runCliCommand(
 
   if (cmd === "decide") return runDecide(rest, io);
 
+  if (cmd === "account") return runAccount(rest, io);
   if (cmd === "status") return runStatus(rest, io);
   if (cmd === "plugin") return runPlugin(rest, io);
   if (cmd === "wait") return runWait(rest, io, opts.wait);
@@ -1119,10 +1134,16 @@ export async function runCliCommand(
     }
 
     if (cmd === "usage") {
-      const adapter = rest.find((a) => !a.startsWith("-"));
-      const refresh = rest.includes("--refresh");
-      const json = rest.includes("--json");
-      const res = await createUsageTool(rt).handler({ adapter, refresh });
+      const parsed = parseArgs({ args: rest, allowPositionals: true, options: {
+        account: { type: "string" }, refresh: { type: "boolean" }, json: { type: "boolean" },
+      } });
+      const { account, refresh, json } = parsed.values;
+      const [adapter] = parsed.positionals;
+      if (parsed.positionals.length > 1 || account === "") {
+        io.stderr("Expected usage [adapter] [--account <name>] [--refresh] [--json]\n");
+        return 2;
+      }
+      const res = await createUsageTool(rt).handler({ adapter, account, refresh });
       if (json && res.structuredContent) {
         io.stdout(`${JSON.stringify(res.structuredContent, null, 2)}\n`);
       } else {
@@ -1140,6 +1161,7 @@ export async function runCliCommand(
       const gateOpts = parsed.value;
       const decision = await runGate(rt, {
         adapter: gateOpts.adapter,
+        account: gateOpts.account,
         profile: gateOpts.profile,
         task: gateOpts.task ?? "default",
         exclude: gateOpts.exclude,

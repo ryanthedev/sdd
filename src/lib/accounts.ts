@@ -9,7 +9,7 @@ import { z } from "zod";
 
 export const accountNameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const localPath = z.string().refine(value => isAbsolute(value) && !value.includes("\0"));
-const routing = { explicitOnly: z.boolean().optional(), priority: z.number().optional() };
+const routing = { label: z.string().optional(), explicitOnly: z.boolean().optional(), priority: z.number().optional() };
 const entrySchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...routing, kind: z.literal("ambient") }),
   z.strictObject({ ...routing, kind: z.enum(["claude_config_dir", "codex_home", "agy_home"]), dir: localPath }),
