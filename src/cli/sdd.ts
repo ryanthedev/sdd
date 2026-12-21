@@ -5,6 +5,9 @@
  * Usage:
  *   sdd list-adapters
  *   sdd list-models [adapter]
+ *   sdd account add <adapter> <name> [--login] [--plan <tier>] [--capacity <n|win=n>] [--reserve <pct>] ...
+ *   sdd account set <adapter> <name> [--plan <tier|auto>] [--capacity <n|win=n|auto>] [--reserve <pct|auto>] [--priority <n|auto>] [--explicit-only <true|false>] [--label <text>] [--json]
+ *   sdd account status [adapter] [name] [--view concise|capacity|windows|pace|routing] [--profile <p>] [--model <m>] [--refresh] [--json]
  *   sdd usage [adapter] [--account <name>] [--refresh] [--json]
  *   sdd profiles [--json]
  *   sdd gate [adapter] [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
@@ -84,7 +87,13 @@ Commands:
                                Run a metered decision batch
   list-adapters                List discovered adapters and PATH presence
   list-models [adapter]        Show live/static model catalogs
-  account list|add|login|use|status|remove|env [adapter] [name] [options]
+  account list|add|set|login|use|status|remove|env [adapter] [name] [options]
+  account add <adapter> <name> [--login] [--activate] [--ambient|--dir <d>|--env-file <f>] [--plan <tier>] [--capacity <n|win=n>] [--reserve <pct>] [--priority <n>] [--explicit-only] [--label <text>] [--json]
+                               Register an account; --login runs isolated auth first and activates only on success
+  account set <adapter> <name> [--plan <tier|auto>] [--capacity <n|win=n|auto>] [--reserve <pct|auto>] [--priority <n|auto>] [--explicit-only <true|false>] [--label <text>] [--json]
+                               Update routing metadata atomically (never credentials or dirs)
+  account status [adapter] [name] [--view concise|capacity|windows|pace|routing] [--profile <p>] [--model <m>] [--refresh] [--json]
+                               Evaluate accounts with the gate evaluator; --view routing is a dry-run rank explanation
   usage [adapter] [--account <name>] [--refresh] [--json]
                                Show Claude/Codex account quota, active cooldowns, and spend ledger
   profiles [--json]            Show built-in and router.json merged task profiles with weights and shares

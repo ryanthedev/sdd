@@ -60,9 +60,10 @@ Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposab
 ### Named accounts
 
 ```sh
-sdd account add claude work --activate
+sdd account add claude work --login --activate [--plan max_20x] [--capacity 5h=20] [--reserve 10]
 sdd account login claude work
-sdd account status claude work --refresh --json
+sdd account set claude work [--plan <tier|auto>] [--capacity <n|win=n|auto>] [--reserve <pct|auto>] [--priority <n|auto>] [--explicit-only <true|false>] [--label <text>] [--json]
+sdd account status [adapter] [name] [--view concise|capacity|windows|pace|routing] [--profile <p>] [--model <m>] [--refresh] [--json]
 sdd account list [adapter] [--json]
 sdd account use <adapter> <name> [--json]
 sdd account env <adapter> [name]
@@ -71,13 +72,17 @@ sdd account remove <adapter> <name> [--purge] [--json]
 
 `add <adapter> <name>` accepts one of `--dir <path>`, `--env-file <path>` or `--ambient`, plus `--label <text>`, `--priority <n>`, `--explicit-only`, `--activate` and `--json`. By default Claude, Codex and AGY get private 0700 homes under `$XDG_CONFIG_HOME/sdd/accounts` (normally `~/.config/sdd/accounts`). Other providers get a starter 0600 `.env`. Run `login <adapter> <name>` locally for interactive login or file instructions. `env` prints shell exports for directory accounts and refuses credential files. Removal keeps data unless you request `--purge`, which only deletes verified managed paths.
 
-`status [adapter] [name] [--refresh] [--json]` checks authentication and available quota. Use `--account <name>` on gate, route, usage (with adapter) and session turn. HTTP dispatch, ensemble, gate, decide and session turns accept an optional `account` field. Switching the shared default via `use` updates the running daemon when healthy or the local accounts.json otherwise.
+`add --login` runs the isolated interactive login before taking the accounts.json lock, then registers the account atomically; it activates (`--activate`) only when login succeeds, and a failed login leaves the account registered but inactive (exit 1). Claude's plan tier is auto-detected from `claude auth status` JSON (`planTier`) after `add --login` or `login` when none is set. Without `--login`, a non-ambient `add` prints a `Next: sdd account login <adapter> <name>` hint. `add` also takes `--plan`, `--capacity` (`<n>` or `<window>=<n>[,...]`) and `--reserve <pct>`.
+
+`set <adapter> <name>` updates routing metadata only (`planTier`, `capacity`, `reservePct`, `priority`, `explicitOnly`, `label`) under the accounts.json lock; `auto` (or an empty `--label`) clears a field. It never touches `kind`, `dir` or `envFile`.
+
+`status [adapter] [name] [--refresh] [--json]` checks authentication and evaluates quota with the same probe, observation builder and evaluator as `gate`, so the two never disagree on multi-window harnesses (agy, Claude Fable). `--view` picks the output: `concise` (default: status, headroom, tier, usable units, reset ETA), `capacity` (every constraint's capacity/remaining/usable plus capacity-weighted pool totals), `windows` (raw windows, `*` marks the ones the gate judges for `--model`), `pace` (rolling-window rise per judged window; fewer than two samples prints `insufficient history`, never `0`), `routing` (a dry-run `gate` rank explanation honoring `--profile`/`--model`; never commits route history). Use `--account <name>` on gate, route, usage (with adapter) and session turn. HTTP dispatch, ensemble, gate, decide and session turns accept an optional `account` field. Switching the shared default via `use` updates the running daemon when healthy or the local accounts.json otherwise.
 
 ### The 17 MCP tools
 
 | Tool | What it does |
 |---|---|
-| `accounts` | List metadata with `action: "list"` and optional `adapter`, or switch defaults with `action: "use"`, `adapter` and `account` |
+| `accounts` | List metadata with `action: "list"` and optional `adapter`, or switch defaults with `action: "use"`, `adapter` and `account`. Each entry is allowlisted to `kind`, `planTier`, `capacity`, `priority`, `explicitOnly`, `reservePct`: never labels, emails, paths or credentials |
 | `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok declares none): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
@@ -322,9 +327,9 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | Route | Method | Does |
 |---|---|---|
 | `/v1/health` | `GET` | `{ok, apiVersion: "v1", instanceId, version, services, endpoints}` |
-| `/v1/overview` | `GET` | `{ok, version, instanceId, pools, jobs, spend, plugins, profiles}` uses cached pool data and includes up to ten recent jobs with metadata only. Excludes prompts, results and logs. |
+| `/v1/overview` | `GET` | `{ok, version, instanceId, pools, poolTotals, jobs, spend, plugins, profiles}` uses cached pool data and includes up to ten recent jobs with metadata only. Each pool adds `planTier`, `capacitySummary` `{unit, total, remaining, usable, source}` and `resetsAt` (epoch ms; unknown is `null`, never `0`); `poolTotals[]` is one deduplicated capacity-weighted rollup per prepaid harness and unit, with `unknownAccounts` and `complete: false` when coverage is incomplete. Excludes prompts, results, logs, emails, labels and paths. |
 | `/v1/plugins` | `GET` | `{ok, dirs, plugins, skipped}` inspects configured directories using normal plugin trust checks and loads adapter modules. Includes bundle names, numeric versions (otherwise null), profiles, billing tiers and adapter capabilities. Skipped entries contain only the directory. Omits environment settings, preflight commands and raw errors. |
-| `/v1/accounts` | `GET` | Account names, kinds, active selections and schema version only |
+| `/v1/accounts` | `GET` | Account names, active selections, schema version and allowlisted entry metadata (`kind`, `planTier`, `capacity`, `priority`, `explicitOnly`, `reservePct`) only: never labels, emails, paths or credentials |
 | `/v1/accounts/:adapter/use` | `POST` | Send `{"account":"work"}` to change the default and clear cached limits |
 | `/v1/adapters` | `GET` | `list_adapters` (kinds, capabilities, `modalities`, `PATH` presence) |
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
@@ -508,7 +513,7 @@ Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, 
 
 ### Status dashboard
 
-`sdd status [--json] [--refresh] [--url <url>]` shows prepaid headroom, running and recent jobs, metered USD spend over 24 hours and this month, active reservations and loaded/skipped plugin counts. Unknown quota and unavailable spend are labeled explicitly.
+`sdd status [--json] [--refresh] [--url <url>]` shows prepaid headroom, running and recent jobs, metered USD spend over 24 hours and this month, active reservations and loaded/skipped plugin counts. For a harness with several prepaid accounts, each row adds the plan tier, usable capacity units and reset ETA, and one `<adapter> pool` line shows the capacity-weighted rollup (flagging unknown accounts as incomplete). Unknown quota and unavailable spend are labeled explicitly.
 
 The CLI checks loopback daemon health and reads `GET /v1/overview`. Use `--url` to override the loopback origin. The default uses cached quota. `--refresh` probes live limits via `POST /v1/gate` before reading the overview. When the connection is refused, the CLI builds a local overview with the same refresh setting. Local jobs belong to a separate store and cannot show live daemon jobs. HTTP errors from a running daemon surface as failures.
 

@@ -1,6 +1,6 @@
 {
   "name": "sdd",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "description": "Subagent-Driven Development — host-agnostic execution & credit-routing plane for AI CLIs (claude, codex, agy, grok, kimi, qwen, mistral), external tool plugins (sdd-plugin.json bundles with paramSchema, spend guards, and dryRun), and metered decision models (gemini-decision-2, gpt-6-luna via decide). Features task profiles, weighted-deficit quota routing, multimodal attachments, git worktree isolation, parallel ensemble reviews, native stateful sessions, Restate durable workflows, loopback /v1/* HTTP API + SSE /v1/events, shared daemon job plane + sdd wait CLI, local video pipeline, fail-closed USD ledger, five helper agents, and a commander skill",
   "author": {
     "name": "r"
