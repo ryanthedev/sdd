@@ -1,9 +1,9 @@
 import { handlers, object, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
-import { settledCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
+import { remainingBudgetUsd, settledHarnessCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
 import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
 import {
   resolveDaemonConfig, type DaemonConfig, type ForkSeed, type HarnessDispatchInput,
-  type RouteRequest, type RouteTarget, type SessionState, type SessionTurn,
+  type RouteDecision, type RouteRequest, type RouteTarget, type SessionState, type SessionTurn,
   type SessionTurnRequest, type SessionTurnResult,
 } from "./types.ts";
 
@@ -26,7 +26,9 @@ function step<T>(ctx: Writer, name: string, action: () => Promise<T>) {
     try {
       return await action();
     } catch (error) {
-      if (error instanceof DaemonExecutorError) throw new TerminalError(error.message);
+      if (error instanceof DaemonExecutorError) {
+        throw new TerminalError(error.message, error.code === "budget_refused" ? { errorCode: 402 } : undefined);
+      }
       throw error;
     }
   });
@@ -66,6 +68,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
 
     const index = state.turns.length + 1;
     let profile = state.profile ?? req.profile;
+    let billingTier: RouteDecision["tier"];
     async function route(request: RouteRequest): Promise<RouteTarget> {
       const decision = await step(ctx, request.exclude ? "route-fallback" : "route", () => exec.route(request));
       const target = decision.target ?? { adapter: decision.recommendedAdapter ?? decision.adapter };
@@ -73,6 +76,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
         throw new TerminalError("No healthy session target: " + decision.reason);
       }
       profile = decision.profile;
+      billingTier = decision.tier;
       return target;
     }
 
@@ -106,14 +110,19 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     let input = dispatchInput(target);
     let costUsd = 0;
     const dispatch = async (name: string) => {
-      const result = await step(ctx, name, () => {
-        if (req.workflowBudget?.remainingUsd === undefined) return exec.executeHarness(input);
-        const remaining = req.workflowBudget.remainingUsd - costUsd;
-        const error = workflowBudgetError(remaining, exec.estimateHarnessCost?.(input));
-        if (error) throw new TerminalError(error, { errorCode: 402 });
-        return exec.executeHarness({ ...input, maxCostUsd: remaining });
+      const result = await step(ctx, name, async () => {
+        const tier = req.workflowBudget ? billingTier ?? exec.sessionBillingTier?.(input.adapter) : undefined;
+        const limit = req.workflowBudget?.remainingUsd;
+        let attempt = input;
+        if (limit !== undefined) {
+          const remaining = remainingBudgetUsd(limit, costUsd);
+          const error = workflowBudgetError(remaining, exec.estimateHarnessCost?.(input));
+          if (error) throw new TerminalError(error, { errorCode: 402 });
+          attempt = { ...input, maxCostUsd: remaining };
+        }
+        return { ...await exec.executeHarness(attempt), billingTier: tier };
       });
-      if (!result.cacheHit) costUsd += settledCostUsd(result.usage);
+      if (req.workflowBudget) costUsd += settledHarnessCostUsd(result);
       return result;
     };
     let output = await dispatch(`turn-${index}`);
@@ -151,7 +160,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       }
     } catch (error) {
       // A rejected retry must still return the earlier attempt's settled spend.
-      if (!(error instanceof TerminalError) || !req.workflowBudget || !costUsd) throw error;
+      if (!(error instanceof TerminalError) || error.code !== 402 || !req.workflowBudget || !costUsd) throw error;
       input = primaryInput;
       handedOffFrom = primaryHandoff;
       output = { ...output, summary: error.message, errorCode: "unknown" };

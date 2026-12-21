@@ -1,6 +1,7 @@
 import type { WorkUnit } from "../adapters/types.ts";
 import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
 import type { DispatchOpts, UsageRecord } from "../types.ts";
+import type { BillingTier } from "./credit-policy.ts";
 import { MAX_JOB_TIMEOUT_MS, type JobStoreOptions } from "./jobs.ts";
 import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD } from "./ledger.ts";
 import { releaseReservation, reservationPath, withReservations } from "./spend-reservations.ts";
@@ -121,12 +122,35 @@ export function guardedStoreOptions(paths: Paths, options: JobStoreOptions = {})
 export function settledCostUsd(usage?: Pick<UsageRecord, "calls" | "costUsd">): number {
   const cost = usage?.costUsd;
   if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) return cost;
-  return (usage?.calls ?? 1) * UNKNOWN_COST_CHARGE_USD;
+  return Math.max(1, usage?.calls ?? 1) * UNKNOWN_COST_CHARGE_USD;
+}
+
+export function requiresMeteredConsent(tier: BillingTier | undefined): boolean {
+  return tier !== "prepaid" && tier !== "local";
+}
+
+export function settledHarnessCostUsd(result:
+  | { status: "unavailable" }
+  | { status: "done" | "failed"; cacheHit?: boolean; usage?: UsageRecord; billingTier?: BillingTier }
+): number {
+  if (result.status === "unavailable" || result.cacheHit) return 0;
+  if (result.usage === undefined && !requiresMeteredConsent(result.billingTier)) return 0;
+  return settledCostUsd(result.usage);
+}
+
+function micros(usd: number): number {
+  return Math.round(usd * 1e6);
+}
+
+export function remainingBudgetUsd(limit: number, spent: number): number {
+  return (micros(limit) - micros(spent)) / 1e6;
 }
 
 export function workflowBudgetError(remaining: number | undefined, estimate = UNKNOWN_COST_CHARGE_USD): string | undefined {
   if (remaining === undefined) return;
-  if (!Number.isFinite(estimate) || estimate < 0 || !Number.isFinite(remaining) || remaining <= 0 || estimate > remaining) {
+  const available = micros(remaining);
+  if (!Number.isFinite(estimate) || estimate < 0 || !Number.isFinite(available) ||
+      available <= 0 || micros(estimate) > available) {
     return `Workflow budget refused: maxTotalCostUsd has $${remaining} remaining, requires $${estimate}`;
   }
 }

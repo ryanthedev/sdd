@@ -177,3 +177,16 @@ test("session handoff refuses a second unknown charge and returns prior spend", 
   expect(result.turn.status).toBe("failed");
   expect(result.turn.summary).toContain("maxTotalCostUsd");
 });
+
+test("workflow sessions skip prepaid charges and propagate non-budget handoff errors", async () => {
+  const { ctx, handlers, exec } = fixture({}, { ...quota, usage: {
+    calls: 1, model: null, items: null, failed: null, ok: null, inputTokens: null,
+    outputTokens: null, costUsd: 0.1, costIsEstimate: true,
+  } });
+  const route = exec.route;
+  exec.route = async () => ({ ...await route({}), tier: "prepaid" });
+  const workflowBudget = { remainingUsd: 1 };
+  expect((await handlers.turn(ctx, { ...first, workflowBudget })).costUsd).toBe(0);
+  await expect(handlers.turn(ctx, { ...first, workflowBudget, onQuota: "fallback" }))
+    .rejects.toThrow("No healthy session target");
+});

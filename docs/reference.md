@@ -405,9 +405,9 @@ A workflow is an ordered list of steps that runs on `RunWorkflow` and survives r
 | `decide` | `questions`, `items`, `provider`, `model`, `maxCostUsd`, `concurrency`, `cwd`, `allowFallback` | Run a typed decision batch and retain the result in `outputs[key].decision` |
 | `wait_signal` | `signalName`, `timeoutMs` | Park (`status: "waiting_signal"`) until a caller sends that signal |
 
-The optional `maxTotalCostUsd` must be a positive finite USD amount. Before each paid dispatch, decision batch or session turn, including retries and fallbacks, the estimate or step `maxCostUsd` must fit the remaining budget. Global `~/.config/sdd/budget.json` checks still apply. A call can settle above its estimate, reducing what remains for later steps.
+The optional `maxTotalCostUsd` must be a positive finite USD amount. Before each paid dispatch, decision batch or session turn, including retries and fallbacks, the estimate or step `maxCostUsd` must fit the remaining budget. A decision without an explicit step cap inherits the remaining workflow budget. Session turns use the selected adapter’s estimate. Global `~/.config/sdd/budget.json` checks still apply. A call can settle above its estimate, reducing what remains for later steps.
 
-Status includes `totalCostUsd`, cumulative settled spend including failed calls, preserved across Restate replay. Each unknown paid call costs $0.25 (`UNKNOWN_COST_CHARGE_USD`) when usage reports null. The workflow reads settled usage without writing another ledger entry.
+Status includes `totalCostUsd`, cumulative settled spend including failed calls, preserved across Restate replay. Each unknown paid call costs $0.25 (`UNKNOWN_COST_CHARGE_USD`) when usage reports null or omits the cost. Uncapped workflows also track spend. The workflow reads settled usage without writing another ledger entry.
 
 Prompts may reference `{{steps.<key>.summary}}` (an earlier step's summary) and `{{signals.<name>}}` (a signal payload). A failed step stops the run unless it sets `continueOnError: true`. `workflow(action:"status", runId)` returns `status` (`pending`, `running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`), `currentStep`, `completedSteps`, `waitingFor`, per-step `outputs`, and `error`. `workflow(action:"signal", runId, signalName, payload)` resolves a waiting step.
 

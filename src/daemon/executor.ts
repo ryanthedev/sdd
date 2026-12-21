@@ -25,7 +25,7 @@ import { DEFAULT_KIND, resolveWorkUnit, type Adapter } from "../adapters/types.t
 import { runDecisionBatch, type DecisionBatchOpts, type DecisionBatchOutcome } from "../decisions/engine.ts";
 import type { DecisionRequest } from "../decisions/types.ts";
 import { activeCooldown, clearCooldown, parseResetDurationMs, recordCooldown } from "../lib/cooldown.ts";
-import { appendQuotaSample, appendRouteSelection } from "../lib/credit-policy.ts";
+import { appendQuotaSample, appendRouteSelection, billingTierOf, loadRouterConfig } from "../lib/credit-policy.ts";
 import { readAdapterLimits } from "../lib/limits.ts";
 import { agyModelPinsEffort, type ProfileTarget, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import { runGate } from "../tools/gate.ts";
@@ -57,8 +57,11 @@ export interface DaemonExecutor {
    * on whether to dispatch; this answers "is the wall still up?" while waiting.
    */
   probeLimits(adapter: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
-  /** Run one harness invocation to a terminal state and return its outcome. */
+  /** Resolve billing for pinned sessions that bypass routing. */
+  sessionBillingTier?(adapter: string): RouteDecision["tier"];
+  /** Estimate a single attempt before submission. */
   estimateHarnessCost?(input: HarnessDispatchInput): number | undefined;
+  /** Run one harness invocation to a terminal state and return its outcome. */
   executeHarness(input: HarnessDispatchInput): Promise<HarnessDispatchOutput>;
   /** Pick a healthy target (read-only: never commits route history). */
   route(req: RouteRequest): Promise<RouteDecision>;
@@ -174,6 +177,13 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       appendQuotaSample(lim.snapshot, rt.quotaSamplesPath);
       return snapshotToPoolState(lim.snapshot, cooldown ? { untilMs: cooldown.untilMs, reason: cooldown.reason } : undefined, probedAtMs);
+    },
+
+    sessionBillingTier(adapter) {
+      const config = loadRouterConfig(rt.routerConfigPath);
+      return billingTierOf(adapter, config, {
+        adapter, binaryPresent: true, apiKeyBilling: adapter === "claude" && Boolean(process.env.ANTHROPIC_API_KEY),
+      });
     },
 
     estimateHarnessCost(input) {

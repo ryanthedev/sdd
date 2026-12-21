@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, constants, copyFileSync, mkdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
-import { settledCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
+import { remainingBudgetUsd, requiresMeteredConsent, settledCostUsd, settledHarnessCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
 import { artifactDigest } from "../lib/jobs.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 import { dispatchMedia, type DispatchMedia } from "../lib/modalities.ts";
@@ -432,10 +432,6 @@ type WorkflowDispatchResult =
   | (HarnessDispatchOutput & { billingTier?: RouteDecision["tier"] })
   | { status: "unavailable"; summary: string };
 
-function requiresMeteredConsent(tier: RouteDecision["tier"]): boolean {
-  return tier !== "prepaid" && tier !== "local";
-}
-
 // Only a definite quota refusal can start a new attempt. Metered jobs without
 // usage accounting may already have submitted work before encountering quota.
 function canRetryQuota(output: WorkflowDispatchResult): boolean {
@@ -846,7 +842,7 @@ function targetFromDecision(decision: RouteDecision, allowMetered = false): Rout
 // ── Step executors ──────────────────────────────────────────────────────────
 
 function remainingUsd(input: RunWorkflowInput, state: RunWorkflowStatus): number | undefined {
-  return input.maxTotalCostUsd === undefined ? undefined : input.maxTotalCostUsd - state.totalCostUsd;
+  return input.maxTotalCostUsd === undefined ? undefined : remainingBudgetUsd(input.maxTotalCostUsd, state.totalCostUsd);
 }
 
 function checkBudget(remaining: number | undefined, estimate?: number): void {
@@ -904,6 +900,8 @@ async function executeHarnessMemoized(
         }
         const remaining = remainingUsd(workflow, state);
         if (remaining !== undefined) {
+          // Even a prepaid route can return billable usage.
+          checkBudget(remaining, 0);
           const estimate = input.maxCostUsd ?? exec.estimateHarnessCost?.(input);
           if (estimate !== undefined || requiresMeteredConsent(decision.tier)) {
             checkBudget(remaining, estimate);
@@ -924,9 +922,7 @@ async function executeHarnessMemoized(
     }
   });
   // Replay reconstructs the running sum from each memoized attempt exactly once.
-  if (result.status !== "unavailable" && !result.cacheHit && (result.usage || requiresMeteredConsent(result.billingTier))) {
-    state.totalCostUsd += settledCostUsd(result.usage);
-  }
+  state.totalCostUsd += settledHarnessCostUsd(result);
   return result;
 }
 
@@ -1109,7 +1105,7 @@ async function executeSessionTurnStep(
   state: RunWorkflowStatus,
 ): Promise<RunWorkflowStepOutput> {
   const workflowRemainingUsd = remainingUsd(input, state);
-  checkBudget(workflowRemainingUsd);
+  checkBudget(workflowRemainingUsd, 0);
   const cwd = step.cwd ?? input.cwd;
   const quotaPolicy = step.onQuota ?? input.onQuota;
   const req: SessionTurnRequest = {
@@ -1254,7 +1250,12 @@ async function executeDecideStep(
         }),
       }));
       const request = parseDecisionRequest({ ...rawReq, items }, { cwd: effectiveCwd });
-      checkBudget(remainingUsd(input, state), request.maxCostUsd);
+      const remaining = remainingUsd(input, state);
+      if (remaining !== undefined) {
+        // Parsing supplies a default cap even when the step omitted it.
+        checkBudget(remaining, step.maxCostUsd ?? 0);
+        request.maxCostUsd = step.maxCostUsd === undefined ? remaining : Math.min(request.maxCostUsd, remaining);
+      }
       const evalOpts: EvaluateDecisionOptions = {
         cwd: effectiveCwd,
         ...(step.allowFallback !== undefined ? { fallback: step.allowFallback } : {}),
