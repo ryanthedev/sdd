@@ -73,6 +73,8 @@ export interface CostEstimate {
  * core type having to know about them.
  */
 export interface DispatchOpts {
+  account?: string;
+  noServer?: boolean;
   maxCostUsd?: number;
   /** Adapter inputs stay nested and cannot override dispatch controls. */
   params?: Record<string, unknown>;
@@ -157,6 +159,7 @@ export interface UsageWindow {
  * a cached snapshot may be up to the cache TTL stale.
  */
 export interface UsageSnapshot {
+  account?: string;
   /** Adapter the snapshot was read for. */
   adapter: string;
   /** Plan tier as the harness names it (e.g. "plus"), or null if unreported. */
@@ -222,6 +225,7 @@ export interface UsageSnapshot {
  * its per-job log. `exitCode` and `result` are populated once the child exits.
  */
 export interface Job {
+  account?: string;
   id: string;
   adapter: string;
   cwd: string;

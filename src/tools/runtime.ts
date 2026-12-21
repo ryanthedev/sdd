@@ -35,6 +35,7 @@ export interface Runtime {
   governorDir?: string;
   /** Cross-process quota cooldown store path. Undefined = in-memory only (tests). */
   cooldownPath?: string;
+  accountsConfigPath?: string;
   /** Rolling quota sample log path for 24h pacing. Undefined = in-memory only (tests). */
   quotaSamplesPath?: string;
   /** Router / credit-policy config path (`~/.config/sdd/router.json`). Undefined = defaults (tests). */
@@ -56,6 +57,7 @@ export interface RuntimeOptions {
   budgetPath?: string;
   governorDir?: string;
   cooldownPath?: string;
+  accountsConfigPath?: string;
   quotaSamplesPath?: string;
   routerConfigPath?: string;
   routeHistoryPath?: string;
@@ -68,9 +70,11 @@ export interface RuntimeOptions {
 }
 
 export function createRuntime(opts: RuntimeOptions = {}): Runtime {
-  const jobStore = new JobStore(guardedStoreOptions(opts, opts.jobStoreOptions));
+  const accountsConfigPath = opts.accountsConfigPath ?? opts.jobStoreOptions?.accountsConfigPath;
+  const jobStore = new JobStore(guardedStoreOptions(opts, { ...opts.jobStoreOptions, accountsConfigPath }));
   return {
     jobStore,
+    accountsConfigPath,
     jobBackend: new LocalJobBackend(jobStore),
     pluginDirs: opts.pluginDirs ?? [],
     adaptersDir: opts.adaptersDir ?? DEFAULT_ADAPTERS_DIR,

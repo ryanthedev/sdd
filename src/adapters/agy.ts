@@ -236,7 +236,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     : ["--sandbox", "--dangerously-skip-permissions"];
   const mediaNote = mediaPaths.length > 0 ? formatMediaNote(mediaPaths) : "";
   const finalPrompt = (readOnly ? AGY_READ_ONLY_NOTICE + prompt : prompt) + mediaNote;
-  return buildAgyArgv([...modeFlags, ...flags, ...session], finalPrompt);
+  return buildAgyArgv([...modeFlags, ...flags, ...session], finalPrompt, opts.noServer);
 }
 
 export function injectContract(prompt: string): string {

@@ -15,6 +15,7 @@ import type { UsageRecord } from "../types.ts";
 import { log } from "./log.ts";
 
 export interface LedgerEntry {
+  account?: string;
   v: 1;
   ts: number;
   jobId: string;
@@ -54,6 +55,7 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
       ts: entry.ts,
       jobId: entry.jobId,
       adapter: entry.adapter,
+      ...(entry.account && { account: entry.account }),
       kind: entry.kind,
       cwd: entry.cwd,
       state: entry.state,
@@ -241,6 +243,7 @@ function coerceEntry(o: unknown): LedgerEntry | null {
     ts: r.ts,
     jobId: typeof r.jobId === "string" ? r.jobId : "",
     adapter: r.adapter,
+    ...(typeof r.account === "string" && { account: r.account }),
     kind: typeof r.kind === "string" ? r.kind : "default",
     cwd: typeof r.cwd === "string" ? r.cwd : "",
     state: r.state === "done" ? "done" : "failed",

@@ -88,7 +88,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   pushAgyOptionalStringFlag(flags, opts, "model", "--model", HARNESS_LABEL);
   pushAgyEffortFlag(flags, opts, HARNESS_LABEL);
   const withPath = appendSavePath(prompt, outPath);
-  return buildAgyArgv(flags, withPath);
+  return buildAgyArgv(flags, withPath, opts.noServer);
 }
 
 export function injectContract(prompt: string): string {

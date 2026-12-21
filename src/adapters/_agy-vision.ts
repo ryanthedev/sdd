@@ -81,7 +81,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   // barricade, see header). buildAgyArgv keeps --print + prompt last.
   const flags = ["--sandbox", "--dangerously-skip-permissions", "--add-dir", addDir, "--model", model];
   pushAgyEffortFlag(flags, opts, name);
-  return buildAgyArgv(flags, withPath);
+  return buildAgyArgv(flags, withPath, opts.noServer);
 }
 
 export function injectContract(prompt: string): string {

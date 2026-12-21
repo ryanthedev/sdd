@@ -65,6 +65,7 @@ export function loadJobHistory(historyPath: string, limit = 200): Job[] {
         out.push({
           id: parsed.id,
           adapter: parsed.adapter,
+          ...(typeof parsed.account === "string" && { account: parsed.account }),
           kind: typeof parsed.kind === "string" ? parsed.kind : "default",
           cwd: parsed.cwd,
           state: parsed.state,

@@ -34,6 +34,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
 import { validateDispatchParams, validateJsonSchema } from "./json-schema.ts";
+import { type AccountEnvironment, type ResolvedAccount, isolationKeys, loadAccounts, readAccountEnvFile, resolveAccount } from "./accounts.ts";
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
@@ -159,9 +160,9 @@ function envKeyMatches(key: string, patterns: readonly string[]): boolean {
 }
 
 /** Probes inherit the same environment policy as adapter jobs. */
-export function probeEnv(allowlist?: readonly string[]): NodeJS.ProcessEnv | undefined {
-  if (!allowlist) return undefined;
-  return buildChildEnv(allowlist, Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1);
+export function probeEnv(allowlist?: readonly string[], options?: AccountEnvironment): NodeJS.ProcessEnv | undefined {
+  if (!allowlist && !options?.envFile && !options?.envOverrides) return undefined;
+  return buildChildEnv(allowlist, Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1, process.env, options);
 }
 
 /** Build child environment: filtered when `allowlist` is declared, else inherited. */
@@ -173,26 +174,32 @@ function readUserDotenv(path: string): Record<string, string> {
     if (!lst.isFile() || lst.isSymbolicLink()) return {};
     if (process.getuid && lst.uid !== process.getuid()) return {};
     if (lst.mode & 0o022) return {};
-    const parsed: Record<string, string> = {};
-    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-      const m = DOTENV_LINE_RE.exec(line);
-      if (!m) continue;
-      const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
-      if (val.length > 0) parsed[m[1]!] = val;
-    }
-    return parsed;
+    return parseDotenv(readFileSync(path, "utf8"));
   } catch {
     return {};
   }
+}
+
+function parseDotenv(raw: string): Record<string, string> {
+  const parsed: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const m = DOTENV_LINE_RE.exec(line);
+    if (!m) continue;
+    const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+    if (val.length > 0) parsed[m[1]!] = val;
+  }
+  return parsed;
 }
 
 export function buildChildEnv(
   allowlist: readonly string[] | undefined,
   nextDepth: number,
   sourceEnv: NodeJS.ProcessEnv = process.env,
-  envFile?: string,
+  options?: string | AccountEnvironment,
 ): NodeJS.ProcessEnv {
-  if (!allowlist) {
+  // A string is the legacy shared dotenv path. Account files always use strict validation.
+  const account = typeof options === "string" ? undefined : options;
+  if (!allowlist && !account?.envOverrides && account?.envFile === undefined) {
     return { ...sourceEnv, SDD_DEPTH: String(nextDepth) };
   }
   const extraRaw = sourceEnv.SDD_EXTRA_ENV ?? "";
@@ -204,20 +211,25 @@ export function buildChildEnv(
   for (const [k, v] of Object.entries(sourceEnv)) {
     if (v === undefined) continue;
     if (
-      envKeyMatches(k, BASE_ENV_PATTERNS) ||
+      !allowlist || envKeyMatches(k, BASE_ENV_PATTERNS) ||
       envKeyMatches(k, allowlist) ||
       (extraPatterns.length > 0 && envKeyMatches(k, extraPatterns))
     ) {
       out[k] = v;
     }
   }
-  if (allowlist.length > 0 || extraPatterns.length > 0) {
+  if (account?.envFile !== undefined) {
+    const entries = parseDotenv(readAccountEnvFile(account.envFile));
+    for (const [k, v] of Object.entries(entries)) {
+      if (envKeyMatches(k, allowlist ?? []) && (account.envFileOverridesAmbient || out[k] === undefined)) out[k] = v;
+    }
+  } else if (allowlist && (allowlist.length > 0 || extraPatterns.length > 0)) {
     const xdg = sourceEnv.XDG_CONFIG_HOME;
     const defaultFile =
       sourceEnv === process.env
         ? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".config"), "sdd", ".env")
         : undefined;
-    const file = envFile ?? defaultFile;
+    const file = typeof options === "string" ? options : defaultFile;
     if (file) {
       for (const [k, v] of Object.entries(readUserDotenv(file))) {
         if (out[k] !== undefined) continue;
@@ -226,6 +238,9 @@ export function buildChildEnv(
         }
       }
     }
+  }
+  for (const [k, v] of Object.entries(account?.envOverrides ?? {})) {
+    if (isolationKeys.has(k) || envKeyMatches(k, allowlist ?? [])) out[k] = v;
   }
   out.SDD_DEPTH = String(nextDepth);
   return out;
@@ -273,6 +288,7 @@ export interface JobStoreOptions {
   historyPath?: string;
   /** Optional path to cross-process quota cooldown persistence file. */
   cooldownPath?: string;
+  accountsConfigPath?: string;
 }
 
 /** Partial view returned by `wait`. `unknown` reports ids that name no tracked job. */
@@ -288,6 +304,7 @@ export interface WaitResult {
  * promise — is machinery the caller never sees.
  */
 interface TrackedJob {
+  poolKey: string;
   job: Job;
   idempotencyKey?: string;
   adapter: WorkUnit;
@@ -366,6 +383,7 @@ export class JobStore {
   readonly #maxDepth: number;
   readonly #pidRegistryPath?: string;
   readonly #historyPath?: string;
+  readonly #accountsConfigPath?: string;
   readonly #cooldownPath?: string;
   readonly #historical = new Map<string, Job>();
   #signalHandlers?: { sigint: () => void; sigterm: () => void };
@@ -392,6 +410,7 @@ export class JobStore {
     this.#maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
     this.#pidRegistryPath = opts.pidRegistryPath;
     this.#historyPath = opts.historyPath;
+    this.#accountsConfigPath = opts.accountsConfigPath;
     this.#cooldownPath = opts.cooldownPath;
     if (this.#pidRegistryPath) reapOrphanedPids(this.#pidRegistryPath);
     if (this.#historyPath) {
@@ -475,6 +494,14 @@ export class JobStore {
     const paramsError = validateDispatchParams(opts.params, adapter.paramSchema);
     if (paramsError) throw new TypeError(`dispatch: ${paramsError}`);
 
+    let account: ResolvedAccount | undefined;
+    if (opts.account !== undefined || this.#accountsConfigPath !== undefined) {
+      const config = loadAccounts(this.#accountsConfigPath);
+      if (opts.account !== undefined || Object.hasOwn(config.active, adapter.name)) {
+        account = resolveAccount(config, adapter.name, opts.account);
+        opts = { ...opts, account: account.account, ...(account.kind === "agy_home" && { noServer: true }) };
+      }
+    }
     const baseCwd = this.#resolveCwd(opts.cwd);
     const key = opts.idempotencyKey;
     let digest: string | undefined;
@@ -511,6 +538,7 @@ export class JobStore {
     const job: Job = {
       id,
       adapter: adapter.name,
+      ...(account && { account: account.account }),
       cwd: effectiveCwd,
       state: "running",
       logPath: join(this.#logDir, `${id}.log`),
@@ -523,7 +551,7 @@ export class JobStore {
       this.#admit?.({ id, adapter, prompt, opts: effectiveOpts });
       admitted = this.#admit !== undefined;
       this.#openLogPath(job.logPath);
-      this.#spawnAndTrack(job, adapter, argv, effectiveOpts, currentDepth + 1, worktree);
+      this.#spawnAndTrack(job, adapter, argv, effectiveOpts, currentDepth + 1, account, worktree);
     } catch (e) {
       if (admitted) {
         job.state = "failed";
@@ -748,6 +776,7 @@ export class JobStore {
     argv: string[],
     opts: DispatchOpts,
     nextDepth: number,
+    account?: ResolvedAccount,
     worktree?: ManagedWorktree,
   ): void {
     const { id, cwd, logPath } = job;
@@ -755,7 +784,7 @@ export class JobStore {
       cwd,
       detached: true, // new process group → cancel/shutdown can kill the whole group
       stdio: ["ignore", "pipe", "pipe"],
-      env: buildChildEnv(adapter.envAllowlist, nextDepth), // filtered when allowlist declared; never written to log
+      env: buildChildEnv(adapter.envAllowlist, nextDepth, process.env, account), // filtered when allowlist declared; never written to log
       shell: false, // explicit: the prompt is data, never interpreted by a shell
     });
 
@@ -826,6 +855,7 @@ export class JobStore {
       resolveDone = res;
     });
     const tracked: TrackedJob = {
+      poolKey: account?.poolKey ?? adapter.name,
       job,
       adapter,
       opts,
@@ -901,7 +931,7 @@ export class JobStore {
           }
         }
         if (job.state === "failed" && (job.result?.errorCode === "quota" || job.result?.errorCode === "rate_limit")) {
-          recordCooldown(job.adapter, job.result.summary, undefined, this.#cooldownPath);
+          recordCooldown(tracked.poolKey, job.result.summary, undefined, this.#cooldownPath);
         }
         job.finishedAt = Date.now();
         const confirmed = this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
@@ -1110,6 +1140,7 @@ export class JobStore {
         ts,
         jobId: job.id,
         adapter: job.adapter,
+        ...(job.account && { account: job.account }),
         kind: job.kind,
         cwd: job.cwd,
         state: job.state === "done" ? "done" : "failed",
