@@ -110,6 +110,7 @@ test("client and createHttpApiHandler round-trip a real job and daemon errors", 
     routerConfigPath: join(dir, "router"), ledgerPath: join(dir, "ledger"),
     quotaSamplesPath: join(dir, "samples"), cooldownPath: join(dir, "cooldown"),
     budgetPath: join(dir, "budget"), routeHistoryPath: join(dir, "history"),
+    accountsConfigPath: join(dir, "accounts.json"),
   });
   try {
     const handler = createHttpApiHandler({ runtime, version: "test" });
@@ -124,6 +125,12 @@ test("client and createHttpApiHandler round-trip a real job and daemon errors", 
     expect(overview.instanceId).toBe(runtime.jobStore.instanceId);
     expect(overview.version).toBe("test");
     expect(overview.jobs.total).toBe(0);
+    // Additive capacity fields reach typed callers.
+    expect(Array.isArray(overview.poolTotals)).toBe(true);
+    for (const pool of overview.pools) expect(pool.capacitySummary).toHaveProperty("source");
+    const accounts = await client.accounts();
+    expect(accounts.ok).toBe(true);
+    expect(accounts).toEqual({ ok: true, version: 1, active: {}, accounts: {} });
     expect(await client.plugins()).toEqual({ ok: true, dirs: [], plugins: [], skipped: [] });
     expect((await client.adapters()).adapters.map(a => a.name)).toEqual(["plain"]);
     expect((await client.profiles()).ok).toBe(true);

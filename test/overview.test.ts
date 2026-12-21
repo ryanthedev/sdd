@@ -144,3 +144,57 @@ test("plugin rejections and probe diagnostics stay out of the overview", async (
   expect(JSON.stringify(out)).not.toContain("secret");
   expect(JSON.stringify(out)).not.toContain(root);
 });
+
+function withAccounts(accounts: Record<string, unknown>, active: Record<string, string>) {
+  const accountsConfigPath = join(root, "accounts.json");
+  writeFileSync(accountsConfigPath, JSON.stringify({ version: 1, active, accounts }));
+  return createRuntime({ adaptersDir: root, ledgerPath: ledger, budgetPath: join(root, "budget"),
+    routerConfigPath: join(root, "router"), accountsConfigPath,
+    quotaSamplesPath: join(root, "samples"), cooldownPath: join(root, "cooldowns"),
+    jobStoreOptions: { logDir: join(root, "logs") } });
+}
+
+test("pools carry metadata-only capacity and poolTotals flag incomplete coverage", async () => {
+  const multi = withAccounts({ codex: {
+    a: { kind: "codex_home", dir: join(root, "secret-home-a"), planTier: "pro", capacity: 10, label: "secret-label", reservePct: 0 },
+    b: { kind: "codex_home", dir: join(root, "secret-home-b"), label: "secret-label-b" },
+  } }, { codex: "a" });
+  try {
+    const out = await buildOverview(multi, { refresh: true });
+    const a = out.pools.find(p => p.account === "a")!;
+    const b = out.pools.find(p => p.account === "b")!;
+    expect(a).toMatchObject({ planTier: "pro", capacitySummary: { unit: expect.any(String), total: 10, source: "configured" } });
+    expect(a.capacitySummary.remaining).toBeCloseTo(8, 5);
+    expect(a.capacitySummary.usable).not.toBeNull();
+    expect(a.resetsAt).toBeNull();
+    // Unknown is null, never 0.
+    expect(b).toMatchObject({ planTier: null, capacitySummary: { unit: null, total: null, remaining: null, usable: null, source: "unknown" }, resetsAt: null });
+    expect(out.poolTotals).toHaveLength(1);
+    expect(out.poolTotals[0]).toMatchObject({ adapter: "codex", accounts: 2, unknownAccounts: 1, complete: false, total: 10 });
+    expect(out.poolTotals[0]!.remaining).toBeCloseTo(8, 5);
+    const text = JSON.stringify(out);
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain(root);
+    expect(text).not.toContain("@");
+  } finally {
+    await multi.jobStore.shutdown();
+  }
+});
+
+test("poolTotals deduplicate accounts that share one pool and reject free-form vendor tiers", async () => {
+  // Two named ambient entries share the legacy ambient pool: one rollup member, not two.
+  const shared = withAccounts({ codex: {
+    x: { kind: "ambient", capacity: 4 },
+    y: { kind: "ambient", capacity: 4 },
+  } }, { codex: "x" });
+  try {
+    const out = await buildOverview(shared, { refresh: true });
+    expect(out.poolTotals).toHaveLength(1);
+    expect(out.poolTotals[0]!.accounts).toBe(1);
+    expect(out.poolTotals[0]!.total).toBe(4);
+    // The adapter reports plan "secret-plan"; an undocumented vendor string never crosses the boundary.
+    for (const pool of out.pools) expect(pool.planTier).toBeNull();
+  } finally {
+    await shared.jobStore.shutdown();
+  }
+});

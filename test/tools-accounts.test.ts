@@ -54,3 +54,34 @@ test("accounts filters, switches, and never echoes private fields or configurati
     rmSync(dir, { recursive: true });
   }
 });
+
+test("accounts exposes allowlisted routing metadata and never labels, paths or credentials", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "accounts-meta-"));
+  try {
+    const path = join(dir, "config");
+    saveAccounts({
+      version: 1,
+      active: { claude: "max" },
+      accounts: {
+        claude: {
+          max: { kind: "claude_config_dir", dir: join(dir, "SECRET-dir"), label: "me@example.org SECRET",
+            planTier: "max_20x", capacity: { weekly: 20, "5h": 4 }, priority: 2, explicitOnly: true, reservePct: 10 },
+          lite: { kind: "ambient", planTier: "pro", capacity: 1 },
+        },
+      },
+    }, path);
+    const res = await createAccountsTool({ accountsConfigPath: path }).handler({ action: "list" });
+    expect(res.structuredContent).toEqual({
+      version: 1,
+      active: { claude: "max" },
+      accounts: { claude: {
+        max: { kind: "claude_config_dir", planTier: "max_20x", capacity: { weekly: 20, "5h": 4 }, priority: 2, explicitOnly: true, reservePct: 10 },
+        lite: { kind: "ambient", planTier: "pro", capacity: 1 },
+      } },
+    });
+    const text = JSON.stringify(res);
+    for (const leak of ["SECRET", "@example.org", dir]) expect(text).not.toContain(leak);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});

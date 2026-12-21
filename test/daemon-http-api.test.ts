@@ -1381,3 +1381,30 @@ test("accounts routes expose only metadata and validate switches", async () => {
   await call(api(env,{daemon:fakeDaemon(calls)}),post("/v1/sessions/s/turns",{prompt:"hi",account:"work"}));
   expect(calls.turns[0]?.req.account).toBe("work");
 });
+
+test("accounts and overview expose additive capacity metadata only", async () => {
+  const env = newEnv();
+  env.rt.accountsConfigPath = join(freshDir("accounts-meta-"), "accounts.json");
+  writeFileSync(env.rt.accountsConfigPath, JSON.stringify({ version: 1, active: { plain: "work" }, accounts: { plain: {
+    work: { kind: "env_file", envFile: "/SECRET/.env", label: "me@example.org", planTier: "pro", capacity: { weekly: 5 },
+      priority: 1, explicitOnly: false, reservePct: 20 },
+  } } }));
+  const h = api(env);
+  const list = await call(h, get("/v1/accounts"));
+  expect(list.status).toBe(200);
+  expect(list.body.accounts).toEqual({ plain: { work: {
+    kind: "env_file", planTier: "pro", capacity: { weekly: 5 }, priority: 1, explicitOnly: false, reservePct: 20,
+  } } });
+  const overview = await call(h, get("/v1/overview"));
+  expect(overview.status).toBe(200);
+  expect(Array.isArray(overview.body.poolTotals)).toBe(true);
+  for (const pool of arr(overview.body.pools)) {
+    expect(pool).toHaveProperty("planTier");
+    expect(pool).toHaveProperty("capacitySummary");
+    expect(pool).toHaveProperty("resetsAt");
+  }
+  for (const body of [list.body, overview.body]) {
+    const text = JSON.stringify(body);
+    for (const leak of ["SECRET", "me@example.org", env.dir]) expect(text).not.toContain(leak);
+  }
+});

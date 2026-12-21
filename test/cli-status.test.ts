@@ -105,3 +105,66 @@ test("refresh populates the daemon overview through the real API routes", async 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const NOW = 1_800_000_000_000;
+const multi: SddOverview = {
+  ...snapshot,
+  pools: [
+    { adapter: "claude", account: "a", tier: "prepaid", healthy: true, tight: false, status: "RUN", headroomPct: 60,
+      planTier: "max_20x", capacitySummary: { unit: "pro-week", total: 20, remaining: 12, usable: 11.5, source: "documented" },
+      resetsAt: NOW + (2 * 60 + 5) * 60_000 },
+    { adapter: "claude", account: "b", tier: "prepaid", healthy: true, tight: false, status: "RUN", headroomPct: null,
+      planTier: null, capacitySummary: { unit: null, total: null, remaining: null, usable: null, source: "unknown" }, resetsAt: null },
+    { adapter: "codex", tier: "prepaid", healthy: true, tight: false, status: "RUN", headroomPct: 50,
+      planTier: "pro", capacitySummary: { unit: "codex-unit", total: 5, remaining: 2, usable: 2, source: "configured" }, resetsAt: null },
+  ],
+  poolTotals: [
+    { adapter: "claude", unit: "pro-week", total: 20, remaining: 12, usable: 11.5, weightedHeadroomPct: 60,
+      accounts: 2, unknownAccounts: 1, complete: false },
+    { adapter: "codex", unit: "codex-unit", total: 5, remaining: 2, usable: 2, weightedHeadroomPct: 40,
+      accounts: 1, unknownAccounts: 0, complete: true },
+  ],
+};
+
+async function render(data: unknown) {
+  let out = "";
+  const code = await runStatus([], {
+    stdout: s => { out += s; },
+    now: () => NOW,
+    fetch: async (url) => url.endsWith("/health") ? Response.json({ ok: true })
+      : Response.json({ ok: true, ...(data as object) }),
+  });
+  return { code, out };
+}
+
+test("multi-account rows show tier, usable units and reset ETA plus one pool rollup line", async () => {
+  const { code, out } = await render(multi);
+  expect(code).toBe(0);
+  const lines = out.split("\n");
+  const a = lines.find(l => l.includes("claude@a"))!;
+  expect(a).toContain("max_20x");
+  expect(a).toContain("11.50 pro-week usable");
+  expect(a).toContain("resets 2h 5m");
+  const b = lines.find(l => l.includes("claude@b"))!;
+  expect(b).toContain("tier ?");
+  expect(b).toContain("capacity unknown");
+  expect(lines.filter(l => l.includes("claude pool"))).toEqual(
+    ["  claude pool  11.50/20.00 pro-week usable, 60% weighted headroom (2 accounts, 1 unknown (incomplete))"]);
+  // A single-account harness keeps its plain row and gets no rollup line.
+  const codex = lines.find(l => l.trimStart().startsWith("codex "))!;
+  expect(codex).not.toContain("usable");
+  expect(out).not.toContain("codex pool");
+});
+
+test("an older daemon without capacity fields still renders", async () => {
+  const legacy = {
+    ...snapshot,
+    poolTotals: undefined,
+    pools: multi.pools.map(({ planTier: _p, capacitySummary: _c, resetsAt: _r, ...rest }) => rest),
+  };
+  const { code, out } = await render(legacy);
+  expect(code).toBe(0);
+  expect(out).toContain("claude@a");
+  expect(out).toContain("capacity unknown");
+  expect(out).not.toContain("claude pool");
+});
