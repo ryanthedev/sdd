@@ -439,6 +439,10 @@ export function snapshotToPoolState(
   cooldown: { untilMs: number; reason: string } | undefined,
   probedAtMs: number,
 ): QuotaPoolState {
+  // Keep gate metadata aligned with windows through JSON serialization.
+  // Omit all-null columns to preserve the legacy identity-less shape.
+  const bucketIds = snapshot.windows.map((w) => w.bucketId ?? null);
+  const slots = snapshot.windows.map((w) => w.slot ?? null);
   const windows: QuotaWindowState[] = snapshot.windows.map((w) => ({
     name: w.name,
     usedPercent: w.usedPercent,
@@ -468,14 +472,8 @@ export function snapshotToPoolState(
       plan: snapshot.plan,
       spendControlReached: snapshot.spendControlReached,
       windowMinutes: snapshot.windows.map((w) => w.windowMinutes),
-      // Emitted only when some window carries identity, so older journals and
-      // identity-less harnesses round-trip unchanged.
-      ...(snapshot.windows.some((w) => w.bucketId !== undefined) && {
-        bucketIds: snapshot.windows.map((w) => w.bucketId ?? null),
-      }),
-      ...(snapshot.windows.some((w) => w.slot !== undefined) && {
-        slots: snapshot.windows.map((w) => w.slot ?? null),
-      }),
+      ...(bucketIds.some((id) => id !== null) && { bucketIds }),
+      ...(slots.some((slot) => slot !== null) && { slots }),
     },
     healthy,
     headroomPct,

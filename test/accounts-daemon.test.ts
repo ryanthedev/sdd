@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createRuntimeExecutor, type DaemonExecutor } from "../src/daemon/executor.ts";
+import { parseLimits } from "../src/adapters/codex.ts";
+import { evaluateCandidate, mergeRouterConfig } from "../src/lib/credit-policy.ts";
+import { warmSnapshot } from "../src/tools/gate.ts";
+import { createRuntimeExecutor, snapshotToPoolState, type DaemonExecutor } from "../src/daemon/executor.ts";
 import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
 import { bootstrapQuotaPolling } from "../src/daemon/worker.ts";
 import { createSessionHandlers } from "../src/daemon/session.ts";
@@ -221,4 +224,30 @@ test("a recommendation for another adapter never inherits the preferred account"
   await handlers.turn(ctx, { prompt: "start" });
   expect(calls[0]?.adapter).toBe("codex");
   expect(calls[0]?.account).toBeUndefined();
+});
+
+test("warm Codex accounts retain plan and enforce the same secondary weekly stop as live probes", async () => {
+  const now = Date.now();
+  const account = { adapter: "codex", account: "work", poolKey: "codex@work" };
+  for (const weekly of [20, 100]) {
+    const live = { adapter: "codex", account: "work", fetchedAt: now, ...parseLimits({
+      rateLimits: { planType: "plus" },
+      rateLimitsByLimitId: {
+        codex: { primary: { usedPercent: 10, windowDurationMins: 300 },
+          secondary: { usedPercent: weekly, windowDurationMins: 10080 } },
+        spark: { primary: { usedPercent: 100, windowDurationMins: 300 } },
+      },
+    }) };
+    const snapshot = snapshotToPoolState(live, undefined, now);
+    const state = { ...emptyQuotaPoolObjectState(account.poolKey), snapshot };
+    const warm = await warmSnapshot({ getQuotaPoolState: async () => JSON.parse(JSON.stringify(state)) },
+      { ...account, kind: "codex_home", extraArgs: [] });
+    expect(warm?.snapshot.plan).toBe("plus");
+    expect(warm?.snapshot.windows).toEqual(live.windows);
+    const obs = { ...account, binaryPresent: true };
+    const config = mergeRouterConfig({});
+    const decision = evaluateCandidate({ ...obs, snapshot: live }, [], config, now);
+    expect(evaluateCandidate({ ...obs, snapshot: warm?.snapshot }, [], config, now)).toEqual(decision);
+    expect(decision.status).toBe(weekly === 100 ? "STOP" : "RUN");
+  }
 });

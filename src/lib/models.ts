@@ -7,12 +7,14 @@
  * spawning, timeout, owned-reader cleanup, process-group reaping, and TTL
  * caching.
  *
- * SECURITY: every argv element comes from author-written adapter code validated
- * at discovery time (`isModelsProbe`), never from caller input; spawned with
+ * SECURITY: probe arguments come from validated adapters and trusted account
+ * resolution. Never pass untrusted caller input as extraArgs. Spawned with
  * `shell: false`.
  */
+import { createHash } from "node:crypto";
 import type { Adapter, ModelsProbe } from "../adapters/types.ts";
 import type { ModelInfo, ModelsSnapshot } from "../types.ts";
+import { type AccountEnvironment, poolKey } from "./accounts.ts";
 import { probeEnv } from "./jobs.ts";
 import { requestJsonRpc } from "./limits.ts";
 
@@ -20,7 +22,10 @@ export type ModelsCapableAdapter = Pick<Adapter, "name" | "envAllowlist" | "mode
 
 export type ModelsResult = { ok: true; snapshot: ModelsSnapshot } | { ok: false; error: string };
 
-export interface ReadModelsOptions {
+export interface ReadModelsOptions extends AccountEnvironment {
+  account?: string;
+  poolKey?: string;
+  extraArgs?: readonly string[];
   timeoutMs?: number;
   refresh?: boolean;
   cacheTtlMs?: number;
@@ -32,19 +37,21 @@ const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_FAILURE_TTL_MS = 15_000;
 const KILL_GRACE_MS = 500;
 const STDERR_CAP = 2000;
-const FIELD_SEP = "\u0000";
-const ARG_SEP = "\u0001";
 
 type CacheEntry = { result: ModelsResult; at: number };
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<ModelsResult>>();
 
-function cacheKey(adapter: ModelsCapableAdapter): string {
-  const p = adapter.readModels;
-  if (!p) return adapter.name;
-  const method = p.transport === "app-server-jsonrpc" ? p.method : "";
-  const params = p.transport === "app-server-jsonrpc" ? JSON.stringify(p.params ?? {}) : "";
-  return [adapter.name, p.transport, p.binary, p.args.join(ARG_SEP), method, params].join(FIELD_SEP);
+function cacheKey(name: string, probe: ModelsProbe, opts: ReadModelsOptions): string {
+  const pool = opts.poolKey ?? (opts.account === undefined ? name : poolKey(name, opts.account));
+  const rpc = probe.transport === "app-server-jsonrpc" ? [probe.method, probe.params ?? {}] : [];
+  // Environment-only callers also need isolation. Keep secret values out of map keys.
+  const env = opts.envOverrides || opts.envFile !== undefined
+    ? createHash("sha256").update(JSON.stringify([opts.envOverrides, opts.envFile, opts.envFileOverridesAmbient])).digest("hex")
+    : null;
+  return JSON.stringify([
+    name, pool, opts.account, env, opts.extraArgs ?? [], probe.transport, probe.binary, probe.args, ...rpc,
+  ]);
 }
 
 /** Drop all cached model lists. Exported for tests. */
@@ -85,7 +92,7 @@ export async function readAdapterModels(
     return { ok: false, error: `${adapter.name}: does not report available models` };
   }
 
-  const key = cacheKey(adapter);
+  const key = cacheKey(adapter.name, probe, opts);
   if (!opts.refresh) {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < entryTtl(hit.result, opts)) return hit.result;
@@ -95,7 +102,7 @@ export async function readAdapterModels(
   if (joined) return joined;
 
   const gen = cacheGeneration;
-  const pending: Promise<ModelsResult> = performRead(adapter, probe, parse, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, key, gen).finally(() => {
+  const pending: Promise<ModelsResult> = performRead(adapter, probe, parse, opts, key, gen).finally(() => {
     if (inFlight.get(key) === pending) inFlight.delete(key);
   });
   inFlight.set(key, pending);
@@ -111,7 +118,7 @@ async function performRead(
   adapter: ModelsCapableAdapter,
   probe: ModelsProbe,
   parse: NonNullable<Adapter["parseModels"]>,
-  timeoutMs: number,
+  opts: ReadModelsOptions,
   key: string,
   gen: number,
 ): Promise<ModelsResult> {
@@ -121,10 +128,12 @@ async function performRead(
     return { ok: false, error: `${adapter.name}: "${probe.binary}" is not on PATH` };
   }
 
+  const args = [...(opts.extraArgs ?? []), ...probe.args];
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const raw =
     probe.transport === "app-server-jsonrpc"
-      ? await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, probe.params ?? {}, adapter.envAllowlist)
-      : await runCliStdout(probe.binary, probe.args, timeoutMs, adapter.envAllowlist);
+      ? await requestJsonRpc(probe.binary, args, probe.method, timeoutMs, probe.params ?? {}, adapter.envAllowlist, opts)
+      : await runCliStdout(probe.binary, args, timeoutMs, adapter.envAllowlist, opts);
 
   if (!raw.ok) return remember(key, raw, gen);
 
@@ -209,11 +218,12 @@ async function runCliStdout(
   binary: string,
   args: string[],
   timeoutMs: number,
-  envAllowlist?: readonly string[],
+  envAllowlist: readonly string[] | undefined,
+  options: AccountEnvironment,
 ): Promise<{ ok: true; result: string } | { ok: false; error: string }> {
   let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    const env = probeEnv(envAllowlist);
+    const env = probeEnv(envAllowlist, options);
     child = Bun.spawn([binary, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true });
   } catch (e) {
     return { ok: false, error: `failed to start "${binary} ${args.join(" ")}": ${message(e)}` };
