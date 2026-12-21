@@ -101,6 +101,11 @@ function writeLocked(path: string, produce: () => AccountsConfig): void {
   }
 }
 
+/** Accounts config at `path`, or an empty config when no path is wired (hermetic tests, hand-built runtimes). */
+export function loadOptionalAccounts(path?: string): AccountsConfig {
+  return path ? loadAccounts(path) : { version: 1, active: {}, accounts: {} };
+}
+
 export function saveAccounts(config: AccountsConfig, path = defaultAccountsConfigPath()): void {
   writeLocked(path, () => config);
 }

@@ -18,7 +18,7 @@
  * `buildHandoffPrompt` (cross-harness session handoff transcript) and
  * `parseQuotaWaitMs` (how long a quota wall says to wait).
  */
-import { parsePoolKey, resolveAccount, loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
+import { parsePoolKey, resolveAccount, loadOptionalAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { BudgetRefused } from "../lib/spend-guard.ts";
 import { dispatchMedia, missingModalities, requestedModalities } from "../lib/modalities.ts";
@@ -153,11 +153,11 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
   return {
     activeAccount(adapter) {
-      const config = loadAccounts(rt.accountsConfigPath);
+      const config = loadOptionalAccounts(rt.accountsConfigPath);
       return Object.hasOwn(config.active, adapter) ? config.active[adapter] : undefined;
     },
     accountPools(adapter) {
-      const config = loadAccounts(rt.accountsConfigPath);
+      const config = loadOptionalAccounts(rt.accountsConfigPath);
       return Object.hasOwn(config.accounts, adapter) ? routingAccounts(config, adapter).map(p => p.poolKey) : [];
     },
     async probeLimits(adapterName, probeOpts = {}) {
@@ -194,7 +194,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         };
       }
 
-      const account = pool.account ? resolveAccount(loadAccounts(rt.accountsConfigPath), pool.adapter, pool.account) : undefined;
+      const account = pool.account ? resolveAccount(loadOptionalAccounts(rt.accountsConfigPath), pool.adapter, pool.account) : undefined;
       const lim = await readAdapterLimits(adapter, { ...account, refresh: probeOpts.refresh === true });
       if (!lim.ok) {
         // An unreadable meter is UNKNOWN, not exhausted: health rests on cooldowns only,
@@ -292,7 +292,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       let jobId: string;
       let account: ResolvedAccount | undefined;
       try {
-        const config = loadAccounts(rt.accountsConfigPath);
+        const config = loadOptionalAccounts(rt.accountsConfigPath);
         if (input.account !== undefined || Object.hasOwn(config.active, adapter.name)) {
           account = resolveAccount(config, adapter.name, input.account);
           if (input.resumeSessionId !== undefined && account.account !== input.account) {

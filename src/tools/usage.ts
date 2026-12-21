@@ -36,7 +36,7 @@ import {
   type SpendWindow,
   summarizeSpend,
 } from "../lib/ledger.ts";
-import { loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
+import { loadOptionalAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { formatSnapshot, readAdapterLimits } from "../lib/limits.ts";
 import { allActiveCooldowns } from "../lib/cooldown.ts";
 import { appendQuotaSample } from "../lib/credit-policy.ts";
@@ -134,7 +134,7 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
       const now = Date.now();
       const budget = loadBudget(rt.budgetPath);
       const ledger = lazyLedger(rt);
-      const config = loadAccounts(rt.accountsConfigPath);
+      const config = loadOptionalAccounts(rt.accountsConfigPath);
       const pools = (adapter: Adapter) => routingAccounts(config, adapter.name)
         .filter(p => !args.account || p.account === args.account);
       const limits = (adapter: Adapter) => pools(adapter).map(p => reportFor(adapter, p, refresh, rt.quotaSamplesPath));

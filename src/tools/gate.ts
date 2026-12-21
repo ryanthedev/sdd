@@ -11,7 +11,7 @@
  * reason, ... }` is directly compatible with external control planes such as
  * Omni Floor's `QuotaPort`.
  */
-import { loadAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
+import { loadOptionalAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { z } from "zod";
 import type { DaemonClient } from "../daemon/client.ts";
@@ -222,7 +222,7 @@ export async function runGate(
   });
 
   // Phase 1: run live (or cached-only) limits probes in parallel.
-  const accounts = loadAccounts(rt.accountsConfigPath);
+  const accounts = loadOptionalAccounts(rt.accountsConfigPath);
   const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
   const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
     .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   accountShellExports, defaultManagedAccountDir, defaultManagedEnvFile, listAdapterAccounts,
-  loadAccounts, parsePoolKey, poolKey, resolveAccount, sanitizeAccountMetadata, updateAccounts, saveAccounts,
+  loadAccounts, loadOptionalAccounts, parsePoolKey, poolKey, resolveAccount, sanitizeAccountMetadata, updateAccounts, saveAccounts,
 } from "../src/lib/accounts.ts";
 import { buildChildEnv, probeEnv } from "../src/lib/jobs.ts";
 
@@ -290,4 +290,15 @@ test("sanitized metadata exposes routing fields only, never label, paths or iden
   const cap = sanitized.accounts.claude?.work?.capacity;
   if (typeof cap === "object") cap.weekly = 99;
   expect(config.accounts.claude.work?.capacity).toEqual({ weekly: 5 });
+});
+
+test("loadOptionalAccounts: no path is an empty config and never reads ~/.config/sdd/accounts.json", () => {
+  expect(loadOptionalAccounts()).toEqual({ version: 1, active: {}, accounts: {} });
+  expect(loadOptionalAccounts(undefined)).toEqual({ version: 1, active: {}, accounts: {} });
+});
+
+test("createRuntime() leaves accountsConfigPath unset so bare test runtimes stay hermetic", () => {
+  expect(createRuntime().accountsConfigPath).toBeUndefined();
+  expect(createRuntime({ accountsConfigPath: "/x/accounts.json" }).accountsConfigPath).toBe("/x/accounts.json");
+  expect(createRuntime({ jobStoreOptions: { accountsConfigPath: "/y/accounts.json" } }).accountsConfigPath).toBe("/y/accounts.json");
 });

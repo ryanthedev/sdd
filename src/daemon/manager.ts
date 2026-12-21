@@ -29,6 +29,7 @@ import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
 import { defaultDaemonConfig, hostUrl, probeDaemonHealth, trimBase, type DaemonClientConfig, type DaemonHealth } from "./client.ts";
+import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { DEFAULT_DAEMON_CONFIG, resolveDaemonConfig, type DaemonConfig } from "./types.ts";
 import { bootstrapQuotaPolling, registerDeployment, type DeploymentRegistration, type QuotaPollingBootstrapResult } from "./worker.ts";
 
@@ -458,6 +459,11 @@ export interface DaemonManagerOptions {
   stopGraceMs?: number;
   /** How long a lifecycle op waits for another one holding the state-dir lock. Default 120 s. */
   lockTimeoutMs?: number;
+  /**
+   * Accounts config whose named accounts get QuotaPool polling. Default `defaultAccountsConfigPath()`
+   * unless a custom `stateDir` is given (hermetic tests), where undefined = default accounts only.
+   */
+  accountsConfigPath?: string;
   deps?: Partial<DaemonManagerDeps>;
 }
 
@@ -495,6 +501,7 @@ interface Resolved {
   bunBin: string;
   workerEntryPath: string;
   quotaAdapters: readonly string[];
+  accountsConfigPath: string | undefined;
   healthTimeoutMs: number;
   healthPollMs: number;
   stopGraceMs: number;
@@ -514,6 +521,7 @@ function resolveOpts(opts: DaemonManagerOptions): Resolved {
     bunBin: opts.bunBin ?? "bun",
     workerEntryPath: opts.workerEntryPath ?? resolve(import.meta.dir, "worker.ts"),
     quotaAdapters: opts.quotaAdapters ?? DAEMON_QUOTA_ADAPTERS,
+    accountsConfigPath: opts.accountsConfigPath ?? (opts.stateDir !== undefined ? undefined : defaultAccountsConfigPath()),
     healthTimeoutMs: opts.healthTimeoutMs ?? 30_000,
     healthPollMs: opts.healthPollMs ?? 250,
     stopGraceMs: opts.stopGraceMs ?? 10_000,
@@ -804,7 +812,7 @@ async function startLocked(r: Resolved): Promise<StartDaemonResult> {
     await waitHealthy(r, "sdd worker", worker.pid, paths.workerLog, [`${trimBase(config.workerUrl)}/healthz`]);
 
     const registration = await registerDeployment(config.adminUrl, config.workerUrl, { fetch: deps.fetch });
-    const quotaPolling = await bootstrapQuotaPolling(config.ingressUrl, r.quotaAdapters, { fetch: deps.fetch });
+    const quotaPolling = await bootstrapQuotaPolling(config.ingressUrl, r.quotaAdapters, { fetch: deps.fetch, accountsConfigPath: r.accountsConfigPath });
     return {
       started: true,
       restatePid: restate.pid,

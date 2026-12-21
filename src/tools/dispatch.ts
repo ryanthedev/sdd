@@ -14,7 +14,7 @@ import { missingModalities, requestedModalities, type MediaModality } from "../l
 import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
-import { loadAccounts, routingAccounts } from "../lib/accounts.ts";
+import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
 import { compareAccounts, appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
@@ -389,7 +389,7 @@ export function createDispatchTool(
       }
 
       if (routedFrom === undefined) {
-        const pools = routingAccounts(loadAccounts(rt.accountsConfigPath), chosenName);
+        const pools = routingAccounts(loadOptionalAccounts(rt.accountsConfigPath), chosenName);
         const fallback = args.fallback ?? [];
         const pinned = resolved.account !== undefined || pools[0]?.explicitOnly;
         if (resolved.account && !pools.some(p => p.account === resolved.account)) {
