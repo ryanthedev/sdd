@@ -182,3 +182,211 @@ test("rejects malformed names and conflicts and preserves external files", async
   expect((await run("remove", "openai-decisions", "paid")).code).toBe(0);
   expect(existsSync(file)).toBe(true);
 });
+
+// ---------- 0.24.0: set, add --login / metadata, status views ----------
+
+import type { UsageWindow } from "../src/types.ts";
+
+function snapshotOf(adapter: string, windows: UsageWindow[]) {
+  return {
+    ok: true as const,
+    snapshot: {
+      adapter, plan: null, credits: null, limitReached: null, individualLimit: null,
+      spendControlReached: null, resetCredits: null, fetchedAt: 1, windows,
+    },
+  };
+}
+
+function runner(dir: string, extra: Partial<AccountDeps> = {}) {
+  return async (...args: string[]) => {
+    let out = "";
+    let err = "";
+    const code = await runAccount(args, {
+      ...hermetic(dir),
+      accountsConfigPath: join(dir, "accounts.json"),
+      stdout: (s) => { out += s; },
+      stderr: (s) => { err += s; },
+      fetch: async () => { throw new Error("offline"); },
+      ...extra,
+    });
+    return { code, out, err };
+  };
+}
+
+test("set updates routing metadata atomically and never touches credentials or dirs", async () => {
+  const { dir, run, config } = fixture();
+  expect((await run("add", "codex", "work", "--dir", join(dir, "home"))).code).toBe(0);
+  const before = config().accounts.codex!.work!;
+  const res = await run("set", "codex", "work", "--plan", "pro", "--capacity", "5h=20,weekly=10", "--reserve", "15%",
+    "--priority", "4", "--explicit-only", "true", "--label", "Work", "--json");
+  expect(res.code).toBe(0);
+  const after = config().accounts.codex!.work!;
+  expect(after).toMatchObject({ kind: before.kind, planTier: "pro", capacity: { "5h": 20, weekly: 10 }, reservePct: 15, priority: 4, explicitOnly: true, label: "Work" });
+  expect(after.kind === "codex_home" && before.kind === "codex_home" && after.dir === before.dir).toBe(true);
+  const printed = JSON.parse(res.out);
+  expect(printed).toMatchObject({ ok: true, action: "set", planTier: "pro", reservePct: 15 });
+  // The label is free text and never echoed.
+  expect(res.out).not.toContain("Work");
+
+  expect((await run("set", "codex", "work", "--plan", "auto", "--capacity", "auto", "--reserve", "auto",
+    "--priority", "auto", "--explicit-only", "false", "--label", "")).code).toBe(0);
+  const cleared = config().accounts.codex!.work!;
+  for (const key of ["planTier", "capacity", "reservePct", "priority", "explicitOnly", "label"]) expect(Object.hasOwn(cleared, key)).toBe(false);
+  expect((await run("set", "codex", "work", "--capacity", "12")).code).toBe(0);
+  expect(config().accounts.codex!.work!.capacity).toBe(12);
+});
+
+test("set rejects missing, invalid and unknown targets without writing", async () => {
+  const { run, config } = fixture();
+  await run("add", "codex", "work", "--ambient");
+  const snapshot = JSON.stringify(config());
+  expect((await run("set", "codex", "work")).code).toBe(2);
+  expect((await run("set", "codex", "work", "--plan", "Max 20x")).code).toBe(2);
+  expect((await run("set", "codex", "work", "--capacity", "5h=-1")).code).toBe(2);
+  expect((await run("set", "codex", "work", "--capacity", "5h=1,5h=2")).code).toBe(2);
+  expect((await run("set", "codex", "work", "--reserve", "101")).code).toBe(2);
+  expect((await run("set", "codex", "work", "--explicit-only", "yes")).code).toBe(2);
+  expect((await run("set", "codex", "nobody", "--plan", "pro")).code).toBe(1);
+  expect(JSON.stringify(config())).toBe(snapshot);
+});
+
+test("add takes plan/capacity/reserve and hints at login for non-ambient accounts", async () => {
+  const { run, config } = fixture();
+  const res = await run("add", "claude", "work", "--plan", "max_20x", "--capacity", "20", "--reserve", "10", "--json");
+  expect(res.code).toBe(0);
+  expect(JSON.parse(res.out).next).toBe("sdd account login claude work");
+  expect(config().accounts.claude!.work).toMatchObject({ planTier: "max_20x", capacity: 20, reservePct: 10 });
+  const text = await run("add", "codex", "work");
+  expect(text.out).toContain("Next: sdd account login codex work");
+  const ambient = await run("add", "agy", "shared", "--ambient");
+  expect(ambient.out).not.toContain("Next:");
+});
+
+test("add --login authenticates outside the lock, detects the plan tier, and activates only on success", async () => {
+  const { dir, config } = fixture();
+  const path = join(dir, "accounts.json");
+  const calls: string[] = [];
+  const seen: string[] = [];
+  const ok = runner(dir, {
+    run: async (cmd, _env, interactive) => {
+      calls.push(cmd.join(" "));
+      // The interactive login runs before registration: nothing is in accounts.json yet.
+      if (interactive) seen.push(Object.keys(existsSync(path) ? loadAccounts(path).accounts.claude ?? {} : {}).join(","));
+      return { code: 0, text: '{"loggedIn":true,"planTier":"max_20x","email":"me@example.org","token":"SECRET"}' };
+    },
+  });
+  const res = await ok("add", "claude", "work", "--login", "--activate", "--json");
+  expect(res.code).toBe(0);
+  expect(calls).toEqual(["claude auth login", "claude auth status"]);
+  expect(config().active.claude).toBe("work");
+  expect(config().accounts.claude!.work!.planTier).toBe("max_20x");
+  expect(JSON.parse(res.out)).toMatchObject({ login: true, activated: true, planTier: "max_20x" });
+  expect(res.out).not.toContain("SECRET");
+  expect(res.out).not.toContain("me@example.org");
+
+  // An explicit --plan wins over detection.
+  const pinned = await ok("add", "claude", "pinned", "--login", "--plan", "pro");
+  expect(pinned.code).toBe(0);
+  expect(seen).toEqual(["", "work"]);
+  expect(config().accounts.claude!.pinned!.planTier).toBe("pro");
+
+  const failed = runner(dir, { run: async () => ({ code: 1, text: "" }) });
+  const bad = await failed("add", "claude", "broken", "--login", "--activate");
+  expect(bad.code).toBe(1);
+  expect(bad.err).toContain("sdd account login claude broken");
+  expect(config().accounts.claude!.broken).toBeDefined();
+  expect(config().active.claude).toBe("work");
+
+  // No interactive login exists for env-file providers.
+  expect((await ok("add", "gemini", "paid", "--login")).code).toBe(2);
+});
+
+test("login persists a detected plan tier only when none is set", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "claude", "auto");
+  await run("add", "claude", "pinned", "--plan", "pro");
+  const login = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":true,"planTier":"max_5x"}' }) });
+  const res = await login("login", "claude", "auto");
+  expect(res.code).toBe(0);
+  expect(res.out).toContain("Detected plan max_5x");
+  expect(config().accounts.claude!.auto!.planTier).toBe("max_5x");
+  expect((await login("login", "claude", "pinned")).code).toBe(0);
+  expect(config().accounts.claude!.pinned!.planTier).toBe("pro");
+  // A free-form vendor value that fails the tier schema is never stored.
+  await run("add", "claude", "odd");
+  const odd = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":true,"planTier":"Max 20x!"}' }) });
+  expect((await odd("login", "claude", "odd")).code).toBe(0);
+  expect(config().accounts.claude!.odd!.planTier).toBeUndefined();
+});
+
+test("status agrees with the gate on a multi-window agy account", async () => {
+  const { dir, run } = fixture();
+  await run("add", "agy", "work", "--activate");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    // Weekly is fine; the 5h window is past its hard stop. A single-window reader would call this healthy.
+    limits: async () => snapshotOf("agy", [
+      { name: "gemini-weekly", usedPercent: 10, resetsAt: null, windowMinutes: 10080 },
+      { name: "gemini-5h", usedPercent: 99, resetsAt: null, windowMinutes: 300 },
+    ]),
+  });
+  const own = JSON.parse((await status("status", "agy", "work", "--json", "--refresh")).out);
+  const gate = JSON.parse((await status("status", "agy", "--view", "routing", "--json", "--refresh")).out);
+  const row = own.accounts[0];
+  const cand = gate.decision.candidates.find((c: { account?: string }) => c.account === "work");
+  expect(row.status).toBe(cand.status);
+  expect(row.healthy).toBe(cand.healthy);
+  expect(row.healthy).toBe(false);
+  expect(row.headroomPct).toBe(cand.headroomPct);
+});
+
+test("status views: capacity totals, judged windows, honest pace history, and flag validation", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--plan", "max_20x", "--activate");
+  await run("add", "claude", "b", "--plan", "max_5x");
+  const resetsAt = Math.floor(Date.now() / 1000) + 3 * 3600;
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => snapshotOf("claude", [{ name: "weekly", usedPercent: 40, resetsAt, windowMinutes: 10080 }]),
+  });
+  const capacity = await status("status", "claude", "--view", "capacity", "--json", "--refresh");
+  expect(capacity.code).toBe(0);
+  const cap = JSON.parse(capacity.out);
+  expect(cap.view).toBe("capacity");
+  expect(cap.accounts.map((a: { planTier: string }) => a.planTier)).toEqual(["max_20x", "max_5x"]);
+  expect(cap.poolTotals).toHaveLength(1);
+  expect(cap.poolTotals[0]).toMatchObject({ adapter: "claude", accounts: 2, unknownAccounts: 0, complete: true });
+  expect(cap.poolTotals[0].total).toBeGreaterThan(0);
+  const capText = await status("status", "claude", "--view", "capacity");
+  expect(capText.out).toContain("Pool totals");
+  expect(capText.out).toContain("claude pool");
+
+  const concise = await status("status", "claude", "a");
+  expect(concise.out).toContain("max_20x");
+  expect(concise.out).toMatch(/resets 2h 5\dm|resets 3h 0m/);
+
+  const windows = await status("status", "claude", "a", "--view", "windows");
+  expect(windows.out).toContain("* weekly  used 40%");
+
+  const pace = await status("status", "claude", "a", "--view", "pace", "--json");
+  const paceRows = JSON.parse(pace.out).accounts[0].pace;
+  expect(paceRows[0]).toMatchObject({ window: "weekly", rise24hPct: null, note: "insufficient history" });
+  expect((await status("status", "claude", "a", "--view", "pace")).out).toContain("insufficient history");
+
+  expect((await run("status", "--view", "bogus")).code).toBe(2);
+  expect((await run("status", "--profile", "fast")).code).toBe(2);
+  expect((await run("status", "--view", "routing", "--model", "")).code).toBe(2);
+});
+
+test("routing view is a dry run that never commits route history", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => snapshotOf("claude", [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const res = await status("status", "claude", "--view", "routing", "--profile", "review", "--refresh");
+  expect(res.code).toBe(0);
+  expect(res.out).toContain("profile review");
+  expect(existsSync(join(dir, "route-history.jsonl"))).toBe(false);
+});
