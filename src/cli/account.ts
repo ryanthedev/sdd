@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
 import { createSddHttpClient, type SddHttpClientOptions } from "../daemon/http-client.ts";
@@ -88,9 +88,12 @@ function managedHome(path: string, adapter: string, name: string, create: boolea
 }
 
 /**
- * Exclusive per-account login reservation under the managed parent. The lock
- * name starts with "." so it can never collide with an account directory
- * (account names start with [a-z0-9]). Fails before any login is spawned.
+ * Exclusive per-account add/login reservation under the managed parent: a 0600
+ * lock file created with O_EXCL holding `{ pid, createdAt }`. The name starts
+ * with "." so it can never collide with an account directory (account names
+ * start with [a-z0-9]). A lock whose owner is dead (or that is unreadable and
+ * older than 5s) is stale: it is removed and the reservation retried once. A
+ * live owner, including this process, fails cleanly before any login spawns.
  */
 function reserveLogin(path: string, adapter: string, name: string): string {
   const base = dirname(path);
@@ -104,15 +107,64 @@ function reserveLogin(path: string, adapter: string, name: string): string {
     }
   }
   const lock = join(dir, `.${name}.login.lock`);
-  try {
-    mkdirSync(lock, { mode: 0o700 });
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-      throw new Error(`Another login for ${adapter}@${name} is already in progress`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const fd = openSync(lock, "wx", 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      } finally {
+        closeSync(fd);
+      }
+      return lock;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+      if (attempt > 0 || !staleLock(lock)) {
+        throw new Error(`Another add or login for ${adapter}@${name} is already in progress`);
+      }
+      try {
+        unlinkSync(lock);
+      } catch (unlinkError) {
+        if (errorCode(unlinkError) !== "ENOENT") throw unlinkError;
+      }
     }
-    throw error;
   }
-  return lock;
+}
+
+function errorCode(error: unknown): unknown {
+  return error instanceof Error && "code" in error ? error.code : undefined;
+}
+
+function releaseLogin(lock: string) {
+  try {
+    unlinkSync(lock);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+/** True when the lock's owner is provably gone, or the lock is unreadable and older than 5s. */
+function staleLock(lock: string): boolean {
+  let pid: unknown;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(lock, "utf8"));
+    if (parsed && typeof parsed === "object" && "pid" in parsed) pid = parsed.pid;
+  } catch {
+    pid = undefined;
+  }
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
+    try {
+      return statSync(lock).isFile() && Date.now() - statSync(lock).mtimeMs > 5000;
+    } catch {
+      return false;
+    }
+  }
+  if (pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errorCode(error) === "ESRCH";
+  }
 }
 
 function purge(path: string, adapter: string, name: string, entry: AccountEntry) {
@@ -471,7 +523,7 @@ interface PaceWindow {
 
 /**
  * Rolling-window rise per judged window, from the shared quota-samples file.
- * A rise from fewer than two points is not a measurement: report
+ * A rise from fewer than two distinct sample times is not a measurement: report
  * `insufficient history` instead of the evaluator's 0.
  */
 function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow[] {
@@ -489,8 +541,10 @@ function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow
     const before = points.filter((t) => t <= start).slice(-1);
     const inside = points.filter((t) => t > start);
     const used = [...before, ...inside];
-    const coverageHours = used.length >= 2 ? Math.round(((used[used.length - 1]! - Math.max(used[0]!, start)) / 3600) * 10) / 10 : 0;
-    if (used.length < 2) {
+    // Two samples at one timestamp measure nothing: require distinct times.
+    const distinct = new Set(used).size >= 2;
+    const coverageHours = distinct ? Math.round(((used[used.length - 1]! - Math.max(used[0]!, start)) / 3600) * 10) / 10 : 0;
+    if (!distinct) {
       return { window: w.name, samples: used.length, coverageHours, rise24hPct: null, note: "insufficient history" };
     }
     // The gate's own rolling-window math: sorted, reset-aware, edge-straddling.
@@ -836,17 +890,25 @@ async function addAccount(a: {
     clearLimitsCache();
   };
   const next = `sdd account login ${adapter} ${name}`;
+  // One add per adapter+name at a time, with or without --login: two
+  // concurrent logins into one managed home would overwrite each other's
+  // credentials, and an ordinary add must not race an in-flight login.
+  const lock = reserveLogin(path, adapter, name);
   if (!a.login) {
     let entry: AccountEntry | undefined;
-    updateAccounts(path, (config) => {
-      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
-      const entries = config.accounts[adapter]!;
-      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
-      entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
-      applyMetadata(entry, change);
-      entries[name] = entry;
-      if (a.activate) config.active[adapter] = name;
-    });
+    try {
+      updateAccounts(path, (config) => {
+        if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+        const entries = config.accounts[adapter]!;
+        if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
+        entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+        applyMetadata(entry, change);
+        entries[name] = entry;
+        if (a.activate) config.active[adapter] = name;
+      });
+    } finally {
+      releaseLogin(lock);
+    }
     clearLimitsCache();
     const hint = entry?.kind === "ambient" ? undefined : next;
     a.print(
@@ -855,28 +917,30 @@ async function addAccount(a: {
     );
     return 0;
   }
-  // One login per adapter+name at a time: two concurrent logins into one
-  // managed home would overwrite each other's credentials.
-  const lock = reserveLogin(path, adapter, name);
   let entry: AccountEntry;
-  let loggedIn = true;
+  let loggedIn = false;
   try {
     if (exists(path, adapter, name)) throw new Error("Account already exists");
     entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
     applyMetadata(entry, change);
     const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
+    // Affirmative authentication only: the login must report success AND an
+    // independent status check must confirm it before the account can activate.
     try {
-      await auth(pool, true, deps.run);
+      const loginRes = await auth(pool, true, deps.run);
+      if (loginRes.authenticated) {
+        const statusRes = await auth(pool, false, deps.run);
+        loggedIn = statusRes.authenticated === true;
+        if (loggedIn && entry.planTier === undefined && canDetectTier(adapter) && statusRes.planTier !== undefined) {
+          entry.planTier = statusRes.planTier;
+        }
+      }
     } catch {
       loggedIn = false;
     }
-    if (loggedIn && entry.planTier === undefined && canDetectTier(adapter)) {
-      const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
-      if (tier !== undefined) entry.planTier = tier;
-    }
     register(entry, loggedIn && a.activate);
   } finally {
-    rmdirSync(lock);
+    releaseLogin(lock);
   }
   if (!loggedIn) {
     throw new Error(`Interactive login failed; registered ${adapter}@${name} without activating. Retry: ${next}`);

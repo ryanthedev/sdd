@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAccount, type AccountDeps } from "../src/cli/account.ts";
@@ -540,4 +540,106 @@ test("pace reuses the gate's reset-aware rolling rise on seeded multi-sample his
   const text = (await status("status", "claude", "a", "--view", "pace")).out;
   expect(text).toContain("weekly  +25%");
   expect(text).toMatch(/gate 24h \+\d/);
+});
+
+test("add --login never registers as active without affirmative authentication", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "claude", "main", "--activate");
+  // The login exits 0 but reports loggedIn:false.
+  const denied = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":false}' }) });
+  const a = await denied("add", "claude", "denied", "--login", "--activate");
+  expect(a.code).toBe(1);
+  expect(a.err).toContain("sdd account login claude denied");
+  expect(config().active.claude).toBe("main");
+  // The login succeeds but the independent status check says not authenticated.
+  const calls: string[] = [];
+  const unverified = runner(dir, {
+    run: async (cmd, _env, interactive) => {
+      calls.push(cmd.join(" "));
+      return interactive ? { code: 0, text: "" } : { code: 0, text: '{"loggedIn":false}' };
+    },
+  });
+  const b = await unverified("add", "claude", "unverified", "--login", "--activate");
+  expect(b.code).toBe(1);
+  expect(calls).toEqual(["claude auth login", "claude auth status"]);
+  expect(config().active.claude).toBe("main");
+  // A status check that cannot run is not an affirmation either.
+  const broken = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (interactive) return { code: 0, text: "" };
+      throw new Error("spawn failed");
+    },
+  });
+  expect((await broken("add", "codex", "x", "--login", "--activate")).code).toBe(1);
+  expect(config().active.codex).toBeUndefined();
+});
+
+test("an ordinary add cannot race an in-flight add --login for the same account", async () => {
+  const { dir, config } = fixture();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const loginStarted = new Promise<void>((r) => { started = r; });
+  const add = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (interactive) {
+        started();
+        await gate;
+      }
+      return { code: 0, text: '{"loggedIn":true}' };
+    },
+  });
+  const first = add("add", "claude", "work", "--login", "--activate");
+  await loginStarted;
+  const plain = await add("add", "claude", "work", "--ambient");
+  expect(plain.code).toBe(1);
+  expect(plain.err).toContain("already in progress");
+  release();
+  expect((await first).code).toBe(0);
+  expect(config().accounts.claude!.work!.kind).toBe("claude_config_dir");
+  expect(config().active.claude).toBe("work");
+  expect(existsSync(join(dir, "accounts/claude/.work.login.lock"))).toBe(false);
+});
+
+test("a lock left by a dead owner is recovered; a live owner still blocks", async () => {
+  const { dir, run, config } = fixture();
+  mkdirSync(join(dir, "accounts/claude"), { recursive: true, mode: 0o700 });
+  const lock = join(dir, "accounts/claude/.work.login.lock");
+  const child = Bun.spawn(["true"]);
+  await child.exited;
+  writeFileSync(lock, JSON.stringify({ pid: child.pid, createdAt: Date.now() }), { mode: 0o600 });
+  expect((await run("add", "claude", "work")).code).toBe(0);
+  expect(config().accounts.claude!.work).toBeDefined();
+  expect(existsSync(lock)).toBe(false);
+
+  // A live owner (here, this very process) is never treated as stale.
+  writeFileSync(join(dir, "accounts/claude/.other.login.lock"), JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+  const live = await run("add", "claude", "other");
+  expect(live.code).toBe(1);
+  expect(live.out).toContain("already in progress");
+  expect(config().accounts.claude!.other).toBeUndefined();
+  expect(existsSync(join(dir, "accounts/claude/.other.login.lock"))).toBe(true);
+});
+
+test("pace reports insufficient history when samples share one timestamp", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [{ name: "weekly", usedPercent: 40, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  // Warm the limits cache (the live probe records one sample), then replace the
+  // history with two samples at that same timestamp: still one point in time.
+  expect((await status("status", "claude", "a", "--refresh")).code).toBe(0);
+  const samplesPath = join(dir, "samples.jsonl");
+  const lines = readFileSync(samplesPath, "utf8").trim().split("\n");
+  const t: unknown = JSON.parse(lines[lines.length - 1]!).t;
+  expect(typeof t).toBe("number");
+  const sample = (pct: number) => JSON.stringify({ t, adapter: "claude@a", windows: { weekly: { pct, resetsAt: null } } });
+  writeFileSync(samplesPath, [sample(10), sample(40)].join("\n") + "\n");
+  const res = JSON.parse((await status("status", "claude", "a", "--view", "pace", "--json")).out);
+  expect(res.accounts[0].pace[0]).toMatchObject({ window: "weekly", samples: 2, rise24hPct: null, note: "insufficient history" });
+  const text = (await status("status", "claude", "a", "--view", "pace")).out;
+  expect(text).toContain("insufficient history");
+  expect(text).not.toContain("gate 24h");
 });
