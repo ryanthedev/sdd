@@ -719,31 +719,56 @@ const AUTH_ERROR_RE = /not logged in|unauthorized|authentication|invalid api key
 
 const CODEX_SECONDARY_SUFFIX = " (secondary)";
 
-/** A Codex window's bucket: structured `bucketId`, else its display name minus the `(secondary)` suffix. */
-function codexBucketOf(w: UsageWindow): { id: string; label: string } {
-  const label = w.name.endsWith(CODEX_SECONDARY_SUFFIX) ? w.name.slice(0, -CODEX_SECONDARY_SUFFIX.length) : w.name;
-  return { id: (w.bucketId ?? label).toLowerCase(), label: label.toLowerCase() };
+/**
+ * A Codex window's bucket: `id` is the structured `bucketId`, else its display
+ * name minus the `(secondary)` suffix; `aliases` are the id and that label,
+ * the names a model may be matched against.
+ */
+function codexBucketOf(w: UsageWindow): { id: string; aliases: string[] } {
+  const label = (w.name.endsWith(CODEX_SECONDARY_SUFFIX) ? w.name.slice(0, -CODEX_SECONDARY_SUFFIX.length) : w.name).toLowerCase();
+  const id = (w.bucketId ?? label).toLowerCase();
+  return { id, aliases: id === label ? [id] : [id, label] };
 }
+
+const CODEX_BASE_BUCKETS: ReadonlySet<string> = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
+
+/** `_` and `-` are interchangeable in Codex bucket names (`codex_bengalfox` == `codex-bengalfox`). */
+const normalizeCodexId = (s: string): string => s.replace(/_/g, "-");
 
 /**
  * Select Codex windows relevant to the requested model (avoid letting an
  * unrelated model bucket block standard Codex). Selection is per BUCKET, and a
  * selected bucket always contributes every slot — the secondary (weekly)
  * window can never be dropped while its primary is kept.
+ *
+ * Matching is one-directional: a model-specific bucket applies when the model
+ * name equals or CONTAINS one of the bucket's names (longest name wins). A
+ * shorter model name (`gpt-5.3`) never matches a longer bucket name
+ * (`gpt-5.3-codex-spark`), so it is judged by the base Codex buckets, which
+ * are never matched by model name.
  */
 export function selectCodexWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
   const valid = windows.filter((w) => Number.isFinite(w.usedPercent));
   if (valid.length <= 1) return valid;
-  const baseBuckets = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
-  const pick = (match: (b: { id: string; label: string }) => boolean) => valid.filter((w) => match(codexBucketOf(w)));
+  const buckets = valid.map((w) => ({ w, b: codexBucketOf(w) }));
+  const isBase = (b: { id: string; aliases: string[] }) => b.aliases.some((a) => CODEX_BASE_BUCKETS.has(a));
   if (model) {
-    const norm = model.toLowerCase();
-    // An empty id/label must never wildcard-match every model.
-    const matches = (s: string) => s.length > 0 && (norm.includes(s) || s.includes(norm));
-    const matched = pick((b) => matches(b.id) || matches(b.label));
-    if (matched.length > 0) return matched;
+    const norm = normalizeCodexId(model.toLowerCase());
+    let best: { id: string; len: number } | undefined;
+    for (const { b } of buckets) {
+      if (isBase(b)) continue;
+      for (const alias of b.aliases) {
+        const k = normalizeCodexId(alias);
+        if (k.length === 0 || (norm !== k && !norm.includes(k))) continue;
+        if (!best || k.length > best.len || (k.length === best.len && b.id < best.id)) best = { id: b.id, len: k.length };
+      }
+    }
+    if (best) {
+      const id = best.id;
+      return buckets.filter(({ b }) => b.id === id).map(({ w }) => w);
+    }
   }
-  const base = pick((b) => baseBuckets.has(b.id) || baseBuckets.has(b.label));
+  const base = buckets.filter(({ b }) => isBase(b)).map(({ w }) => w);
   return base.length > 0 ? base : valid;
 }
 
@@ -1233,7 +1258,8 @@ interface TargetEval {
   ev: CandidateEvaluation;
 }
 
-const tierRankOf = (t: BillingTier): number => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
+/** Billing-tier order: prepaid (0) < local (1) < metered (2). */
+export const tierRankOf = (t: BillingTier): number => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
 
 /** Inputs `rankAccounts` needs beyond the candidates themselves. */
 export interface AccountRankingInput {
@@ -1567,9 +1593,17 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     const others = group.filter(o => o !== active && !o.explicitOnly).map(o => evalTarget(prefTarget, o, true));
     const pool = policy === "best"
       ? [activeEval, ...others].filter(({ ev }) => usable(ev))
-      : others.filter(({ ev }) => usable(ev) && (status !== "TIGHT" || (!ev.tight && !ev.limitsUnavailable)));
-    const byEv = new Map(pool.map((e) => [e.ev, e]));
-    const ranked = rankAccountEvaluations(pool.map((e) => e.ev), accountCtx, () => pref);
+      : others.filter(({ ev }) => usable(ev) && (status !== "TIGHT"
+        // A tight-but-healthy active account only yields to a non-tight one
+        // in the same or a cheaper billing tier — never to a metered key.
+        || (!ev.tight && !ev.limitsUnavailable && tierRankOf(ev.tier) <= tierRankOf(activeEval.ev.tier))));
+    // Billing tier first: only the cheapest usable tier is ranked, so a metered
+    // account (often quota-less) can never force prepaid accounts onto the
+    // percentage basis nor outrank a healthy (even tight) prepaid account.
+    const bestTier = Math.min(...pool.map(({ ev }) => tierRankOf(ev.tier)));
+    const tierPool = pool.filter(({ ev }) => tierRankOf(ev.tier) === bestTier);
+    const byEv = new Map(tierPool.map((e) => [e.ev, e]));
+    const ranked = rankAccountEvaluations(tierPool.map((e) => e.ev), accountCtx, (ev) => `${pref}\u0000${ev.tier}`);
     const top = ranked[0] && byEv.get(ranked[0].candidate);
     if (top) {
       prefEval = top;

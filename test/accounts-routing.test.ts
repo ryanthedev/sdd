@@ -381,3 +381,95 @@ test("auto dispatch never launches a STOPped model target: fable STOP, sonnet si
     expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { model: "sonnet" } });
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
+
+// ---- billing-tier isolation: a metered key never contaminates prepaid ranking ----
+
+function meteredClaude(account: string): AdapterObservation {
+  const o = claudeAcct(account, 0, { apiKeyBilling: true });
+  return { ...o, snapshot: { ...o.snapshot!, windows: [] } };
+}
+
+test("preferred 'best' and STOP replacement rank prepaid accounts before a quota-less metered key", () => {
+  const pro = claudeAcct("omniping", 85, { planTier: "pro" });   // tight prepaid
+  const max = claudeAcct("rtd", 86, { planTier: "max_20x" });    // tight prepaid, more usable units
+  const api = meteredClaude("api");
+  for (const ev of [pro, max].map(o => evaluateCandidate(o, [], mergeRouterConfig(null), Date.now()))) {
+    expect(ev).toMatchObject({ tier: "prepaid", healthy: true, tight: true });
+  }
+  expect(evaluateCandidate(api, [], mergeRouterConfig(null), Date.now())).toMatchObject({ tier: "metered", healthy: true });
+  // 'best' with the metered key active: the cheaper tier wins, ranked on the capacity basis (Max over Pro).
+  const best = evaluateGate({ config: routerWith({ preferred: "best" }), samples: [], allowMetered: true, preferredAdapter: "claude",
+    observations: [api, pro, max] });
+  expect(best).toMatchObject({ allow: true, account: "rtd", accountStrategy: "capacity" });
+  expect(best.accountNote).toContain("claude@rtd");
+  expect(best.accountNote).not.toContain("claude@api");
+  // STOP replacement (default 'active'): the STOPped prepaid active account yields to prepaid, never the metered key.
+  const stopped = claudeAcct("main", 95, { planTier: "pro" });
+  for (const order of [[stopped, api, pro, max], [stopped, max, pro, api]]) {
+    const d = evaluateGate({ config: mergeRouterConfig(null), samples: [], allowMetered: true, preferredAdapter: "claude", observations: order });
+    expect(d).toMatchObject({ allow: true, account: "rtd" });
+  }
+  // A tight-but-healthy prepaid active account never yields to a non-tight metered key.
+  const tightActive = evaluateGate({ config: mergeRouterConfig(null), samples: [], allowMetered: true, preferredAdapter: "claude",
+    observations: [pro, api] });
+  expect(tightActive.account).toBe("omniping");
+});
+
+test("dispatch fallback ranks prepaid accounts before a quota-less metered key", async () => {
+  const fdir = mkdtempSync(join(tmpdir(), "accounts-tier-"));
+  const prevKey = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "sk-test-not-real";
+  try {
+    const accountsConfigPath = join(fdir, "accounts.json");
+    updateAccounts(accountsConfigPath, c => {
+      c.active.claude = "api";
+      c.accounts.claude = {
+        api: { kind: "claude_config_dir", dir: "/tmp/api" },
+        omniping: { kind: "claude_config_dir", dir: "/tmp/omniping", planTier: "pro" },
+        rtd: { kind: "claude_config_dir", dir: "/tmp/rtd", planTier: "max_20x" },
+      };
+    });
+    // Subscription logins report plan "subscription" (prepaid, tight at 85/86%); the API-key login reports no quota.
+    writeFileSync(join(fdir, "claude.ts"), `
+      export const name = "claude", binary = "echo";
+      export const readLimits = { transport: "cli-stdout", binary: "printenv", args: ["CLAUDE_CONFIG_DIR"] };
+      export function parseLimits(raw) {
+        const dir = raw.trim();
+        if (dir === "/tmp/api") return { windows: [], plan: null, credits: null, limitReached: null };
+        const used = dir === "/tmp/rtd" ? 86 : 85;
+        return { windows: [{ name: "weekly", usedPercent: used, resetsAt: null, windowMinutes: 10080 }],
+          plan: "subscription", credits: null, limitReached: null };
+      }
+      export function buildArgs(p) { return ["echo", p]; }
+      export function injectContract(p) { return p; }
+      export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+    `);
+    writeFileSync(join(fdir, "codex.ts"), `
+      export const name = "codex", binary = "echo";
+      export function buildArgs(p) { return ["echo", p]; }
+      export function injectContract(p) { return p; }
+      export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+    `);
+    const routerConfigPath = join(fdir, "router.json");
+    writeFileSync(routerConfigPath, JSON.stringify({ disabled: ["codex"], profiles: { work: { targets: [{ adapter: "codex" }, { adapter: "claude" }] } } }));
+    const frt = createRuntime({ accountsConfigPath, adaptersDir: fdir, routerConfigPath, quotaSamplesPath: join(fdir, "samples"),
+      cooldownPath: join(fdir, "cooldown"), ledgerPath: join(fdir, "ledger"), budgetPath: join(fdir, "budget"),
+      routeHistoryPath: join(fdir, "routes"), jobStoreOptions: { logDir: fdir } });
+    const calls: { adapter: string; opts: Record<string, unknown> }[] = [];
+    frt.jobStore.dispatch = (unit, _prompt, o = {}) => {
+      calls.push({ adapter: unit.name, opts: { ...o } });
+      return `job_${calls.length}`;
+    };
+    await createUsageTool(frt).handler({ adapter: "claude" });
+    const check = await runGate(frt, { adapter: "codex", profile: "work", candidates: ["codex", "claude"], allowMetered: true, cachedOnly: true });
+    const tiers = Object.fromEntries(check.candidates.filter(c => c.adapter === "claude").map(c => [c.account, [c.tier, c.healthy, c.tight]]));
+    expect(tiers).toEqual({ api: ["metered", true, false], omniping: ["prepaid", true, true], rtd: ["prepaid", true, true] });
+    const r = await createDispatchTool(frt).handler({ adapter: "codex", fallback: ["claude"], profile: "work", prompt: "p", cwd: fdir });
+    expect(r.isError).toBeUndefined();
+    expect(calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd" } });
+  } finally {
+    if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevKey;
+    rmSync(fdir, { recursive: true, force: true });
+  }
+});

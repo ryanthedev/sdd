@@ -15,7 +15,7 @@ import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
-import { accountRankingFor, appendRouteSelection, loadRouterConfig, rankAccountEvaluations } from "../lib/credit-policy.ts";
+import { accountRankingFor, appendRouteSelection, loadRouterConfig, rankAccountEvaluations, tierRankOf } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
   applyExcludeFilter,
@@ -441,21 +441,34 @@ export function createDispatchTool(
               // carries the key of the exact target (model) it judged.
               const fallbackPools = routingAccounts(loadOptionalAccounts(rt.accountsConfigPath), candidateName);
               const activePool = fallbackPools[0];
+              // Billing tier first (prepaid < local < metered), and one account
+              // group per (target, tier): a quota-less metered key can never
+              // force prepaid accounts onto the percentage basis nor outrank a
+              // healthy (even tight) prepaid account.
+              const healthy = check.candidates
+                .filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly)
+                .sort((a, b) => tierRankOf(a.tier) - tierRankOf(b.tier));
+              const groupKey = (c: { targetKey?: string; adapter: string; tier: string }) => `${c.targetKey ?? c.adapter}\u0000${c.tier}`;
               const ranked = rankAccountEvaluations(
-                check.candidates.filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly),
+                healthy,
                 accountRankingFor(routerConfig, profileName, Date.now(),
                   (c) => activePool !== undefined && c.account === activePool.account),
-                (c) => c.targetKey ?? c.adapter,
+                groupKey,
               );
-              // First target in profile order with a healthy account: a STOPped
-              // model (e.g. fable) never launches when a sibling (sonnet) is healthy.
+              // Cheapest tier first; within it, the first target in profile order
+              // with a healthy account: a STOPped model (e.g. fable) never
+              // launches when a sibling (sonnet) is healthy.
               let hit: { target: ProfileTarget; account: string | undefined } | undefined;
-              for (const t of gateTargetsFor(candidateName)) {
-                const top = ranked.find(r => r.group === targetKey(t));
-                if (top) {
-                  hit = { target: t, account: top.candidate.account };
-                  break;
+              const tiers = [...new Set(healthy.map(c => c.tier))];
+              for (const tier of tiers) {
+                for (const t of gateTargetsFor(candidateName)) {
+                  const top = ranked.find(r => r.group === `${targetKey(t)}\u0000${tier}`);
+                  if (top) {
+                    hit = { target: t, account: top.candidate.account };
+                    break;
+                  }
                 }
+                if (hit) break;
               }
               if (!hit) continue;
               pickedAccount = hit.account;

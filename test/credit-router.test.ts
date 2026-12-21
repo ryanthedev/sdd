@@ -998,6 +998,38 @@ describe("capacity-aware routing regressions", () => {
     expect(selectCodexWindows(legacy).map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
   });
 
+  test("Codex bucket matching is one-directional: a shorter model never borrows a longer model bucket", () => {
+    const spark = { usedPercent: 1, windowDurationMins: 300, resetsAt: null };
+    const evalFor = (secondaryUsed: number, model: string) => {
+      const parsed = codex.parseLimits({
+        rateLimitsByLimitId: {
+          codex: { limitId: "codex", primary: { usedPercent: secondaryUsed, windowDurationMins: 300, resetsAt: nowSec + 3600 },
+            secondary: { usedPercent: 99, windowDurationMins: 10080, resetsAt: nowSec + 86400 } },
+          codex_bengalfox: { limitId: "codex_bengalfox", limitName: "GPT-5.3-Codex-Spark", primary: spark },
+        },
+      });
+      return { parsed, ev: evaluateCandidate({ adapter: "codex", binaryPresent: true, snapshot: snap("codex", parsed.windows, "pro") },
+        [], DEFAULT_ROUTER_CONFIG, nowMs, { model }) };
+    };
+    // (a) "gpt-5.3" is contained IN "gpt-5.3-codex-spark", not the reverse: base bucket judges it.
+    const short = evalFor(10, "gpt-5.3");
+    expect(selectCodexWindows(short.parsed.windows, "gpt-5.3").map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
+    expect(short.ev.status).toBe("STOP");
+    expect(short.ev.reason).toContain("codex (secondary) 99%");
+    // (b) the exact Spark model runs on its own healthy bucket even with the base codex bucket exhausted.
+    const exact = evalFor(100, "gpt-5.3-codex-spark");
+    expect(selectCodexWindows(exact.parsed.windows, "gpt-5.3-codex-spark").map((w) => w.bucketId)).toEqual(["codex_bengalfox"]);
+    expect(exact.ev.status).toBe("RUN");
+    // Underscore/hyphen forms of the bucket id are interchangeable.
+    expect(selectCodexWindows(exact.parsed.windows, "codex-bengalfox").map((w) => w.bucketId)).toEqual(["codex_bengalfox"]);
+    // An empty bucket name never wildcard-matches.
+    const empty = [
+      { name: "codex", usedPercent: 10, windowMinutes: 300, resetsAt: null },
+      { name: "", bucketId: "", usedPercent: 1, windowMinutes: 300, resetsAt: null },
+    ];
+    expect(selectCodexWindows(empty, "anything").map((w) => w.name)).toEqual(["codex"]);
+  });
+
   test("auto + model=fable evaluates weekly-fable for the model that will actually run", () => {
     const observations = [
       { adapter: "claude", binaryPresent: true, snapshot: snap("claude", [
