@@ -665,13 +665,18 @@ function isWeeklyReset(prev: SeriesPoint, cur: SeriesPoint): boolean {
  * counts, small jitter adds nothing, and a rise straddling the window edge
  * counts via the last sample at or before `nowSec - windowSeconds`.
  */
-export function usedInWindow(
+/**
+ * The reset-aware points the rolling-window rise is measured over: the series
+ * sorted by time, cut at the last weekly reset, then the last pre-window point
+ * plus every in-window point. Shared by `usedInWindow` and `sdd account status`.
+ */
+export function windowSeries(
   samples: readonly QuotaSample[],
   adapter: string,
   windowName: string,
   nowSec: number,
   windowSeconds: number,
-): number {
+): { points: { t: number; pct: number }[]; lastPct: number | null } {
   const series: SeriesPoint[] = [];
   for (const s of samples) {
     if (s.adapter !== adapter || s.t > nowSec) continue;
@@ -679,7 +684,7 @@ export function usedInWindow(
     if (!w || !Number.isFinite(w.pct)) continue;
     series.push({ t: s.t, pct: w.pct, resetsAt: w.resetsAt });
   }
-  if (series.length === 0) return 0;
+  if (series.length === 0) return { points: [], lastPct: null };
   series.sort((a, b) => a.t - b.t);
 
   let first = 0;
@@ -690,10 +695,20 @@ export function usedInWindow(
   const start = nowSec - windowSeconds;
   const before = seg.filter((p) => p.t <= start);
   const inside = seg.filter((p) => p.t > start);
-  const pts = [...before.slice(-1), ...inside];
-  if (pts.length === 0) return 0;
-  const minPct = Math.min(...pts.map((p) => p.pct));
-  const lastPct = seg[seg.length - 1]!.pct;
+  const points = [...before.slice(-1), ...inside].map((p) => ({ t: p.t, pct: p.pct }));
+  return { points, lastPct: seg[seg.length - 1]!.pct };
+}
+
+export function usedInWindow(
+  samples: readonly QuotaSample[],
+  adapter: string,
+  windowName: string,
+  nowSec: number,
+  windowSeconds: number,
+): number {
+  const { points, lastPct } = windowSeries(samples, adapter, windowName, nowSec, windowSeconds);
+  if (points.length === 0 || lastPct === null) return 0;
+  const minPct = Math.min(...points.map((p) => p.pct));
   return Math.max(0, Number((lastPct - minPct).toFixed(2)));
 }
 

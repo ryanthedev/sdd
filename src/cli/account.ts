@@ -1,6 +1,6 @@
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
 import { createSddHttpClient, type SddHttpClientOptions } from "../daemon/http-client.ts";
 import {
@@ -20,6 +20,7 @@ import {
   judgedWindows,
   readQuotaSamples,
   usedInWindow,
+  windowSeries,
   type AdapterObservation,
   type CandidateEvaluation,
   type QuotaSample,
@@ -102,18 +103,32 @@ function managedHome(path: string, adapter: string, name: string, create: boolea
  * under the same meta-lock, so a loser can never unlink a winner's lock.
  */
 function reserveLogin(path: string, adapter: string, name: string): LoginLock {
+  return reserve(path, [adapter], `.${name}.login.lock`, `Another add or login for ${adapter}@${name} is already in progress`);
+}
+
+/**
+ * Reservation on one canonical credential dir/file, across adapters and names
+ * (`accounts/.dir-<sha256>.lock`), so two adds under different names can never
+ * authenticate into the same `--dir` at once.
+ */
+function reservePath(path: string, canonical: string): LoginLock {
+  const digest = createHash("sha256").update(canonical).digest("hex");
+  return reserve(path, [], `.dir-${digest}.lock`, "Another add for that account directory is already in progress");
+}
+
+function reserve(path: string, under: readonly string[], file: string, message: string): LoginLock {
   const base = dirname(path);
   mkdirSync(base, { recursive: true, mode: 0o700 });
   let dir = realpathSync(base);
-  for (const part of ["accounts", adapter]) {
+  for (const part of ["accounts", ...under]) {
     dir = join(dir, part);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) {
       throw new Error("Refusing redirected managed account directory");
     }
   }
-  const lock = { path: join(dir, `.${name}.login.lock`), token: randomUUID() };
-  const busy = () => new Error(`Another add or login for ${adapter}@${name} is already in progress`);
+  const lock = { path: join(dir, file), token: randomUUID() };
+  const busy = () => new Error(message);
   const create = () => {
     const fd = openSync(lock.path, "wx", 0o600);
     try {
@@ -300,11 +315,36 @@ async function auth(pool: ResolvedAccount, login: boolean, run = runAuth, stdout
   });
   if (login && code !== 0) throw new Error("Interactive login failed");
   // Vendor output can include credentials. Extract only an email identity and a plan tier.
-  const authenticated = code === 0 && !/not (?:logged|signed) in|logged out|"loggedIn"\s*:\s*false/i.test(text);
+  // An interactive login's exit code is its verdict (its output goes to the terminal);
+  // a status check needs affirmative vendor evidence, never just exit 0.
+  const authenticated = code === 0 && (login || affirmativeStatus(adapter, text));
   const identity = authenticated
     ? text.match(/(?:^|["']?email["']?\s*[:=]|(?:logged|signed) in as)\s*["']?([\w.+-]+@[\w.-]+\.[a-z]{2,})/im)?.[1]
     : undefined;
   return { authenticated, identity, planTier: authenticated ? detectPlanTier(adapter, text) : undefined };
+}
+
+/** Affirmative, vendor-specific "authenticated" evidence. Empty or unrecognized output is not. */
+function affirmativeStatus(adapter: string, text: string): boolean {
+  switch (adapter) {
+    case "claude": {
+      const open = text.indexOf("{");
+      const close = text.lastIndexOf("}");
+      if (open < 0 || close < open) return false;
+      try {
+        const parsed: unknown = JSON.parse(text.slice(open, close + 1));
+        return !!parsed && typeof parsed === "object" && "loggedIn" in parsed && parsed.loggedIn === true;
+      } catch {
+        return false;
+      }
+    }
+    case "codex":
+      return /\blogged in\b/i.test(text) && !/\bnot logged in\b/i.test(text);
+    case "agy":
+      return /\bsigned in\b/i.test(text) && !/\bnot signed in\b/i.test(text);
+    default:
+      return false;
+  }
 }
 
 /**
@@ -585,13 +625,9 @@ function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow
   const nowSec = Math.floor(report.nowMs / 1000);
   const start = nowSec - windowSeconds;
   return judgedWindows(r.adapter, snap, report.config, model).map(({ window: w }) => {
-    const points = report.samples
-      .filter((s) => s.adapter === key && s.t <= nowSec && s.windows[w.name] !== undefined)
-      .map((s) => s.t)
-      .sort((a, b) => a - b);
-    const before = points.filter((t) => t <= start).slice(-1);
-    const inside = points.filter((t) => t > start);
-    const used = [...before, ...inside];
+    // Segment at the last weekly reset FIRST (the gate's own series), so a
+    // pre-reset sample never pairs with a post-reset one into a fake 0% rise.
+    const used = windowSeries(report.samples, key, w.name, nowSec, windowSeconds).points.map((p) => p.t);
     // Two samples at one timestamp measure nothing: require distinct times.
     const distinct = new Set(used).size >= 2;
     const coverageHours = distinct ? Math.round(((used[used.length - 1]! - Math.max(used[0]!, start)) / 3600) * 10) / 10 : 0;
@@ -820,7 +856,9 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
     }
     exit = 1;
     if (action === "login") {
-      const pool = resolveAccount(loadAccounts(path), adapter, name);
+      const loaded = loadAccounts(path);
+      const pool = resolveAccount(loaded, adapter, name);
+      const binding = structuredClone(loaded.accounts[adapter]![name]!);
       if (pool.envFile) {
         stdout(`Set ${keyName(adapter)} in ${pool.envFile} (owner-only .env, mode 0600).\n`);
         return 0;
@@ -829,7 +867,7 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       if (pool.planTier === undefined && canDetectTier(adapter)) {
         const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
         if (tier === undefined) stderr("sdd account: login succeeded, but could not detect plan tier\n");
-        else if (persistDetectedTier(path, adapter, name, tier)) {
+        else if (persistDetectedTier(path, adapter, name, binding, tier)) {
           stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
         }
       }
@@ -901,17 +939,59 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
   }
 }
 
-/** Persist a detected tier only when none is set (re-checked under the lock). */
-function persistDetectedTier(path: string, adapter: string, name: string, tier: string): boolean {
+/**
+ * Persist a detected tier only when none is set, and only onto the SAME
+ * credential binding that just logged in (re-checked under the lock): a
+ * concurrent remove + re-add with another dir never inherits the old tier.
+ */
+function persistDetectedTier(path: string, adapter: string, name: string, binding: AccountEntry, tier: string): boolean {
   let wrote = false;
   updateAccounts(path, (config) => {
     const entry = config.accounts[adapter]?.[name];
-    if (entry && entry.planTier === undefined) {
+    if (entry && entry.planTier === undefined && sameBinding(entry, binding)) {
       entry.planTier = tier;
       wrote = true;
     }
   });
   return wrote;
+}
+
+function sameBinding(a: AccountEntry, b: AccountEntry): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "ambient") return true;
+  if (a.kind === "env_file") return b.kind === "env_file" && a.envFile === b.envFile;
+  return b.kind !== "ambient" && b.kind !== "env_file" && a.dir === b.dir;
+}
+
+/** Canonical form of a (possibly not yet existing) credential path. */
+function canonicalPath(target: string): string {
+  const abs = resolve(target);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      return join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+function entryPath(entry: AccountEntry): string | undefined {
+  if (entry.kind === "ambient") return undefined;
+  return entry.kind === "env_file" ? entry.envFile : entry.dir;
+}
+
+/** Refuse a credential dir/file another registered account already points at. */
+function assertUnusedPath(config: ReturnType<typeof loadAccounts>, canonical: string) {
+  for (const entries of Object.values(config.accounts)) {
+    for (const entry of Object.values(entries)) {
+      const p = entryPath(entry);
+      if (p !== undefined && canonicalPath(p) === canonical) {
+        throw new Error("That account directory is already used by another account");
+      }
+    }
+  }
 }
 
 function exists(path: string, adapter: string, name: string) {
@@ -937,22 +1017,76 @@ async function addAccount(a: {
   // concurrent logins into one managed home would overwrite each other's
   // credentials, and an ordinary add must not race an in-flight login.
   const lock = reserveLogin(path, adapter, name);
-  if (!a.login) {
-    let entry: AccountEntry | undefined;
-    try {
+  const locks = [lock];
+  let entry: AccountEntry | undefined;
+  try {
+    if (exists(path, adapter, name)) throw new Error("Account already exists");
+    // The canonical credential dir/file this add will bind. No other account
+    // may already use it, and a second lock keyed by it stops two concurrent
+    // adds under different names from racing into the same --dir.
+    const managed = join(dirname(lock.path), name);
+    const target = a.ambient ? undefined : (a.file ?? (directoryKind(adapter) ? (a.dir ?? managed) : join(managed, ".env")));
+    const canonical = target === undefined ? undefined : canonicalPath(target);
+    if (canonical !== undefined) {
+      locks.push(reservePath(path, canonical));
+      assertUnusedPath(loadAccounts(path), canonical);
+    }
+    const register = (registered: AccountEntry) =>
       updateAccounts(path, (config) => {
         if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
         const entries = config.accounts[adapter]!;
         if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
-        entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
-        applyMetadata(entry, change);
-        entries[name] = entry;
+        if (canonical !== undefined) assertUnusedPath(config, canonical);
+        entries[name] = registered;
         if (a.activate) config.active[adapter] = name;
       });
-    } finally {
-      releaseLogin(lock);
+    if (!a.login) {
+      updateAccounts(path, (config) => {
+        if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+        const entries = config.accounts[adapter]!;
+        if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
+        if (canonical !== undefined) assertUnusedPath(config, canonical);
+        const created = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+        applyMetadata(created, change);
+        entries[name] = created;
+        entry = created;
+        if (a.activate) config.active[adapter] = name;
+      });
+    } else {
+      // A managed home this add creates is removed again if the login fails.
+      const fresh = a.dir === undefined && !lstatSync(managed, { throwIfNoEntry: false });
+      const created = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+      applyMetadata(created, change);
+      const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: created } } }, adapter, name);
+      // Affirmative authentication only: the login must report success AND an
+      // independent status check must confirm it before the account can activate.
+      let loggedIn = false;
+      try {
+        const loginRes = await auth(pool, true, deps.run, a.json);
+        if (loginRes.authenticated) {
+          const statusRes = await auth(pool, false, deps.run);
+          loggedIn = statusRes.authenticated === true;
+          if (loggedIn && created.planTier === undefined && canDetectTier(adapter) && statusRes.planTier !== undefined) {
+            created.planTier = statusRes.planTier;
+          }
+        }
+      } catch {
+        loggedIn = false;
+      }
+      if (!loggedIn) {
+        if (fresh) rmSync(managed, { recursive: true, force: true });
+        throw new Error(
+          `Interactive login failed; ${adapter}@${name} was not registered. Retry: sdd account add ${adapter} ${name} --login`,
+        );
+      }
+      register(created);
+      entry = created;
     }
-    clearLimitsCache();
+  } finally {
+    for (const held of locks.reverse()) releaseLogin(held);
+  }
+  clearLimitsCache();
+  if (!a.login) {
     const hint = entry?.kind === "ambient" ? undefined : next;
     a.print(
       { ok: true, action: "add", adapter, account: name, ...(hint && { next: hint }) },
@@ -960,48 +1094,7 @@ async function addAccount(a: {
     );
     return 0;
   }
-  let entry: AccountEntry;
-  let loggedIn = false;
-  try {
-    if (exists(path, adapter, name)) throw new Error("Account already exists");
-    // A managed home this add creates is removed again if the login fails.
-    const managed = a.dir === undefined ? join(dirname(lock.path), name) : undefined;
-    const fresh = managed !== undefined && !lstatSync(managed, { throwIfNoEntry: false });
-    entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
-    applyMetadata(entry, change);
-    const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
-    // Affirmative authentication only: the login must report success AND an
-    // independent status check must confirm it before the account can activate.
-    try {
-      const loginRes = await auth(pool, true, deps.run, a.json);
-      if (loginRes.authenticated) {
-        const statusRes = await auth(pool, false, deps.run);
-        loggedIn = statusRes.authenticated === true;
-        if (loggedIn && entry.planTier === undefined && canDetectTier(adapter) && statusRes.planTier !== undefined) {
-          entry.planTier = statusRes.planTier;
-        }
-      }
-    } catch {
-      loggedIn = false;
-    }
-    if (!loggedIn) {
-      if (fresh) rmSync(managed, { recursive: true, force: true });
-      throw new Error(
-        `Interactive login failed; ${adapter}@${name} was not registered. Retry: sdd account add ${adapter} ${name} --login`,
-      );
-    }
-    const registered = entry;
-    updateAccounts(path, (config) => {
-      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
-      const entries = config.accounts[adapter]!;
-      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
-      entries[name] = registered;
-      if (a.activate) config.active[adapter] = name;
-    });
-    clearLimitsCache();
-  } finally {
-    releaseLogin(lock);
-  }
+  if (!entry) throw new Error("Account was not registered");
   a.print(
     { ok: true, action: "add", adapter, account: name, login: true, activated: a.activate, ...(entry.planTier !== undefined && { planTier: entry.planTier }) },
     `add ${adapter}@${name} (logged in${a.activate ? ", active" : ""}${entry.planTier !== undefined ? `, plan ${entry.planTier}` : ""})`,

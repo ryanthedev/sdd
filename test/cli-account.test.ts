@@ -117,7 +117,14 @@ test("interactive login and live status isolate each vendor and discard raw auth
             calls.push(cmd.join(" "));
             expect(interactive).toBe(action === "login" && calls.length === 1);
             expect(env[key]).toEndWith("/accounts/" + adapter + "/work");
-            return { code: 0, text: '{"loggedIn":true,"email":"worker@example.org","token":"SECRET"}' };
+            // Each vendor's own affirmative status wording.
+            const text =
+              adapter === "claude"
+                ? '{"loggedIn":true,"email":"worker@example.org","token":"SECRET"}'
+                : adapter === "codex"
+                  ? "Logged in as worker@example.org (token SECRET)"
+                  : "Signed in as worker@example.org (token SECRET)";
+            return { code: 0, text };
           },
           limits: async (_, opts) => {
             expect(opts?.refresh).toBe(true);
@@ -776,4 +783,130 @@ test("standalone login warns, without raw auth output, when the plan tier cannot
     },
   });
   expect((await broken("login", "claude", "work")).err).toContain("could not detect plan tier");
+});
+
+// ---------- canonical dir, affirmative status, reset-aware pace, tier binding ----------
+
+test("add refuses a --dir another account already uses, by canonical path", async () => {
+  const { dir, run, config } = fixture();
+  const home = join(dir, "shared-home");
+  mkdirSync(home);
+  expect((await run("add", "codex", "a", "--dir", home)).code).toBe(0);
+  // Same dir via a symlink and via a non-normalized path, plain add and --login.
+  symlinkSync(home, join(dir, "alias"));
+  let logins = 0;
+  const add = runner(dir, { run: async () => { logins++; return { code: 0, text: "Logged in" }; } });
+  for (const target of [join(dir, "alias"), join(dir, "x/../shared-home")]) {
+    const plain = await add("add", "codex", "b", "--dir", target);
+    expect(plain.code).toBe(1);
+    expect(plain.err).toContain("already used by another account");
+    const login = await add("add", "codex", "c", "--dir", target, "--login");
+    expect(login.code).toBe(1);
+    expect(login.err).toContain("already used by another account");
+  }
+  expect(logins).toBe(0);
+  expect(Object.keys(config().accounts.codex!)).toEqual(["a"]);
+});
+
+test("concurrent add --login under different names into one --dir runs one login", async () => {
+  const { dir, config } = fixture();
+  const home = join(dir, "home");
+  let release!: () => void;
+  const hold = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const loginStarted = new Promise<void>((r) => { started = r; });
+  let logins = 0;
+  const add = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (interactive) {
+        logins++;
+        started();
+        await hold;
+      }
+      return { code: 0, text: "Logged in using ChatGPT" };
+    },
+  });
+  const first = add("add", "codex", "one", "--dir", home, "--login");
+  await loginStarted;
+  const second = await add("add", "codex", "two", "--dir", home, "--login");
+  expect(second.code).toBe(1);
+  expect(second.err).toContain("already in progress");
+  release();
+  expect((await first).code).toBe(0);
+  expect(logins).toBe(1);
+  expect(Object.keys(config().accounts.codex!)).toEqual(["one"]);
+  // Both reservations are released; a later add fails on use, not on a lock.
+  const again = await add("add", "codex", "two", "--dir", home, "--login");
+  expect(again.err).toContain("already used by another account");
+});
+
+test("status needs affirmative vendor evidence: empty, malformed or unrecognized output is unauthenticated", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "claude", "main", "--activate");
+  await run("add", "codex", "main", "--activate");
+  for (const [adapter, text] of [
+    ["claude", ""],
+    ["claude", '{"loggedIn": tru'],
+    ["claude", '{"status":"ok"}'],
+    ["codex", ""],
+    ["codex", "Not logged in"],
+    ["codex", "hello"],
+    ["agy", ""],
+    ["agy", "Not signed in"],
+  ] as const) {
+    const add = runner(dir, { run: async (_c, _e, interactive) => ({ code: 0, text: interactive ? "" : text }) });
+    const res = await add("add", adapter, "next", "--login", "--activate");
+    expect(res.code).toBe(1);
+    expect(config().accounts[adapter]?.next).toBeUndefined();
+    if (adapter !== "agy") expect(config().active[adapter]).toBe("main");
+    const status = runner(dir, {
+      run: async () => ({ code: 0, text }),
+      limits: async () => snapshotOf(adapter, [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }]),
+    });
+    if (adapter !== "agy") {
+      const row = JSON.parse((await status("status", adapter, "main", "--json", "--refresh")).out).accounts[0];
+      expect(row.authenticated).toBe(false);
+    }
+  }
+  const ok = runner(dir, { run: async () => ({ code: 0, text: "Signed in as someone" }) });
+  expect((await ok("add", "agy", "next", "--login")).code).toBe(0);
+});
+
+test("pace: one pre-reset plus one post-reset sample is insufficient history, not a 0% rise", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sample = (hoursAgo: number, pct: number) =>
+    JSON.stringify({ t: nowSec - hoursAgo * 3600, adapter: "claude@a", windows: { weekly: { pct, resetsAt: null } } });
+  writeFileSync(join(dir, "samples.jsonl"), [sample(20, 60), sample(10, 5)].join("\n") + "\n");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    // fetchedAt 1: the live sample predates both seeded ones and sits before the reset.
+    limits: async () => snapshotOf("claude", [{ name: "weekly", usedPercent: 60, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const res = JSON.parse((await status("status", "claude", "a", "--view", "pace", "--json", "--refresh")).out);
+  expect(res.accounts[0].pace[0]).toMatchObject({ window: "weekly", rise24hPct: null, note: "insufficient history" });
+  expect((await status("status", "claude", "a", "--view", "pace")).out).not.toContain("gate 24h");
+});
+
+test("login never writes a detected tier onto a re-created account with another binding", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "claude", "work");
+  const other = join(dir, "other-home");
+  const login = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (!interactive) {
+        // Concurrent remove + re-add of the same name with a different dir.
+        await run("remove", "claude", "work");
+        await run("add", "claude", "work", "--dir", other);
+      }
+      return { code: 0, text: '{"loggedIn":true,"planTier":"max_20x"}' };
+    },
+  });
+  const res = await login("login", "claude", "work");
+  expect(res.code).toBe(0);
+  const entry = config().accounts.claude!.work!;
+  expect(entry.kind === "claude_config_dir" && entry.dir).toBe(other);
+  expect(entry.planTier).toBeUndefined();
+  expect(res.out).not.toContain("Detected plan");
 });
