@@ -340,9 +340,10 @@ function affirmativeStatus(adapter: string, text: string): boolean {
       }
     }
     case "codex":
-      return /\blogged in\b/i.test(text) && !/\bnot logged in\b/i.test(text);
+      // Anchored to a line start: "Not (currently) logged in" never matches.
+      return /^\s*logged in\b/im.test(text);
     case "agy":
-      return /\bsigned in\b/i.test(text) && !/\bnot signed in\b/i.test(text);
+      return /^\s*signed in\b/im.test(text);
     default:
       return false;
   }
@@ -473,6 +474,8 @@ interface StatusRow {
   unit: string | null;
   resetsAt: number | null;
   reason: string;
+  /** The model the gate judged this row with (explicit --model, else the default profile's target). */
+  effectiveModel?: string;
   evaluation: CandidateEvaluation | null;
   observation: AdapterObservation | null;
 }
@@ -506,7 +509,7 @@ async function evaluateStatus(
   });
   const samples = readQuotaSamples(rt.quotaSamplesPath);
   const defaultProfile = getTaskProfile(config.profiles, "default");
-  const evaluated = new Map<ResolvedAccount, { ev: CandidateEvaluation; obs: AdapterObservation }>();
+  const evaluated = new Map<ResolvedAccount, { ev: CandidateEvaluation; obs: AdapterObservation; model?: string }>();
   known.forEach((pool, i) => {
     const obs = observations[i]!;
     // Same model/kind the gate binds: an explicit --model, else the default
@@ -518,6 +521,7 @@ async function evaluateStatus(
     const kind = target?.kind ?? defaultProfile?.kind;
     evaluated.set(pool, {
       obs,
+      ...(model !== undefined && { model }),
       ev: evaluateCandidate(obs, samples, config, evalNowMs, {
         ...(model !== undefined && { model }),
         ...(kind !== undefined && { kind }),
@@ -544,6 +548,7 @@ async function evaluateStatus(
       unit: c?.capacity?.unit ?? null,
       resetsAt: c?.resetsAt ?? null,
       reason: ev?.reason ?? "not a routable adapter (no quota evaluation)",
+      ...(hit?.model !== undefined && { effectiveModel: hit.model }),
       evaluation: ev,
       observation: hit?.obs ?? null,
     });
@@ -599,7 +604,7 @@ function capacityView(report: StatusReport) {
   return lines;
 }
 
-function windowsView(report: StatusReport, model?: string) {
+function windowsView(report: StatusReport) {
   const lines: string[] = [];
   for (const r of report.rows) {
     lines.push(`${label(r)}  ${r.status ?? "-"}  ${r.reason}`);
@@ -608,7 +613,7 @@ function windowsView(report: StatusReport, model?: string) {
       lines.push(`    ${r.observation?.limitsError ? "limits unavailable" : "no quota windows observed"}`);
       continue;
     }
-    const judged = new Map(judgedWindows(r.adapter, snap, report.config, model).map((j) => [j.window, j.stopPct]));
+    const judged = new Map(judgedWindows(r.adapter, snap, report.config, r.effectiveModel).map((j) => [j.window, j.stopPct]));
     for (const w of snap.windows) {
       const stop = judged.get(w);
       const reset = w.resetsAt === null ? "" : `  resets ${formatEta(w.resetsAt * 1000, report.nowMs)}`;
@@ -633,14 +638,14 @@ interface PaceWindow {
  * A rise from fewer than two distinct sample times is not a measurement: report
  * `insufficient history` instead of the evaluator's 0.
  */
-function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow[] {
+function paceFor(r: StatusRow, report: StatusReport): PaceWindow[] {
   const snap = r.observation?.snapshot;
   if (!snap) return [];
   const key = r.evaluation?.poolKey ?? r.adapter;
   const windowSeconds = report.config.pacing.windowSeconds;
   const nowSec = Math.floor(report.nowMs / 1000);
   const start = nowSec - windowSeconds;
-  return judgedWindows(r.adapter, snap, report.config, model).map(({ window: w }) => {
+  return judgedWindows(r.adapter, snap, report.config, r.effectiveModel).map(({ window: w }) => {
     // Segment at the last weekly reset FIRST (the gate's own series), so a
     // pre-reset sample never pairs with a post-reset one into a fake 0% rise.
     const used = windowSeries(report.samples, key, w.name, nowSec, windowSeconds).points.map((p) => p.t);
@@ -663,10 +668,10 @@ function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow
   });
 }
 
-function paceView(report: StatusReport, model?: string) {
+function paceView(report: StatusReport) {
   const lines: string[] = [];
   for (const r of report.rows) {
-    const pace = paceFor(r, report, model);
+    const pace = paceFor(r, report);
     // The gate's 24h figure reads 0 on sparse history; show it only when every judged window is measured.
     const measured = pace.length > 0 && pace.every((p) => p.rise24hPct !== null);
     const gate24h = r.evaluation?.used24hPct;
@@ -683,7 +688,7 @@ function paceView(report: StatusReport, model?: string) {
   return lines;
 }
 
-function rowJson(r: StatusRow, view: View, report: StatusReport, model?: string) {
+function rowJson(r: StatusRow, view: View, report: StatusReport) {
   const base = {
     adapter: r.adapter,
     ...(r.account !== undefined && { account: r.account }),
@@ -698,10 +703,11 @@ function rowJson(r: StatusRow, view: View, report: StatusReport, model?: string)
     unit: r.unit,
     resetsAt: r.resetsAt,
     reason: r.reason,
+    ...(r.effectiveModel !== undefined && { model: r.effectiveModel }),
   };
   if (view === "capacity") return { ...base, quota: r.evaluation?.quota ?? null };
   if (view === "windows") return { ...base, windows: r.observation?.snapshot?.windows ?? [] };
-  if (view === "pace") return { ...base, pace: paceFor(r, report, model) };
+  if (view === "pace") return { ...base, pace: paceFor(r, report) };
   return base;
 }
 
@@ -818,13 +824,13 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         );
         const text =
           view === "capacity" ? capacityView(report)
-          : view === "windows" ? windowsView(report, model)
-          : view === "pace" ? paceView(report, model)
+          : view === "windows" ? windowsView(report)
+          : view === "pace" ? paceView(report)
           : report.rows.map((r) => conciseLine(r, report.nowMs));
         print(
           {
             view,
-            accounts: report.rows.map((r) => rowJson(r, view, report, model)),
+            accounts: report.rows.map((r) => rowJson(r, view, report)),
             ...(view === "capacity" && { poolTotals: report.poolTotals }),
           },
           (report.rows.length ? text : ["No configured accounts"]).join("\n"),
@@ -882,6 +888,12 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       // Same name + canonical-path reservations as add/remove, so a login can
       // never race a remove + add --login on the same home.
       await holding(reserveAccount(path, adapter, name, binding), async () => {
+        // Re-check under the locks: the account must still exist with the
+        // exact same credential binding we reserved, or we refuse to log in.
+        const current = loadAccounts(path).accounts[adapter]?.[name];
+        if (!current || !sameBinding(current, binding)) {
+          throw new Error(`Account ${adapter}@${name} changed or was removed; retry`);
+        }
         await auth(pool, true, deps.run);
         if (pool.planTier === undefined && canDetectTier(adapter)) {
           const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;

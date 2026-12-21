@@ -995,3 +995,49 @@ test("--reserve % (no digits) is a usage error", async () => {
   expect(config().accounts.codex!.work!.reservePct).toBeUndefined();
   expect(Object.keys(config().accounts.codex!)).toEqual(["work"]);
 });
+
+test("status rejects 'Not currently logged in' / 'Not currently signed in' as unauthenticated", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "codex", "main", "--activate");
+  for (const [adapter, text] of [
+    ["codex", "Not currently logged in"],
+    ["agy", "Not currently signed in"],
+  ] as const) {
+    const add = runner(dir, { run: async (_c, _e, interactive) => ({ code: 0, text: interactive ? "" : text }) });
+    expect((await add("add", adapter, "next", "--login", "--activate")).code).toBe(1);
+    expect(config().accounts[adapter]?.next).toBeUndefined();
+  }
+  expect(config().active.codex).toBe("main");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "Not currently logged in" }),
+    limits: async () => snapshotOf("codex", [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const row = JSON.parse((await status("status", "codex", "main", "--json", "--refresh")).out).accounts[0];
+  expect(row.authenticated).toBe(false);
+  // Affirmative forms still pass.
+  const ok = runner(dir, { run: async () => ({ code: 0, text: "Logged in as someone" }) });
+  const good = JSON.parse((await ok("status", "codex", "main", "--json", "--refresh")).out).accounts[0];
+  expect(good.authenticated).toBe(true);
+});
+
+test("--view windows and --view pace judge the customized default profile's model without --model", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "work", "--activate");
+  writeFileSync(join(dir, "router.json"), JSON.stringify({
+    profiles: { default: { targets: [{ adapter: "claude", model: "claude-fable-5-2" }] } },
+  }));
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [
+      { name: "weekly", usedPercent: 20, resetsAt: null, windowMinutes: 10080 },
+      { name: "weekly-fable", usedPercent: 90, resetsAt: null, windowMinutes: 10080 },
+    ]),
+  });
+  const windows = (await status("status", "claude", "work", "--view", "windows", "--refresh")).out;
+  expect(windows).toMatch(/\* weekly-fable {2}used 90% \/ stop/);
+  const pace = JSON.parse((await status("status", "claude", "work", "--view", "pace", "--json", "--refresh")).out);
+  expect(pace.accounts[0].model).toBe("claude-fable-5-2");
+  expect(pace.accounts[0].pace.map((p: { window: string }) => p.window)).toContain("weekly-fable");
+  const paceText = (await status("status", "claude", "work", "--view", "pace", "--refresh")).out;
+  expect(paceText).toContain("weekly-fable");
+});
