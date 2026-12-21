@@ -26,7 +26,8 @@
  * missing (2xx without usage, unreadable body, timeout, caller abort in
  * flight) is charged UNKNOWN_COST_CHARGE_USD, never $0.
  *
- * KEY: `GEMINI_API_KEY` from the environment, else a `GEMINI_API_KEY=` line in
+ * KEY: A selected account file is exclusive. Otherwise use `GEMINI_API_KEY`
+ * from the environment, else a `GEMINI_API_KEY=` line in
  * `$XDG_CONFIG_HOME/sdd/.env` (default `~/.config/sdd/.env`), read on every
  * call — never the job cwd's `.env`. The key lives only in a closure; it is
  * sent in a header (never the URL) and is redacted from every error text.
@@ -39,6 +40,7 @@
  * DATA EGRESS: every part of the item, including the bytes of any local file
  * it names, is sent to Google.
  */
+import { readAccountEnvFile } from "../../lib/accounts.ts";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -87,6 +89,7 @@ export type GeminiFetch = (
 export type GeminiKeyResolver = () => string | null;
 
 export interface GeminiDecisionProviderOpts {
+  envFile?: string;
   fetch?: GeminiFetch;
   resolveKey?: GeminiKeyResolver;
   /** Reads a local media file (default `readFileSync`). */
@@ -100,6 +103,7 @@ export interface GeminiDecisionProviderOpts {
 // ── Key resolution ──────────────────────────────────────────────────────────
 
 export interface GeminiKeySources {
+  accountEnvFile?: string;
   env?: Readonly<Record<string, string | undefined>>;
   /** The .env file to read when the env has no key. */
   envFile?: string;
@@ -116,8 +120,15 @@ export function geminiEnvFilePath(env: Readonly<Record<string, string | undefine
 // `GEMINI_API_KEY=` could capture the NEXT line's value as the key.
 const ENV_LINE_RE = /^[ \t]*(?:export[ \t]+)?GEMINI_API_KEY[ \t]*=[ \t]*["']?([^"'\s#]+)["']?[ \t]*(?:#.*)?$/m;
 
-/** Resolve GEMINI_API_KEY: the env first, then the user-level sdd `.env`. Never throws. */
+/** An account file is exclusive. Otherwise check the environment then the user .env. Never throws. */
 export function resolveGeminiApiKey(sources: GeminiKeySources = {}): string | null {
+  if (sources.accountEnvFile !== undefined) {
+    try {
+      return ENV_LINE_RE.exec(readAccountEnvFile(sources.accountEnvFile))?.[1] ?? null;
+    } catch {
+      return null;
+    }
+  }
   const env = sources.env ?? process.env;
   const fromEnv = env.GEMINI_API_KEY?.trim();
   if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
@@ -465,7 +476,9 @@ function chunk<T>(xs: readonly T[], n: number): T[][] {
 
 export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = {}): DecisionProvider {
   const doFetch: GeminiFetch = opts.fetch ?? ((url, init) => fetch(url, init));
-  const resolveKey: GeminiKeyResolver = opts.resolveKey ?? (() => resolveGeminiApiKey());
+  const resolveKey: GeminiKeyResolver = opts.envFile !== undefined
+    ? () => resolveGeminiApiKey({ accountEnvFile: opts.envFile })
+    : opts.resolveKey ?? (() => resolveGeminiApiKey());
   const readFile = opts.readFile ?? ((p: string): Uint8Array => readFileSync(p));
   const fileSize = opts.fileSize ?? ((p: string): number => statSync(p).size);
   const endpoint = opts.endpoint ?? GEMINI_DECISIONS_ENDPOINT;
@@ -572,6 +585,7 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
   }
 
   return {
+    withEnvFile: envFile => createGeminiDecisionProvider({ ...opts, envFile }),
     name: GEMINI_DECISIONS_PROVIDER,
     defaultModel: GEMINI_DECISION_MODEL,
     models: GEMINI_DECISION_MODELS,
@@ -585,7 +599,7 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
     },
 
     async evaluateItem(input: DecisionEvaluateInput): Promise<DecisionItemResult> {
-      const id = input.item.id;
+      let id = input.item.id;
       const t0 = performance.now();
       const failItem = (errorCode: DecisionErrorCode, retryable: boolean, error: string, usage?: DecisionUsage, retryAfterMs?: number): DecisionItemResult => ({
         id,
@@ -610,9 +624,11 @@ export function createGeminiDecisionProvider(opts: GeminiDecisionProviderOpts = 
 
       const key = safeKey();
       if (key === null) {
+        if (opts.envFile !== undefined) return failItem("auth", false, "auth: account GEMINI_API_KEY missing or unreadable");
         return failItem("auth", false, `auth: GEMINI_API_KEY is not set in the environment or in ${sanitizeGeminiText(geminiEnvFilePath(), null)}`);
       }
 
+      if (id.includes(key)) id = "[redacted]";
       let blocks: WireBlock[];
       try {
         blocks = toWireBlocks(input.item.parts, readFile, fileSize);

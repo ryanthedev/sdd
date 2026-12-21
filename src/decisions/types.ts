@@ -137,6 +137,7 @@ export interface DecisionItem {
 // ── Request ─────────────────────────────────────────────────────────────────
 
 export interface DecisionRequest {
+  account?: string;
   /** Provider name (e.g. "gemini-decisions"); absent = caller/router picks. */
   provider?: string;
   /** Model id; absent = the provider's `defaultModel`. */
@@ -246,6 +247,7 @@ export interface DecisionSummary {
 }
 
 export interface DecisionResponse {
+  account?: string;
   provider: string;
   model: string;
   /** `native` = probabilities from the model's own distribution; `verbalized` = self-reported. */
@@ -282,6 +284,7 @@ export interface DecisionEvaluateInput {
 }
 
 export interface DecisionProvider {
+  withEnvFile?(envFile: string): DecisionProvider;
   /** Unique name; also the budget-file block and ledger adapter name. */
   readonly name: string;
   readonly defaultModel: string;

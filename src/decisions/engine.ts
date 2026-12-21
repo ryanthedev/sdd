@@ -3,7 +3,7 @@
  * decision provider, gate the spend fail-closed, run the items with bounded
  * concurrency, and account for what was billed.
  *
- *   routeDecisionProvider(required, opts)  PURE apart from reading the budget
+ *   routeDecisionProvider(required, opts)  PURE apart from reading accounts, the budget
  *       file, the spend ledger and the cooldown store (all injectable paths).
  *       Candidates come from the provider registry (`gemini-decisions`,
  *       `openai-decisions`); each must declare every required modality, have a
@@ -33,6 +33,7 @@
  */
 import { realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { accountNameSchema, defaultAccountsConfigPath, loadAccounts, resolveAccount, type AccountsConfig } from "../lib/accounts.ts";
 import { activeCooldown, defaultCooldownPath, recordCooldown } from "../lib/cooldown.ts";
 import { newJobId } from "../lib/ids.ts";
 import { appendLedger, budgetPath as defaultBudgetPath, ledgerPath as defaultLedgerPath, readLedgerChecked, UNKNOWN_COST_CHARGE_USD } from "../lib/ledger.ts";
@@ -125,6 +126,8 @@ export interface DecisionRouteSkip {
 }
 
 export interface DecisionRouteOpts {
+  accounts?: AccountsConfig;
+  account?: string;
   /** Override: "auto" | "gemini" | "openai" | a full provider name. Absent = auto. */
   provider?: string;
   /** The providers to choose from (default: `discoverDecisionProviders()`). */
@@ -150,7 +153,7 @@ export interface DecisionRouteOpts {
 }
 
 export type DecisionRouteResult =
-  | { ok: true; provider: DecisionProvider; model: string; budget: DecisionBudgetCheck; skipped: DecisionRouteSkip[] }
+  | { ok: true; provider: DecisionProvider; poolKey: string; account?: string; model: string; budget: DecisionBudgetCheck; skipped: DecisionRouteSkip[] }
   | { ok: false; code: DecisionEngineErrorCode; error: string; skipped: DecisionRouteSkip[] };
 
 const SKIP_TO_CODE: Readonly<Record<DecisionSkipReason, DecisionEngineErrorCode>> = {
@@ -211,8 +214,15 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
   const cooldownPath = opts.cooldownPath ?? defaultCooldownPath();
   const cap = opts.requestedCapUsd ?? DEFAULT_MAX_COST_USD;
 
+  let accounts: AccountsConfig;
+  try {
+    accounts = opts.accounts ?? loadAccounts();
+  } catch {
+    return { ok: false, code: "not_configured", error: "Cannot read decision accounts configuration", skipped };
+  }
+
   for (const name of order) {
-    const p = byName.get(name);
+    let p = byName.get(name);
     if (p === undefined) continue;
     const skip = (reason: DecisionSkipReason, detail: string): void => {
       skipped.push({ provider: name, reason, detail });
@@ -239,11 +249,29 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
       skip("invalid_model", `${name} does not serve the requested model; supported: ${p.models.join(", ")}`);
       continue;
     }
-    if (!safeConfigured(p)) {
-      skip("not_configured", `${name} has no API key configured`);
+    let resolved;
+    try {
+      resolved = resolveAccount(accounts, name, opts.account);
+    } catch {
+      skip("not_configured", `${name} has no matching account`);
       continue;
     }
-    const cd = activeCooldown(name, cooldownPath, now);
+    const { poolKey, account, envFile } = resolved;
+    if (resolved.kind === "ambient") {
+      if (!safeConfigured(p)) {
+        skip("not_configured", `${name} has no API key configured`);
+        continue;
+      }
+    } else {
+      const bound = envFile !== undefined ? p.withEnvFile?.(envFile) : undefined;
+      if (!bound || !safeConfigured(bound)) {
+        const error = `${name} account requires a readable, user-owned, non-symlink 0600 env file with its API key`;
+        skip("not_configured", error);
+        return { ok: false, code: "not_configured", error, skipped };
+      }
+      p = bound;
+    }
+    const cd = activeCooldown(poolKey, cooldownPath, now);
     if (cd !== undefined) {
       skip("cooldown", `${name} is cooling down until ${new Date(cd.untilMs).toISOString()} (${cd.reason})`);
       continue;
@@ -262,7 +290,7 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
       skip("budget_refused", budget.reason ?? `${name} budget refused`);
       continue;
     }
-    return { ok: true, provider: p, model, budget, skipped };
+    return { ok: true, provider: p, poolKey, ...(account && { account }), model, budget, skipped };
   }
 
   const reasons = [...new Set(skipped.filter((s) => s.reason !== "excluded").map((s) => s.reason))];
@@ -279,7 +307,8 @@ export function routeDecisionProvider(required: DecisionModalities, opts: Decisi
 
 // ── Batch ───────────────────────────────────────────────────────────────────
 
-export interface DecisionBatchOpts extends Omit<DecisionRouteOpts, "estimateFor" | "reservedFor" | "requestedCapUsd" | "exclude" | "model" | "now"> {
+export interface DecisionBatchOpts extends Omit<DecisionRouteOpts, "accounts" | "account" | "estimateFor" | "reservedFor" | "requestedCapUsd" | "exclude" | "model" | "now"> {
+  accountsConfigPath?: string;
   /** The job cwd: `outputPath` must stay inside it; recorded in the ledger. */
   cwd: string;
   /** Max items in flight. Default min(request.concurrency, DEFAULT_ENGINE_CONCURRENCY), clamped 1..MAX_CONCURRENCY. */
@@ -299,6 +328,7 @@ export interface DecisionBatchOpts extends Omit<DecisionRouteOpts, "estimateFor"
 }
 
 export interface DecisionProviderUsage {
+  account?: string;
   provider: string;
   model: string;
   items: number;
@@ -311,6 +341,7 @@ export type DecisionBatchOutcome =
   | {
       ok: true;
       dryRun: true;
+      account?: string;
       provider: string;
       model: string;
       estimate: DecisionEstimate;
@@ -546,6 +577,8 @@ function toUsageRecord(model: string, u: DecisionUsage, items: number, ok: numbe
 }
 
 interface ActiveProvider {
+  account?: string;
+  poolKey: string;
   provider: DecisionProvider;
   model: string;
   /** Ledger-only daily/monthly headroom at admission; shared holds are counted against it per item. */
@@ -580,8 +613,27 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     return { ok: false, code: "invalid_request", error: "a decision batch needs at least one item and one question", skipped: [] };
   }
 
+  if (request.account !== undefined && !accountNameSchema.safeParse(request.account).success) {
+    return { ok: false, code: "invalid_request", error: "invalid account name", skipped: [] };
+  }
+  const configPath = opts.accountsConfigPath ?? defaultAccountsConfigPath();
+  let accounts: AccountsConfig;
+  try {
+    accounts = loadAccounts(configPath);
+  } catch {
+    return { ok: false, code: "not_configured", error: "Cannot read decision accounts configuration", skipped: [] };
+  }
   const ledgerCanon = canonical(ledgerFile);
   const forbidden = [ledgerCanon, canonical(cooldownPath), canonical(opts.budgetPath ?? defaultBudgetPath())];
+
+  if (opts.outputPath !== undefined) {
+    forbidden.push(canonical(configPath));
+    for (const entries of Object.values(accounts.accounts)) {
+      for (const entry of Object.values(entries)) {
+        if (entry.kind === "env_file") forbidden.push(canonical(entry.envFile));
+      }
+    }
+  }
 
   // Barricade the output path before any routing or spend.
   let outputPath: string | undefined;
@@ -589,7 +641,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     try {
       outputPath = resolveDecisionOutputPath(opts.outputPath, opts.cwd, opts.allowOutsidePaths === true);
       if (forbidden.includes(canonical(outputPath))) {
-        throw new TypeError(`decisions: outputPath must not be the spend ledger, cooldown store or budget file: ${opts.outputPath}`);
+        throw new TypeError(`decisions: outputPath must not be the spend ledger, cooldown store, budget file or account file: ${opts.outputPath}`);
       }
     } catch (e) {
       return { ok: false, code: "invalid_output_path", error: e instanceof Error ? e.message : String(e), skipped: [] };
@@ -612,6 +664,8 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
 
   const routeOpts = (exclude: string[], items: readonly DecisionItem[], model: string | undefined, capUsd: number, provider: string | undefined): DecisionRouteOpts => ({
     providers,
+    accounts,
+    account: request.account,
     ...(provider !== undefined ? { provider } : {}),
     ...(opts.preference !== undefined ? { preference: opts.preference } : {}),
     ...(opts.disabled !== undefined ? { disabled: opts.disabled } : {}),
@@ -651,6 +705,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
         ts: clock(),
         jobId: opts.jobId ?? newJobId(),
         adapter: first.provider.name,
+        account: first.account,
         kind: DECISION_LEDGER_KIND,
         cwd: resolve(opts.cwd),
         state: "done",
@@ -669,7 +724,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
       },
       ledgerFile,
     );
-    const outcome: DecisionBatchOutcome = { ok: true, dryRun: true, provider: first.provider.name, model: first.model, estimate: est, budget: first.budget, skipped };
+    const outcome: DecisionBatchOutcome = { ok: true, dryRun: true, ...(first.account && { account: first.account }), provider: first.provider.name, model: first.model, estimate: est, budget: first.budget, skipped };
     if (outputPath !== undefined) {
       writeArtifact(outputPath, outcome, { cwd: opts.cwd, allowOutside: opts.allowOutsidePaths === true, forbidden });
     }
@@ -678,14 +733,15 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
 
   // ── Run. The primary's hold is opened in the same synchronous step as its ledger read.
   const holds: Array<{ key: string; hold: BudgetHold }> = [];
-  const admit = (provider: DecisionProvider, model: string, budget: DecisionBudgetCheck, of: readonly Slot[]): ActiveProvider => {
+  const admit = (route: Extract<DecisionRouteResult, { ok: true }>, of: readonly Slot[]): ActiveProvider => {
+    const { provider, model, budget, account, poolKey } = route;
     const perItemUsd = perItemUsdOf(provider, model, of);
     const key = budgetKey(ledgerCanon, provider.name);
     const hold = openHold(key, new Map(perItemUsd));
     holds.push({ key, hold });
-    return { provider, model, limitUsd: ledgerHeadroomUsd(budget), perItemUsd, key, hold };
+    return { provider, model, account, poolKey, limitUsd: ledgerHeadroomUsd(budget), perItemUsd, key, hold };
   };
-  const primary = admit(first.provider, first.model, first.budget, slots);
+  const primary = admit(first, slots);
   try {
     return await runAdmitted(primary);
   } finally {
@@ -701,7 +757,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     const rowFor = (a: ActiveProvider): DecisionProviderUsage => {
       let row = providerRows.get(a.provider.name);
       if (row === undefined) {
-        row = { provider: a.provider.name, model: a.model, items: 0, ok: 0, failed: 0, usage: { ...ZERO_USAGE } };
+        row = { provider: a.provider.name, ...(a.account && { account: a.account }), model: a.model, items: 0, ok: 0, failed: 0, usage: { ...ZERO_USAGE } };
         providerRows.set(a.provider.name, row);
       }
       return row;
@@ -726,7 +782,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
       const code = !r.ok && r.errorCode !== undefined ? r.errorCode : "quota";
       const retryAfter = !r.ok ? r.retryAfterMs : undefined;
       // Fixed reason token: the provider's error text never reaches the cooldown store.
-      recordCooldown(from.provider.name, `decisions: ${code} wall`, retryAfter, cooldownPath, clock());
+      recordCooldown(from.poolKey, `decisions: ${code} wall`, retryAfter, cooldownPath, clock());
       // Nothing more goes to `from`: drop its estimate hold for the unsent items.
       from.hold.held = 0;
       from.hold.heldSlots.clear();
@@ -739,7 +795,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
       skipped.push(...next.skipped.filter((s) => s.reason !== "excluded"));
       if (!next.ok) return stop("circuit");
       tried.push(next.provider.name);
-      active = admit(next.provider, next.model, next.budget, remaining);
+      active = admit(next, remaining);
     };
 
     const worker = async (): Promise<void> => {
@@ -868,6 +924,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
     const usage = byProvider.reduce<DecisionUsage>((acc, row) => addUsage(acc, row.usage), { ...ZERO_USAGE });
     const response: DecisionResponse = {
       provider: primaryProvider.provider.name,
+      ...(primaryProvider.account && { account: primaryProvider.account }),
       model: primaryProvider.model,
       calibration: "native",
       results: ordered,
@@ -899,6 +956,7 @@ export async function runDecisionBatch(request: DecisionRequest, opts: DecisionB
             ts,
             jobId,
             adapter: row.provider,
+            account: row.account,
             kind: DECISION_LEDGER_KIND,
             cwd: resolve(opts.cwd),
             state: summary.failed === 0 && summary.skipped === 0 ? "done" : "failed",

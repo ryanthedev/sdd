@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 
-const nameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
+export const accountNameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const localPath = z.string().refine(value => isAbsolute(value) && !value.includes("\0"));
 const routing = { explicitOnly: z.boolean().optional(), priority: z.number().optional() };
 const entrySchema = z.discriminatedUnion("kind", [
@@ -17,14 +17,14 @@ const entrySchema = z.discriminatedUnion("kind", [
 ]);
 const schema = z.strictObject({
   version: z.literal(1),
-  active: z.record(nameSchema, nameSchema),
-  accounts: z.record(nameSchema, z.record(nameSchema, entrySchema)),
+  active: z.record(accountNameSchema, accountNameSchema),
+  accounts: z.record(accountNameSchema, z.record(accountNameSchema, entrySchema)),
 });
 export type AccountEntry = z.infer<typeof entrySchema>;
 export type AccountsConfig = z.infer<typeof schema>;
 
 function checkName(value: string): string {
-  if (!nameSchema.safeParse(value).success) throw new Error("Invalid adapter or account name");
+  if (!accountNameSchema.safeParse(value).success) throw new Error("Invalid adapter or account name");
   return value;
 }
 

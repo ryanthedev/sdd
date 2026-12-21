@@ -29,6 +29,7 @@
  * (`ParseDecisionRequestOpts.allowOutsidePaths`) lifts containment, and
  * credential-directory refusal is unconditional either way.
  */
+import { accountNameSchema } from "../lib/accounts.ts";
 import { statSync } from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { realpathOrNearest, resolveContainedPath } from "../lib/path-barricade.ts";
@@ -356,6 +357,7 @@ function parseItem(raw: unknown, i: number, policy: PathPolicy, defaultResolutio
 // ── Request ─────────────────────────────────────────────────────────────────
 
 export interface ParseDecisionRequestOpts {
+  account?: string;
   /** The job cwd; relative paths resolve here unless `baseDir` is given. */
   cwd: string;
   /** The request file's directory (legacy: relative media paths resolve here). Also an allowed root. */
@@ -412,10 +414,13 @@ export function parseDecisionRequest(raw: unknown, opts: ParseDecisionRequestOpt
     fail("concurrency must be a positive integer");
   }
   if (raw.provider !== undefined && !nonEmptyString(raw.provider)) fail("provider must be a non-empty string");
+  const account = opts.account !== undefined ? opts.account : raw.account;
+  if (account !== undefined && !accountNameSchema.safeParse(account).success) fail("invalid account name");
   const model = opts.model ?? raw.model;
   if (model !== undefined && !nonEmptyString(model)) fail("model must be a non-empty string");
 
   return {
+    ...(typeof account === "string" ? { account } : {}),
     ...(typeof raw.provider === "string" ? { provider: raw.provider } : {}),
     ...(typeof model === "string" ? { model } : {}),
     questions,
