@@ -720,6 +720,7 @@ describe("task profiles, weights, exclude, panel, and route history in the gate"
     const d = evaluateGate({ profile: "nope", observations: [plain("agy")], samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs });
     expect(d.allow).toBe(false);
     expect(d.decision).toBe("STOP");
+    expect(d.policyRefusal).toBe(true);
     expect(d.reason).toContain('unknown profile "nope"');
   });
 

@@ -281,6 +281,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       });
       const out: RouteDecision = {
         tier: decision.tier,
+        ...(decision.policyRefusal ? { policyRefusal: true } : {}),
         allow: decision.allow,
         profile: decision.profile ?? req.profile ?? "default",
         adapter: decision.adapter,

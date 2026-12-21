@@ -11,8 +11,9 @@
  * `ctx.date.now`). No direct I/O, timers, or wall-clock calls occur outside
  * those boundaries.
  */
-import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { chmodSync, constants, copyFileSync, mkdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { artifactDigest } from "../lib/jobs.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 import { dispatchMedia, type DispatchMedia } from "../lib/modalities.ts";
@@ -267,18 +268,28 @@ export function formatSignalPayload(payload: unknown): string {
  * verbatim so literal `{{...}}` syntax in prompts is never corrupted.
  */
 export function interpolateTemplate(template: string, context: TemplateContext): string {
-  const withSteps = template.replace(/\{\{\s*steps\.([^}\s]+?)\.summary\s*\}\}/g, (match, rawKey: string) => {
-    const entry = Object.prototype.hasOwnProperty.call(context.steps, rawKey) ? context.steps[rawKey] : undefined;
-    return entry !== undefined ? entry.summary : match;
-  });
-  return withSteps.replace(/\{\{\s*signals\.([^}\s]+?)\s*\}\}/g, (match, rawName: string) => {
-    if (!Object.prototype.hasOwnProperty.call(context.signals, rawName)) return match;
-    return formatSignalPayload(context.signals[rawName]);
+  return renderTemplate(template, context, false);
+}
+
+// Match only the original template. Inserted values are opaque, even if they
+// contain another workflow reference or literal template-language syntax.
+function renderTemplate(template: string, context: TemplateContext, strict = true): string {
+  return template.replace(/\{\{\s*(steps|signals)\.([^{}\s]+?)\s*\}\}/g, (match, namespace: string, name: string) => {
+    if (namespace === "signals" && Object.hasOwn(context.signals, name)) {
+      return formatSignalPayload(context.signals[name]);
+    }
+    if (namespace === "steps" && name.endsWith(".summary")) {
+      const key = name.slice(0, -".summary".length);
+      const entry = Object.hasOwn(context.steps, key) ? context.steps[key] : undefined;
+      if (entry) return entry.summary;
+    }
+    if (strict) throw new TerminalError("RunWorkflow: unresolved template reference", { errorCode: 400 });
+    return match;
   });
 }
 
 function rejectTemplates(value: unknown): void {
-  if (typeof value === "string" && value.includes("{{")) {
+  if (typeof value === "string" && /\{\{\s*(?:steps|signals)\./.test(value)) {
     throw new TerminalError("RunWorkflow: unresolved or forbidden template reference", { errorCode: 400 });
   }
   if (value && typeof value === "object") {
@@ -297,8 +308,42 @@ type ArtifactStep = {
 };
 type ArtifactSteps = Readonly<Record<string, ArtifactStep>>;
 
+// A producer can replace its file while the consumer is running. Verify the
+// private copy that the consumer will open. JobStore fingerprints media paths,
+// so keep these stable for the same journaled dispatch attempt.
+class ArtifactSnapshots {
+  private directory?: string;
+  private readonly files: string[] = [];
+
+  constructor(private readonly scope: string) {}
+
+  copy(root: string, file: string): string {
+    if (!this.directory) {
+      const id = createHash("sha256").update(this.scope).digest("hex");
+      const directory = join(root, `.workflow-${id}`);
+      mkdirSync(directory, { mode: 0o700 });
+      this.directory = directory;
+    }
+    const path = join(this.directory, `${this.files.length}${extname(file)}`);
+    copyFileSync(file, path, constants.COPYFILE_EXCL);
+    this.files.push(path);
+    chmodSync(path, 0o400);
+    return path;
+  }
+
+  cleanup(): void {
+    try {
+      for (const file of this.files) unlinkSync(file);
+      if (this.directory) rmdirSync(this.directory);
+    } catch (err) {
+      // Never retry a paid call because local cleanup failed.
+      throw new TerminalError(`RunWorkflow: artifact cleanup failed: ${String(err)}`, { errorCode: 500 });
+    }
+  }
+}
+
 /** Only call inside ctx.run. A path reference must name one complete upstream file. */
-export function resolveArtifactPath(value: string, cwd: string | undefined, steps: ArtifactSteps): string {
+export function resolveArtifactPath(value: string, cwd: string | undefined, steps: ArtifactSteps, snapshots?: ArtifactSnapshots): string {
   if (!value.includes("{{")) return value;
   const match = /^\{\{\s*steps\.([^{}\s]+?)\.artifacts(?:\[(\d+)\]|\.(\d+))\s*\}\}$/.exec(value);
   const key = match?.[1];
@@ -319,10 +364,12 @@ export function resolveArtifactPath(value: string, cwd: string | undefined, step
     }
     resolveContainedPath("RunWorkflow", file, root, "artifact");
     const digests = output.artifactDigests;
-    if (digests && (digests[file] ?? digests[path]) !== artifactDigest(file)) {
+    if (!digests) return file;
+    const verified = snapshots ? snapshots.copy(root, file) : file;
+    if ((digests[file] ?? digests[path]) !== artifactDigest(verified)) {
       throw new Error("artifact digest mismatch");
     }
-    return file;
+    return verified;
   } catch (err) {
     throw new TerminalError(`RunWorkflow: invalid artifact: ${err instanceof Error ? err.message : String(err)}`, { errorCode: 400 });
   }
@@ -335,11 +382,12 @@ export function resolveArtifactPath(value: string, cwd: string | undefined, step
 export function interpolateDecisionItems(
   items: readonly DecisionItem[],
   context: TemplateContext,
+  strict = false,
 ): DecisionItem[] {
   return items.map((item) => ({
     ...item,
     parts: item.parts.map((part) =>
-      part.type === "text" ? { ...part, text: interpolateTemplate(part.text, context) } : part,
+      part.type === "text" ? { ...part, text: renderTemplate(part.text, context, strict) } : part,
     ),
   }));
 }
@@ -375,15 +423,22 @@ export function formatDecisionSummary(response: DecisionResponse): string {
     .join("\n");
 }
 
-type WorkflowDispatchResult = HarnessDispatchOutput & { billingTier?: RouteDecision["tier"] };
+type WorkflowDispatchResult =
+  | (HarnessDispatchOutput & { billingTier?: RouteDecision["tier"] })
+  | { status: "unavailable"; summary: string };
+
+function requiresMeteredConsent(tier: RouteDecision["tier"]): boolean {
+  return tier !== "prepaid" && tier !== "local";
+}
 
 // Only a definite quota refusal can start a new attempt. Metered jobs without
 // usage accounting may already have submitted work before encountering quota.
 function canRetryQuota(output: WorkflowDispatchResult): boolean {
+  if (output.status === "unavailable") return true; // No submission occurred.
   if (output.status !== "failed" || (output.errorCode !== "quota" && output.errorCode !== "rate_limit")) return false;
   if (output.artifacts.length > 0) return false;
   const usage = output.usage;
-  if (!usage) return output.billingTier !== "metered";
+  if (!usage) return !requiresMeteredConsent(output.billingTier);
   return usage.calls === 0 && !usage.unknownCalls && !usage.costUsd;
 }
 
@@ -761,8 +816,18 @@ function buildDispatchInput(
   };
 }
 
+function checkRoutePolicy(decision: RouteDecision, allowMetered = false): void {
+  if (!allowMetered && requiresMeteredConsent(decision.tier)) {
+    throw new TerminalError("routing refused: allowMetered required", { errorCode: 400 });
+  }
+  if (decision.policyRefusal) {
+    throw new TerminalError(`routing refused: ${decision.reason}`, { errorCode: 400 });
+  }
+}
+
 function targetFromDecision(decision: RouteDecision, allowMetered = false): RouteTarget | null {
-  if (!decision.allow || (decision.tier === "metered" && !allowMetered)) return null;
+  checkRoutePolicy(decision, allowMetered);
+  if (!decision.allow) return null;
   if (decision.target) return decision.target;
   const adapter = decision.recommendedAdapter ?? decision.adapter;
   return adapter ? { adapter } : null;
@@ -780,33 +845,47 @@ async function executeHarnessMemoized(
   attempt: number,
   dispatchInput: HarnessDispatchInput,
 ): Promise<WorkflowDispatchResult> {
+  // Journal the gate separately. A crash after submission must replay the
+  // same attempt, even if the adapter has since entered cooldown.
+  const decision = autoRoute ?? await ctx.run(`${runName}:gate`, async () => {
+    try {
+      return await exec.route({
+        adapter: dispatchInput.adapter,
+        candidates: [dispatchInput.adapter],
+        profile: step.profile,
+        kind: dispatchInput.kind,
+        model: dispatchInput.model,
+        allowMetered: step.allowMetered === true,
+      });
+    } catch (err) {
+      if (err instanceof DaemonExecutorError) {
+        throw new TerminalError(err.message, { errorCode: daemonExecutorErrorCodeToStatus(err.code) });
+      }
+      throw err;
+    }
+  });
   return ctx.run(runName, async () => {
     try {
       // Encode the tuple so separators in user-supplied keys cannot collide.
       const tuple = ["RunWorkflow", ctx.key, step.key, attempt];
       if (step.idempotencyKey !== undefined) tuple.push(step.idempotencyKey);
       const input = { ...dispatchInput, idempotencyKey: JSON.stringify(tuple) };
-      for (const field of ["images", "audio", "video"] as const) {
-        const paths = input[field];
-        if (paths) input[field] = paths.map((path) => resolveArtifactPath(path, input.cwd, steps));
-      }
-      // Preferred adapters bypass auto-ranking, including its metered filter.
-      const decision = autoRoute ?? await exec.route({
-        adapter: input.adapter,
-        candidates: [input.adapter],
-        profile: step.profile,
-        kind: input.kind,
-        model: input.model,
-        allowMetered: step.allowMetered === true,
-      });
-      if (decision.tier === "metered" && !step.allowMetered) {
-        throw new TerminalError(`routing refused for ${input.adapter}: allowMetered required`, { errorCode: 400 });
-      }
-      if (!decision.allow || (!autoRoute && decision.adapter !== input.adapter)) {
+      checkRoutePolicy(decision, step.allowMetered);
+      if (!autoRoute && decision.adapter !== input.adapter) {
         throw new TerminalError(`routing refused for ${input.adapter}: ${decision.reason}`, { errorCode: 400 });
       }
-      const output = await exec.executeHarness(input);
-      return decision.tier ? { ...output, billingTier: decision.tier } : output;
+      if (!decision.allow) return { status: "unavailable" as const, summary: decision.reason };
+      const snapshots = new ArtifactSnapshots(input.idempotencyKey);
+      try {
+        for (const field of ["images", "audio", "video"] as const) {
+          const paths = input[field];
+          if (paths) input[field] = paths.map((path) => resolveArtifactPath(path, input.cwd, steps, snapshots));
+        }
+        const output = await exec.executeHarness(input);
+        return { ...output, billingTier: decision.tier ?? "metered" };
+      } finally {
+        snapshots.cleanup();
+      }
     } catch (err) {
       if (err instanceof DaemonExecutorError) {
         throw new TerminalError(err.message, { errorCode: err.code === "budget_refused" ? daemonExecutorErrorCodeToStatus(err.code) : 400 });
@@ -875,6 +954,9 @@ async function executeDispatchStep(
     }
   }
 
+  // A named fallback still wins the original profile's route, but it must
+  // pass its own authorization and health check.
+  let routedProfile = autoRoute?.profile;
   let dispatchInput = buildDispatchInput(step, prompt, currentTarget, input.cwd, "primary");
   let output = await executeHarnessMemoized(ctx, exec, step.key, step, artifacts, autoRoute, 0, dispatchInput);
 
@@ -885,10 +967,10 @@ async function executeDispatchStep(
       while (canRetryQuota(output) && waitedMs < maxQuotaWaitMs) {
         const nowMs = await ctx.date.now();
         const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
-        const cooldown = await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
+        const cooldown = output.status === "unavailable" ? null : await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
           exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
         );
-        const waitMs = parseQuotaWaitMs(output.summary, cooldown.untilMs, nowMs) ?? pollIntervalMs;
+        const waitMs = parseQuotaWaitMs(output.summary, cooldown?.untilMs ?? null, nowMs) ?? pollIntervalMs;
         const clampedMs = Math.min(waitMs, maxQuotaWaitMs - waitedMs);
         if (clampedMs <= 0) break;
 
@@ -912,11 +994,13 @@ async function executeDispatchStep(
       const tried = new Set<string>([dispatchInput.adapter]);
       let attempt = 0;
       while (canRetryQuota(output)) {
-        const nowMs = await ctx.date.now();
-        const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
-        await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
-          exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
-        );
+        if (output.status !== "unavailable") {
+          const nowMs = await ctx.date.now();
+          const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
+          await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
+            exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
+          );
+        }
 
         let nextTarget: RouteTarget | null = null;
         if (step.fallback && step.fallback.length > 0) {
@@ -939,6 +1023,7 @@ async function executeDispatchStep(
           if (candidate !== null && !tried.has(candidate.adapter)) {
             nextTarget = candidate;
             autoRoute = decision;
+            routedProfile = decision.profile;
           }
         }
 
@@ -954,9 +1039,9 @@ async function executeDispatchStep(
     }
   }
 
-  if (output.status === "done" && autoRoute !== undefined && currentTarget !== null) {
+  if (output.status === "done" && routedProfile !== undefined && currentTarget !== null) {
     const commitTarget = currentTarget;
-    const commitProfile = autoRoute.profile;
+    const commitProfile = routedProfile;
     await ctx.run(`${step.key}:commit`, () => exec.recordRouteCommit({ profile: commitProfile, target: commitTarget }));
   }
 
@@ -967,6 +1052,9 @@ async function executeDispatchStep(
       summary: output.summary,
       dispatch: output,
     };
+  }
+  if (output.status === "unavailable") {
+    return { kind: "dispatch", status: "failed", summary: output.summary, error: `routing refused: ${output.summary}` };
   }
   const errorMessage = output.errorCode ? `${output.errorCode}: ${output.summary}` : output.summary;
   return {
@@ -1096,7 +1184,7 @@ async function executeDecideStep(
   }
 
   rejectTemplates(explicitCwd);
-  const interpolatedItems = interpolateDecisionItems(step.items, templateCtx);
+  const interpolatedItems = interpolateDecisionItems(step.items, templateCtx, true);
   const rawReq: Record<string, unknown> = {
     ...(step.provider !== undefined ? { provider: step.provider } : {}),
     ...(step.model !== undefined ? { model: step.model } : {}),
@@ -1112,14 +1200,15 @@ async function executeDecideStep(
   // sensitive-dir refusal, YouTube URL & maxCostUsd checks) runs inside the
   // same journaled closure before evaluateDecision is ever invoked.
   const outcome = await ctx.run(step.key, async () => {
+    const snapshots = new ArtifactSnapshots(JSON.stringify(["RunWorkflow", ctx.key, step.key, "decide"]));
     try {
       const effectiveCwd = explicitCwd ?? process.cwd();
       const items = interpolatedItems.map((item) => ({
         id: item.id,
         parts: item.parts.map((part) => {
           const raw = toRawDecisionPart(part);
-          if (typeof raw.path === "string") raw.path = resolveArtifactPath(raw.path, effectiveCwd, outputs);
-          rejectTemplates(raw);
+          if (typeof raw.path === "string") raw.path = resolveArtifactPath(raw.path, effectiveCwd, outputs, snapshots);
+          if (part.type !== "text") rejectTemplates(raw);
           return raw;
         }),
       }));
@@ -1143,6 +1232,8 @@ async function executeDecideStep(
       // Convert any unexpected error into a TerminalError so Restate journals
       // the failure instead of retrying ctx.run and re-billing decision APIs.
       throw new TerminalError(err instanceof Error ? err.message : String(err), { errorCode: 500 });
+    } finally {
+      snapshots.cleanup();
     }
   });
 
@@ -1252,8 +1343,7 @@ export function createRunWorkflowHandlers(
         try {
           switch (step.kind) {
             case "dispatch": {
-              const prompt = interpolateTemplate(step.prompt, templateCtx);
-              rejectTemplates(prompt);
+              const prompt = renderTemplate(step.prompt, templateCtx);
               stepOutput = await executeDispatchStep(
                 ctx,
                 exec,
@@ -1268,8 +1358,7 @@ export function createRunWorkflowHandlers(
               break;
             }
             case "session_turn": {
-              const prompt = interpolateTemplate(step.prompt, templateCtx);
-              rejectTemplates(prompt);
+              const prompt = renderTemplate(step.prompt, templateCtx);
               rejectTemplates(step.cwd ?? input.cwd);
               stepOutput = await executeSessionTurnStep(ctx, step, prompt, input);
               break;

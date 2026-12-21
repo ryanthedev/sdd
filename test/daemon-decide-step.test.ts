@@ -287,6 +287,7 @@ function makeFakeExecutor(opts: {
       const adapter = req.adapter && req.adapter !== "auto" ? req.adapter : "claude";
       return {
         allow: true,
+        tier: "prepaid",
         profile: req.profile ?? "default",
         adapter,
         target: { adapter },

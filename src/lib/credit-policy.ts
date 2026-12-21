@@ -124,6 +124,8 @@ export interface AdapterObservation {
 export type CandidateStatus = "RUN" | "TIGHT" | "STOP" | "COOLDOWN" | "MISSING" | "DISABLED";
 
 export interface CandidateEvaluation {
+  /** A configuration, authorization or budget refusal, not a quota wait. */
+  policyRefusal?: boolean;
   adapter: string;
   tier: BillingTier;
   healthy: boolean;
@@ -139,6 +141,8 @@ export interface CandidateEvaluation {
 }
 
 export interface GateDecision {
+  /** A configuration, authorization or budget refusal, not a quota wait. */
+  policyRefusal?: boolean;
   /** Resolved task profile name. */
   profile?: string;
   /** Dispatch-ready options for the selected/recommended target. */
@@ -709,13 +713,13 @@ export function evaluateCandidate(
   const disabledSet = new Set(config.disabled);
 
   if (disabledSet.has(obs.adapter)) {
-    return { adapter: obs.adapter, tier, healthy: false, tight: false, status: "DISABLED", headroomPct: null, reason: "disabled in router config" };
+    return { adapter: obs.adapter, tier, healthy: false, policyRefusal: true, tight: false, status: "DISABLED", headroomPct: null, reason: "disabled in router config" };
   }
   if (!obs.binaryPresent) {
-    return { adapter: obs.adapter, tier, healthy: false, tight: false, status: "MISSING", headroomPct: null, reason: "binary not found on PATH" };
+    return { adapter: obs.adapter, tier, healthy: false, policyRefusal: true, tight: false, status: "MISSING", headroomPct: null, reason: "binary not found on PATH" };
   }
   if (obs.budgetRefusal) {
-    return { adapter: obs.adapter, tier, healthy: false, tight: true, status: "STOP", headroomPct: 0, reason: obs.budgetRefusal };
+    return { adapter: obs.adapter, tier, healthy: false, policyRefusal: true, tight: true, status: "STOP", headroomPct: 0, reason: obs.budgetRefusal };
   }
   if (obs.cooldown && obs.cooldown.untilMs > nowMs) {
     const eta = formatCooldownEta(obs.cooldown.untilMs, nowMs);
@@ -743,6 +747,7 @@ export function evaluateCandidate(
           status: "STOP",
           headroomPct: 0,
           used24hPct: null,
+          policyRefusal: true,
           reason: `claude auth error: ${obs.limitsError}`,
         };
       }
@@ -884,6 +889,7 @@ export function evaluateCandidate(
           limitsUnavailable: true,
           status: "STOP",
           headroomPct: 0,
+          policyRefusal: true,
           reason: `codex auth error: ${obs.limitsError}`,
         };
       }
@@ -1020,6 +1026,7 @@ export function evaluateCandidate(
       tight: true,
       status: "STOP",
       headroomPct: 0,
+      policyRefusal: true,
       reason: `spend ledger unreadable (${obs.spendUnavailable})`,
     };
   }
@@ -1041,6 +1048,7 @@ export function evaluateCandidate(
         tight: true,
         status: "STOP",
         headroomPct: 0,
+        policyRefusal: true,
         reason: `${poolLabel}budget cap reached ($${activeSpend.last24h.costUsd.toFixed(2)}/24h, $${activeSpend.month.costUsd.toFixed(2)}/mo)`,
       };
     }
@@ -1161,6 +1169,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       allow: false,
       decision: "STOP",
       adapter: pref ?? "auto",
+      policyRefusal: true,
       reason: `unknown profile "${profileName}" (known: ${known})`,
       profile: profileName,
       task,
@@ -1275,6 +1284,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       decision: "STOP",
       adapter: pref,
       ...(fallback ? { recommendedAdapter: fallback.ev.adapter } : {}),
+      policyRefusal: true,
       reason: `adapter "${pref}" not discovered`,
       task,
       tier: billingTierOf(pref, config),
@@ -1302,6 +1312,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       decision: "STOP",
       adapter: pref,
       ...(anyAlt ? { recommendedAdapter: anyAlt.adapter } : {}),
+      ...(target.policyRefusal ? { policyRefusal: true } : {}),
       reason: anyAlt ? `${target.reason}; shift to ${anyAlt.adapter} (${anyAlt.reason})` : target.reason,
       task,
       tier: target.tier,

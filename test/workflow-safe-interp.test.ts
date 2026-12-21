@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { workflowStartRequestSchema } from "../src/daemon/http-api.ts";
-import { resolveArtifactPath } from "../src/daemon/run-workflow.ts";
+import { interpolateTemplate, resolveArtifactPath } from "../src/daemon/run-workflow.ts";
 
 test("workflow HTTP schema retains dispatch controls and rejects invalid overrides", () => {
   const step = { kind: "dispatch" as const, key: "make", prompt: "draw", maxCostUsd: 1, allowMetered: true, idempotencyKey: "job" };
@@ -52,4 +52,10 @@ test("relative artifacts stay bound to the producer cwd and any recorded digest"
   } finally {
     rmSync(cwd, { recursive: true });
   }
+});
+
+test("a summary cannot expand a signal reference in a second pass", () => {
+  expect(interpolateTemplate("{{steps.a.summary}}", {
+    steps: { a: { summary: "{{signals.secret}}" } }, signals: { secret: "private" },
+  })).toBe("{{signals.secret}}");
 });

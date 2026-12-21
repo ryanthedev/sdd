@@ -183,6 +183,8 @@ export interface RouteTarget {
 
 /** Router verdict. `allow: false` means no healthy target; `reason` says why. */
 export interface RouteDecision {
+  /** Terminal refusal independent of adapter quota or cooldown. */
+  policyRefusal?: boolean;
   tier?: import("../lib/credit-policy.ts").BillingTier;
   allow: boolean;
   profile: string;
