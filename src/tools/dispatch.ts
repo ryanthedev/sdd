@@ -15,7 +15,7 @@ import type { DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
-import { compareAccounts, appendRouteSelection, loadRouterConfig } from "../lib/credit-policy.ts";
+import { accountRankingFor, appendRouteSelection, loadRouterConfig, rankAccountEvaluations } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
   applyExcludeFilter,
@@ -273,7 +273,8 @@ export function createDispatchTool(
       // explicitly named profile that doesn't exist is refused, never guessed.
       const explicitProfile = args.profile ?? args.task;
       const profileName = explicitProfile ?? "default";
-      const profiles = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs))).profiles;
+      const routerConfig = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs)));
+      const profiles = routerConfig.profiles;
       const profile: TaskProfile | undefined = getTaskProfile(profiles, profileName);
       if (explicitProfile !== undefined && !profile) {
         return err(`unknown profile "${explicitProfile}" — built-ins: ${Object.keys(profiles).join(", ")}.`, {
@@ -416,8 +417,14 @@ export function createDispatchTool(
               if (candidateName === chosenName) continue;
               const candidate = findAdapter(rt, candidateName);
               if (!candidate || !compatible(candidate)) continue;
-              const ev = check.candidates.filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly)
-                .sort(compareAccounts)[0];
+              // Same group-wide account ranking the gate uses (one basis per harness, active tie-break).
+              const fallbackPools = routingAccounts(loadOptionalAccounts(rt.accountsConfigPath), candidateName);
+              const activePool = fallbackPools[0];
+              const ev = rankAccountEvaluations(
+                check.candidates.filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly),
+                accountRankingFor(routerConfig, profileName, Date.now(),
+                  (c) => activePool !== undefined && c.account === activePool.account),
+              )[0]?.candidate;
               if (!ev) continue;
               pickedAccount = ev.account;
               routedFrom = chosenName;

@@ -26,8 +26,21 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AccountQuota, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AccountCapacity } from "./accounts.ts";
+import {
+  type AccountRoutingConfig,
+  type AccountStrategy,
+  type RankedAccount,
+  accountMetrics,
+  DEFAULT_ACCOUNT_ROUTING,
+  explainAccountRanking,
+  parseAccountRouting,
+  rankAccounts,
+  strategyFor,
+} from "./account-routing.ts";
 import type { CooldownEntry } from "./cooldown.ts";
+import { buildAccountQuota } from "./quota-capacity.ts";
 import type { SpendSummary } from "./ledger.ts";
 import { log } from "./log.ts";
 import {
@@ -95,6 +108,8 @@ export interface RouterConfig {
   /** Global routing weights keyed by adapter or `adapter:model`. */
   weights: Record<string, number>;
   routingMode: RoutingMode;
+  /** How accounts of one harness are ranked against each other (router.json `accountRouting`). */
+  accountRouting: AccountRoutingConfig;
 }
 
 export interface QuotaSample {
@@ -123,6 +138,12 @@ export interface AdapterObservation {
   budgetRefusal?: string;
   /** True when the adapter is currently running on a metered API key rather than subscription quota. */
   apiKeyBilling?: boolean;
+  /** Configured plan tier (accounts.json), e.g. `max_20x`; wins over the vendor-reported plan. */
+  planTier?: string;
+  /** Configured capacity (accounts.json); wins over the documented catalog. */
+  capacity?: AccountCapacity;
+  /** Percent of each window held back from routing (accounts.json). */
+  reservePct?: number;
 }
 
 export type CandidateStatus = "RUN" | "TIGHT" | "STOP" | "COOLDOWN" | "MISSING" | "DISABLED";
@@ -145,6 +166,10 @@ export interface CandidateEvaluation {
   headroomPct: number | null;
   /** Rolling 24h percentage-point rise (when tracked, e.g. claude weekly). */
   used24hPct?: number | null;
+  /** Capacity-aware view of the windows this evaluation judged (the model's own windows). */
+  quota?: AccountQuota;
+  /** Binding usable units over `quota`, or null when capacity is not known for every judged window. */
+  usableUnits?: number | null;
   reason: string;
 }
 
@@ -174,6 +199,10 @@ export interface GateDecision {
   headroomPct: number | null;
   /** Structured shift advisory (named `shiftAdvisory`, never `shift`, so Floor's `recommendedAdapter ?? shift` stays string-only). */
   shiftAdvisory?: { on: boolean; reason: string };
+  /** Account strategy applied to the selected harness's accounts. */
+  accountStrategy?: AccountStrategy;
+  /** One-line operator explanation of the account choice (e.g. `claude@a 6.50u usable (75%, max_20x) vs claude@b 0.78u · capacity`). */
+  accountNote?: string;
   candidates: CandidateEvaluation[];
 }
 
@@ -225,6 +254,7 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
   profiles: mergeTaskProfiles(null),
   weights: {},
   routingMode: DEFAULT_ROUTING_MODE,
+  accountRouting: { ...DEFAULT_ACCOUNT_ROUTING, profiles: {} },
 };
 
 export function defaultRouterConfigPath(): string {
@@ -280,13 +310,15 @@ export function mergeRouterConfig(raw: unknown, plugins?: PluginDefaults): Route
     profiles: mergeTaskProfiles(raw, warnings, plugins?.profiles),
     weights: {},
     routingMode: DEFAULT_ROUTING_MODE,
+    accountRouting: { ...DEFAULT_ACCOUNT_ROUTING, profiles: {} },
   };
 
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
+  const obj = raw as Record<string, unknown>;
   base.weights = parseGlobalWeights(raw, warnings);
   base.routingMode = parseRoutingMode(raw);
+  base.accountRouting = parseAccountRouting(obj.accountRouting, warnings, new Set(Object.keys(base.profiles)));
   for (const w of warnings) log(`router: ${w}`);
-  const obj = raw as Record<string, unknown>;
 
   const en = stringList(obj.enabled);
   if (en && en.length > 0) base.enabled = en;
@@ -679,21 +711,72 @@ function formatCooldownEta(untilMs: number, nowMs: number): string {
 
 const AUTH_ERROR_RE = /not logged in|unauthorized|authentication|invalid api key|login required|\b401\b|\b403\b/i;
 
-/** Select Codex windows relevant to the requested model (avoid letting an unrelated model bucket block standard Codex). */
-function selectCodexWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
+const CODEX_SECONDARY_SUFFIX = " (secondary)";
+
+/** A Codex window's bucket: structured `bucketId`, else its display name minus the `(secondary)` suffix. */
+function codexBucketOf(w: UsageWindow): { id: string; label: string } {
+  const label = w.name.endsWith(CODEX_SECONDARY_SUFFIX) ? w.name.slice(0, -CODEX_SECONDARY_SUFFIX.length) : w.name;
+  return { id: (w.bucketId ?? label).toLowerCase(), label: label.toLowerCase() };
+}
+
+/**
+ * Select Codex windows relevant to the requested model (avoid letting an
+ * unrelated model bucket block standard Codex). Selection is per BUCKET, and a
+ * selected bucket always contributes every slot — the secondary (weekly)
+ * window can never be dropped while its primary is kept.
+ */
+export function selectCodexWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
   const valid = windows.filter((w) => Number.isFinite(w.usedPercent));
   if (valid.length <= 1) return valid;
-  const baseNames = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
+  const baseBuckets = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
+  const pick = (match: (b: { id: string; label: string }) => boolean) => valid.filter((w) => match(codexBucketOf(w)));
   if (model) {
     const norm = model.toLowerCase();
-    const matched = valid.filter((w) => {
-      const wn = w.name.toLowerCase();
-      return norm.includes(wn) || wn.includes(norm);
-    });
+    const matches = (s: string) => norm.includes(s) || s.includes(norm);
+    const matched = pick((b) => matches(b.id) || matches(b.label));
     if (matched.length > 0) return matched;
   }
-  const primary = valid.filter((w) => baseNames.has(w.name.toLowerCase()));
-  return primary.length > 0 ? primary : valid;
+  const base = pick((b) => baseBuckets.has(b.id) || baseBuckets.has(b.label));
+  return base.length > 0 ? base : valid;
+}
+
+function codexStopFor(w: UsageWindow, config: RouterConfig): number {
+  const isShort = w.name === "5h" || (w.windowMinutes !== null && w.windowMinutes <= 720);
+  return isShort ? config.pacing.codex.window5hHardStop : config.pacing.codex.weeklyHardStop;
+}
+
+function agyStopFor(w: UsageWindow, config: RouterConfig): number {
+  return w.name.endsWith("-5h") ? config.pacing.agy.window5hHardStop : config.pacing.agy.weeklyHardStop;
+}
+
+function wantsFableModel(model: string | undefined): boolean {
+  return typeof model === "string" && model.toLowerCase().includes("fable");
+}
+
+/**
+ * The windows an evaluation judges for `model`, each with its hard stop H —
+ * the SAME selection and stops the STOP checks use, so the capacity view can
+ * never drift from the health verdict.
+ */
+export function judgedWindows(
+  adapter: string, snapshot: Pick<UsageSnapshot, "windows">, config: RouterConfig, model?: string,
+): { window: UsageWindow; stopPct: number }[] {
+  if (adapter === "claude") {
+    const c = config.pacing.claude;
+    const out: { window: UsageWindow; stopPct: number }[] = [];
+    const weekly = snapshot.windows.find((w) => w.name === "weekly");
+    if (weekly) out.push({ window: weekly, stopPct: c.weeklyHardStop });
+    const fable = wantsFableModel(model) ? snapshot.windows.find((w) => w.name === "weekly-fable") : undefined;
+    if (fable) out.push({ window: fable, stopPct: c.fableHardStop });
+    return out;
+  }
+  if (adapter === "codex") {
+    return selectCodexWindows(snapshot.windows, model).map((w) => ({ window: w, stopPct: codexStopFor(w, config) }));
+  }
+  if (adapter === "agy") {
+    return selectAgyWindows(snapshot.windows, model).map((w) => ({ window: w, stopPct: agyStopFor(w, config) }));
+  }
+  return [];
 }
 
 /**
@@ -724,7 +807,45 @@ export function evaluateCandidate(
   if (obs.poolKey !== undefined) result.poolKey = obs.poolKey;
   if (obs.explicitOnly !== undefined) result.explicitOnly = obs.explicitOnly;
   if (obs.priority !== undefined) result.priority = obs.priority;
+  attachQuota(result, obs, config, nowMs, opts.model);
   return result;
+}
+
+/**
+ * Attach the capacity view of the judged windows and enforce `reservePct`:
+ * usable units stop at min(H, 100 - reservePct), and a healthy account whose
+ * raw headroom is at or below its reserve is TIGHT (never STOP — the hard stop
+ * stays the only STOP threshold). `headroomPct` stays the raw vendor figure.
+ */
+function attachQuota(
+  result: CandidateEvaluation, obs: AdapterObservation, config: RouterConfig, nowMs: number, model?: string,
+): void {
+  const snap = obs.snapshot;
+  if (snap && !obs.limitsError && result.status !== "DISABLED" && result.status !== "MISSING") {
+    const judged = judgedWindows(obs.adapter, snap, config, model);
+    if (judged.length > 0) {
+      const stops = new Map(judged.map((j) => [j.window, j.stopPct]));
+      const account: { planTier?: string; capacity?: AccountCapacity; reservePct?: number } = {};
+      if (obs.planTier !== undefined) account.planTier = obs.planTier;
+      if (obs.capacity !== undefined) account.capacity = obs.capacity;
+      if (obs.reservePct !== undefined) account.reservePct = obs.reservePct;
+      result.quota = buildAccountQuota({
+        harness: obs.adapter,
+        // No fetchedAt: a decision stays a function of quota values, not of when the probe ran.
+        snapshot: { plan: snap.plan, windows: judged.map((j) => j.window) },
+        account,
+        stopPctFor: (w) => stops.get(w) ?? 100,
+        nowMs,
+      });
+      result.usableUnits = accountMetrics(result.quota).usableUnits;
+    }
+  }
+  const reserve = obs.reservePct;
+  if (reserve !== undefined && reserve > 0 && result.healthy && result.headroomPct !== null && result.headroomPct <= reserve) {
+    result.tight = true;
+    if (result.status === "RUN") result.status = "TIGHT";
+    result.reason = `${result.reason}; reserve ${reserve}% protected (headroom ${result.headroomPct}%)`;
+  }
 }
 
 function evaluateHealth(
@@ -829,7 +950,7 @@ function evaluateHealth(
       stopReasons.push(`24h rise ${used24h}% > daily burst ${c.dailyBurst}%`);
     }
 
-    const wantsFable = typeof opts.model === "string" && opts.model.toLowerCase().includes("fable");
+    const wantsFable = wantsFableModel(opts.model);
     const fableWin = snap.windows.find((w) => w.name === "weekly-fable");
     const fableUsed24h = fableWin
       ? usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly-fable", nowSec, config.pacing.windowSeconds)
@@ -959,8 +1080,7 @@ function evaluateHealth(
     if (snap.limitReached) stopReasons.push(`limit reached (${snap.limitReached})`);
     if (snap.spendControlReached === true) stopReasons.push("spend control reached");
     for (const w of relevantWindows) {
-      const isShort = w.name === "5h" || (w.windowMinutes !== null && w.windowMinutes <= 720);
-      const limit = isShort ? config.pacing.codex.window5hHardStop : config.pacing.codex.weeklyHardStop;
+      const limit = codexStopFor(w, config);
       if (w.usedPercent >= limit) {
         stopReasons.push(`${w.name} ${w.usedPercent}% >= ${limit}%`);
       }
@@ -1010,7 +1130,7 @@ function evaluateHealth(
       const headroomPct = Math.max(0, Math.round(100 - maxUsed));
       const stopReasons: string[] = [];
       for (const w of relevantWindows) {
-        const limit = w.name.endsWith("-5h") ? config.pacing.agy.window5hHardStop : config.pacing.agy.weeklyHardStop;
+        const limit = agyStopFor(w, config);
         if (w.usedPercent >= limit) stopReasons.push(`${w.name} ${w.usedPercent}% >= ${limit}%`);
       }
       if (stopReasons.length > 0) {
@@ -1108,42 +1228,101 @@ interface TargetEval {
 
 const tierRankOf = (t: BillingTier): number => (t === "prepaid" ? 0 : t === "local" ? 1 : 2);
 
+/** Inputs `rankAccounts` needs beyond the candidates themselves. */
+export interface AccountRankingInput {
+  strategy: AccountStrategy;
+  nowMs: number;
+  expiringHorizonHours: number;
+  /** True for each harness's active account (tie-break only). */
+  isActive: (ev: CandidateEvaluation) => boolean;
+}
+
+/** The account-ranking context gate and dispatch share for `profile`. */
+export function accountRankingFor(
+  config: RouterConfig, profile: string | undefined, nowMs: number,
+  isActive: (ev: CandidateEvaluation) => boolean = () => false,
+): AccountRankingInput {
+  return {
+    strategy: strategyFor(config.accountRouting, profile),
+    nowMs,
+    expiringHorizonHours: config.accountRouting.expiringHorizonHours,
+    isActive,
+  };
+}
+
+/** Rank one harness's (or target's) accounts best-first under a single group-wide basis. */
+export function rankAccountEvaluations<T extends CandidateEvaluation>(
+  evals: readonly T[], ctx: AccountRankingInput, groupOf?: (ev: T) => string,
+): RankedAccount<T>[] {
+  return rankAccounts(evals, {
+    strategy: ctx.strategy,
+    nowMs: ctx.nowMs,
+    expiringHorizonHours: ctx.expiringHorizonHours,
+    isActive: ctx.isActive,
+    ...(groupOf && { groupOf }),
+  });
+}
+
 /**
- * Strictly transitive ranking over healthy eligible candidates:
+ * Strictly transitive ranking over healthy eligible candidates. Each target
+ * key's accounts are ranked ONCE by `rankAccounts` (one basis per group); the
+ * resulting position is one more number in a fixed tuple:
  *   1. Billing tier: prepaid < local < metered (prepaid ALWAYS beats metered)
  *   2. Non-tight before tight (within the same billing tier)
  *   3. Verified/unmetered healthy before transient limits-probe failures
  *   4. Weighted-deficit rank (weighted mode) or profile order — deterministic, zero cycles
+ *   5. Target key, then the account's position within its key's group
  */
 function rankHealthyCandidates(
   evals: readonly TargetEval[],
   order: ReadonlyMap<string, number>,
   allowMetered: boolean,
-): TargetEval[] {
+  accounts: AccountRankingInput,
+): { ranked: TargetEval[]; byKey: Map<string, RankedAccount<CandidateEvaluation>[]> } {
   const eligible = evals.filter((e) => e.ev.healthy && (allowMetered || e.ev.tier !== "metered"));
-  const scoreKey = (e: TargetEval): [number, number, number, number, string] => [
+  const keyOf = new Map(eligible.map((e) => [e.ev, e.key]));
+  const accountRanks = rankAccountEvaluations(eligible.map((e) => e.ev), accounts, (ev) => keyOf.get(ev) ?? ev.adapter);
+  const position = new Map(accountRanks.map((r, i) => [r.candidate, i]));
+  const byKey = new Map<string, RankedAccount<CandidateEvaluation>[]>();
+  for (const r of accountRanks) {
+    const list = byKey.get(r.group);
+    if (list) list.push(r);
+    else byKey.set(r.group, [r]);
+  }
+  const scoreKey = (e: TargetEval): [number, number, number, number, string, number] => [
     tierRankOf(e.ev.tier),
     e.ev.tight ? 1 : 0,
     e.ev.limitsUnavailable ? 1 : 0,
     order.get(e.key) ?? 999,
     e.key,
+    position.get(e.ev) ?? 0,
   ];
-  return [...eligible].sort((a, b) => {
+  const ranked = [...eligible].sort((a, b) => {
     const ka = scoreKey(a);
     const kb = scoreKey(b);
     for (let i = 0; i < 4; i++) {
       if (ka[i] !== kb[i]) return (ka[i] as number) - (kb[i] as number);
     }
-    return ka[4].localeCompare(kb[4]) || compareAccounts(a.ev, b.ev);
+    return ka[4] < kb[4] ? -1 : ka[4] > kb[4] ? 1 : ka[5] - kb[5];
   });
+  return { ranked, byKey };
 }
 
-/** Within one harness, prefer verified headroom, then lower priority numbers, then active-first input order. */
+/**
+ * Backward-compatible two-account comparator: ranks `{a, b}` as a two-member
+ * group in raw percentage order (tight, unverified, headroom, priority). For
+ * three or more accounts use `rankAccounts`, which resolves one basis per
+ * group — a per-pair capacity basis would not be transitive.
+ */
 export function compareAccounts(a: CandidateEvaluation, b: CandidateEvaluation): number {
-  return Number(a.tight) - Number(b.tight) ||
-    Number(!!a.limitsUnavailable) - Number(!!b.limitsUnavailable) ||
-    (b.headroomPct ?? -1) - (a.headroomPct ?? -1) ||
-    (a.priority ?? Infinity) - (b.priority ?? Infinity) || 0;
+  if (a === b) return 0;
+  const [first, second] = rankAccounts([a, b], { strategy: "balance", nowMs: 0, groupOf: () => "" });
+  if (!first || !second) return 0;
+  // Identity fields (active flag, pool key, account) are not compared: equal accounts keep input order.
+  for (let i = 0; i < 6; i++) {
+    if (first.rank[i] !== second.rank[i]) return first.candidate === a ? -1 : 1;
+  }
+  return 0;
 }
 
 export interface EvaluateGateInput {
@@ -1154,7 +1333,12 @@ export interface EvaluateGateInput {
   profile?: string;
   /** Backward-compatible alias for `profile`. */
   task?: TaskKind;
-  /** Model override for the PREFERRED adapter only (never applied cross-adapter). */
+  /**
+   * Model that will actually run. Applied to the preferred adapter only when
+   * one is named (never cross-adapter to a shift target); with `auto` it is
+   * applied to every target, matching dispatch, which runs the caller's model
+   * on whichever target wins.
+   */
   model?: string;
   kind?: string;
   /** Targets to drop from routing: adapter, `adapter:model`, or full targetKey. */
@@ -1226,7 +1410,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
   const targets = applyExcludeFilter(allTargets, input.exclude).filter((t) => obsByAdapter.has(t.adapter));
 
   const evalTarget = (target: ProfileTarget, obs: AdapterObservation, isPref: boolean): TargetEval => {
-    const model = isPref ? (input.model ?? target.model) : target.model;
+    const model = isPref || pref === undefined ? (input.model ?? target.model) : target.model;
     const kind = input.kind ?? target.kind ?? profile.kind;
     const bound: ProfileTarget = { ...target };
     if (obs.account !== undefined) bound.account = obs.account;
@@ -1259,7 +1443,17 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     (pref !== undefined || input.account === undefined || e.ev.account === input.account) &&
     rankByKey.has(e.key) && (!enabledSet || enabledSet.has(e.ev.adapter))
   );
-  const rankedKeyed = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered);
+  // Each harness's first observation is its active account (identity, not array position, so ranking is permutation invariant).
+  const isActive = (ev: CandidateEvaluation): boolean => {
+    const first = obsByAdapter.get(ev.adapter)?.[0];
+    return first !== undefined && first.account === ev.account && first.poolKey === ev.poolKey;
+  };
+  const accountCtx = accountRankingFor(config, profile.name, nowMs, isActive);
+  const { ranked: rankedKeyed, byKey: accountGroups } = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered, accountCtx);
+  const accountExplanation = (ranked: readonly RankedAccount[] | undefined): Partial<GateDecision> =>
+    ranked && ranked.length > 0
+      ? { accountStrategy: accountCtx.strategy, accountNote: explainAccountRanking(ranked) }
+      : {};
 
   const candidates = evals.map((e) => e.ev);
   const extras = (sel: TargetEval | undefined): Partial<GateDecision> => {
@@ -1316,6 +1510,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       tier: best.ev.tier,
       headroomPct: best.ev.headroomPct,
       candidates,
+      ...accountExplanation(accountGroups.get(best.key)),
       ...extras(best),
     };
   }
@@ -1346,13 +1541,24 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
   if (!evals.some(e => e.ev.adapter === pref && e.ev.account === active.account)) candidates.push(prefEval.ev);
   const pinned = requested !== undefined || active.explicitOnly;
   const status = prefEval.ev.status;
-  if (!pinned && (status === "STOP" || status === "COOLDOWN" || status === "TIGHT")) {
-    const replacement = group.filter(o => o !== active && !o.explicitOnly)
-      .map(o => evalTarget(prefTarget, o, true))
-      .filter(({ ev }) => ev.healthy && (allowMetered || ev.tier !== "metered") &&
-        (status !== "TIGHT" || (!ev.tight && !ev.limitsUnavailable)))
-      .sort((a, b) => compareAccounts(a.ev, b.ev))[0];
-    if (replacement) prefEval = replacement;
+  const policy = config.accountRouting.preferred;
+  const activeEval = prefEval;
+  const usable = (ev: CandidateEvaluation) => ev.healthy && (allowMetered || ev.tier !== "metered");
+  let accountNote: Partial<GateDecision> = {};
+  // `active` (default): keep the active account while healthy and not tight.
+  // `best` (opt-in): always take the top-ranked account. Pins never move.
+  if (!pinned && (policy === "best" || status === "STOP" || status === "COOLDOWN" || status === "TIGHT")) {
+    const others = group.filter(o => o !== active && !o.explicitOnly).map(o => evalTarget(prefTarget, o, true));
+    const pool = policy === "best"
+      ? [activeEval, ...others].filter(({ ev }) => usable(ev))
+      : others.filter(({ ev }) => usable(ev) && (status !== "TIGHT" || (!ev.tight && !ev.limitsUnavailable)));
+    const byEv = new Map(pool.map((e) => [e.ev, e]));
+    const ranked = rankAccountEvaluations(pool.map((e) => e.ev), accountCtx, () => pref);
+    const top = ranked[0] && byEv.get(ranked[0].candidate);
+    if (top) {
+      prefEval = top;
+      accountNote = accountExplanation(ranked);
+    }
   }
   const target = prefEval.ev;
   const identity = target.account ? { account: target.account } : {};
@@ -1405,7 +1611,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     adapter: pref,
     ...(target.account !== active.account && { recommendedAdapter: pref }),
     reason: target.account !== active.account
-      ? `${pref}@${active.account ?? "ambient"} ${status.toLowerCase()}; selected ${pref}@${target.account ?? "ambient"} (${target.reason})`
+      ? `${pref}@${active.account ?? "ambient"} ${policy === "best" && activeEval.ev.healthy && !activeEval.ev.tight ? "outranked" : status.toLowerCase()}; selected ${pref}@${target.account ?? "ambient"} (${target.reason})`
       : `${pref} RUN: ${target.reason}`,
     task,
     ...identity,
@@ -1413,6 +1619,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     headroomPct: target.headroomPct,
     shiftAdvisory: { on: false, reason: target.tight ? "no healthier shift target available" : `${pref} has headroom` },
     candidates,
+    ...accountNote,
     ...extras(prefEval),
   };
 }

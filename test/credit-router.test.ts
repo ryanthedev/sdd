@@ -19,6 +19,9 @@ import {
 } from "../src/lib/cooldown.ts";
 import {
   appendQuotaSample,
+  compareAccounts,
+  type CandidateEvaluation,
+  selectCodexWindows,
   DEFAULT_ROUTER_CONFIG,
   evaluateCandidate,
   evaluateGate,
@@ -957,5 +960,83 @@ describe("agy numeric quota evaluation", () => {
     });
     expect(thirdParty.adapter).toBe("agy");
     expect(thirdParty.decision).toBe("RUN");
+  });
+});
+
+describe("capacity-aware routing regressions", () => {
+  const nowMs = 1_700_100_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const snap = (adapter: string, windows: import("../src/types.ts").UsageWindow[], plan: string | null = null) => ({
+    adapter, fetchedAt: nowMs, plan, windows, credits: null, limitReached: null, individualLimit: null,
+    spendControlReached: null, resetCredits: null,
+  });
+
+  test("Codex secondary (weekly) at 99% is a STOP — structured bucketId/slot from parseLimits are never dropped", () => {
+    const parsed = codex.parseLimits({
+      rateLimitsByLimitId: {
+        codex: { limitId: "codex", primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: nowSec + 3600 },
+          secondary: { usedPercent: 99, windowDurationMins: 10080, resetsAt: nowSec + 86400 } },
+        codex_bengalfox: { limitId: "codex_bengalfox", limitName: "GPT-5.3-Codex-Spark",
+          primary: { usedPercent: 1, windowDurationMins: 300, resetsAt: null } },
+      },
+    });
+    expect(parsed.windows.map((w) => [w.name, w.bucketId, w.slot])).toEqual([
+      ["codex", "codex", "primary"], ["codex (secondary)", "codex", "secondary"],
+      ["GPT-5.3-Codex-Spark", "codex_bengalfox", "primary"],
+    ]);
+    expect(selectCodexWindows(parsed.windows).map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
+    expect(selectCodexWindows(parsed.windows, "gpt-6.3-astra").map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
+    expect(selectCodexWindows(parsed.windows, "gpt-5.3-codex-spark").map((w) => w.bucketId)).toContain("codex_bengalfox");
+    for (const model of [undefined, "gpt-6.3-astra"]) {
+      const ev = evaluateCandidate({ adapter: "codex", binaryPresent: true, snapshot: snap("codex", parsed.windows, "pro") },
+        [], DEFAULT_ROUTER_CONFIG, nowMs, model === undefined ? {} : { model });
+      expect(ev.status).toBe("STOP");
+      expect(ev.reason).toContain("codex (secondary) 99%");
+    }
+    // Legacy name-only windows: the "(secondary)" suffix still binds to its bucket.
+    const legacy = parsed.windows.map(({ bucketId: _b, slot: _s, ...w }) => w);
+    expect(selectCodexWindows(legacy).map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
+  });
+
+  test("auto + model=fable evaluates weekly-fable for the model that will actually run", () => {
+    const observations = [
+      { adapter: "claude", binaryPresent: true, snapshot: snap("claude", [
+        { name: "weekly", usedPercent: 20, windowMinutes: 10080, resetsAt: nowSec + 86400 },
+        { name: "weekly-fable", usedPercent: 80, windowMinutes: 10080, resetsAt: nowSec + 86400 },
+      ]) },
+      { adapter: "codex", binaryPresent: true, snapshot: snap("codex", [{ name: "weekly", usedPercent: 10, windowMinutes: 10080, resetsAt: null }]) },
+    ];
+    const plain = evaluateGate({ preferredAdapter: "auto", samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs, observations });
+    expect(plain.recommendedAdapter).toBe("claude");
+    const fable = evaluateGate({ preferredAdapter: "auto", model: "fable", samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs, observations });
+    expect(fable.candidates.find((c) => c.adapter === "claude")?.status).toBe("STOP");
+    expect(fable.recommendedAdapter).toBe("codex");
+    // The capacity view judges the same windows the verdict did.
+    expect(fable.candidates.find((c) => c.adapter === "claude")?.quota?.constraints.map((c) => c.id)).toEqual(["weekly", "weekly-fable"]);
+    // A named preferred adapter keeps its model override from leaking cross-adapter.
+    const pinned = evaluateGate({ preferredAdapter: "codex", model: "fable", samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs, observations });
+    expect(pinned.adapter).toBe("codex");
+  });
+
+  test("router.json accountRouting is parsed; invalid values are rejected, never coerced", () => {
+    expect(DEFAULT_ROUTER_CONFIG.accountRouting).toEqual({ strategy: "capacity", preferred: "active", expiringHorizonHours: 24, profiles: {} });
+    expect(mergeRouterConfig({ accountRouting: { strategy: "expire-first", preferred: "best", profiles: { review: "balance" } } }).accountRouting)
+      .toEqual({ strategy: "expire-first", preferred: "best", expiringHorizonHours: 24, profiles: { review: "balance" } });
+    expect(mergeRouterConfig({ accountRouting: { strategy: "random", preferred: 1, profiles: { review: "x", ghost: "balance" } } }).accountRouting)
+      .toEqual({ strategy: "capacity", preferred: "active", expiringHorizonHours: 24, profiles: {} });
+    const dir = freshDir();
+    const path = join(dir, "router.json");
+    writeFileSync(path, JSON.stringify({ accountRouting: { strategy: "balance" } }));
+    expect(loadRouterConfig(path).accountRouting.strategy).toBe("balance");
+  });
+
+  test("compareAccounts stays a backward-compatible percent comparator", () => {
+    const ev = (account: string, headroomPct: number | null, extra: Partial<CandidateEvaluation> = {}): CandidateEvaluation => ({
+      adapter: "codex", account, status: "RUN", healthy: true, tight: false, tier: "prepaid", headroomPct, reason: "", ...extra,
+    });
+    const sorted = [ev("a", 40), ev("b", 90), ev("c", 90, { tight: true }), ev("d", null, { limitsUnavailable: true }), ev("e", 40, { priority: 1 })]
+      .sort(compareAccounts).map((e) => e.account);
+    expect(sorted).toEqual(["b", "e", "a", "d", "c"]);
+    expect(compareAccounts(ev("x", 50), ev("y", 50))).toBe(0);
   });
 });

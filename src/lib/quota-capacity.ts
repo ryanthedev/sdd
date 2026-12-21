@@ -183,12 +183,13 @@ export function buildAccountQuota(input: {
   snapshot: Pick<UsageSnapshot, "plan" | "windows"> & { fetchedAt?: number };
   account?: AccountCapacityConfig;
   stopPct?: number;
+  /** Per-window hard stop H; overrides `stopPct` for the windows it answers. */
+  stopPctFor?: (w: UsageWindow) => number;
   nowMs: number;
 }): AccountQuota {
   const { harness, snapshot, account, nowMs } = input;
-  const stopPct = clampPct(input.stopPct ?? 100);
+  const defaultStop = clampPct(input.stopPct ?? 100);
   const reservePct = account?.reservePct ?? 0;
-  const stop = effectiveStopPct(stopPct, reservePct);
 
   let planTier: string | null = null;
   let planSource: AccountQuota["planSource"] = "unknown";
@@ -205,6 +206,9 @@ export function buildAccountQuota(input: {
   const ids = new Set<string>();
   for (const w of snapshot.windows) {
     if (!Number.isFinite(w.usedPercent)) continue;
+    const ownStop = input.stopPctFor?.(w);
+    const stopPct = ownStop !== undefined && Number.isFinite(ownStop) ? clampPct(ownStop) : defaultStop;
+    const stop = effectiveStopPct(stopPct, reservePct);
     const period = windowPeriod(w.windowMinutes);
     const base = constraintId(harness, w);
     let id = base;

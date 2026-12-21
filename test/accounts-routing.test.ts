@@ -196,3 +196,86 @@ test("daemon job plane forwards named dispatch and ensemble without local spawni
   expect(group.structuredContent?.results).toContainEqual(expect.objectContaining({ account: "private" }));
   expect(rt.jobStore.list()).toHaveLength(0);
 });
+
+// ---- capacity-aware account ranking regressions ----
+
+function claudeAcct(account: string, usedPercent: number, extra: Partial<AdapterObservation> = {}): AdapterObservation {
+  return {
+    adapter: "claude", account, poolKey: "claude@" + account, binaryPresent: true, ...extra,
+    snapshot: {
+      adapter: "claude", fetchedAt: Date.now(), plan: null, limitReached: null, spendControlReached: null,
+      credits: null, individualLimit: null, resetCredits: null,
+      windows: [{ name: "weekly", usedPercent, windowMinutes: 10080, resetsAt: null }],
+    },
+  };
+}
+const routerWith = (accountRouting: unknown) => mergeRouterConfig({ accountRouting });
+
+test("Max 75% headroom beats Pro 88% under the capacity strategy; default 'active' keeps a healthy active account", () => {
+  const pro = claudeAcct("omniping", 12, { planTier: "pro" });
+  const max = claudeAcct("rtd", 25, { planTier: "max_20x" });
+  const observations = [pro, max, { adapter: "codex", binaryPresent: true }];
+  // auto: the claude target's accounts are ranked by usable units.
+  const auto = evaluateGate({ config: mergeRouterConfig(null), samples: [], preferredAdapter: "auto", observations });
+  expect(auto).toMatchObject({ adapter: "claude", account: "rtd", accountStrategy: "capacity" });
+  expect(auto.accountNote).toBe("claude@rtd 6.50u usable (75%, max_20x) vs claude@omniping 0.78u · capacity");
+  expect(formatGateDecision(auto)).toContain("accounts claude@rtd 6.50u usable");
+  expect(formatGateDecision(auto)).toContain("6.50u usable");
+  // Preferred claude, default policy 'active': the active (first) account stays while healthy.
+  const active = evaluateGate({ config: mergeRouterConfig(null), samples: [], preferredAdapter: "claude", observations });
+  expect(active.account).toBe("omniping");
+  // Opt-in 'best': the top-ranked account wins even though the active one is healthy.
+  const best = evaluateGate({ config: routerWith({ preferred: "best" }), samples: [], preferredAdapter: "claude", observations });
+  expect(best).toMatchObject({ account: "rtd", recommendedAdapter: "claude" });
+  expect(best.reason).toContain("outranked");
+  // balance strategy restores percentage order.
+  const balance = evaluateGate({ config: routerWith({ strategy: "balance" }), samples: [], preferredAdapter: "auto", observations });
+  expect(balance.account).toBe("omniping");
+});
+
+test("reservePct marks an account TIGHT at its reserve and caps usable units, headroom stays raw", () => {
+  const reserved = claudeAcct("main", 70, { planTier: "max_20x", reservePct: 30 });
+  const ev = evaluateCandidate(reserved, [], mergeRouterConfig(null), Date.now());
+  expect(ev).toMatchObject({ status: "TIGHT", tight: true, healthy: true, headroomPct: 30, usableUnits: 0 });
+  expect(ev.reason).toContain("reserve 30% protected");
+  expect(ev.quota?.constraints[0]).toMatchObject({ usedPct: 70, stopPct: 90 });
+  const below = evaluateCandidate({ ...claudeAcct("main", 60, { planTier: "max_20x" }), reservePct: 30 }, [], mergeRouterConfig(null), Date.now());
+  expect(below).toMatchObject({ status: "RUN", headroomPct: 40 });
+  expect(below.usableUnits).toBeCloseTo(1, 6); // 10 * (min(90, 100 - 30) - 60) / 100
+  // A TIGHT active account fails over to a healthy sibling under the default 'active' policy.
+  const d = evaluateGate({ config: mergeRouterConfig(null), samples: [], preferredAdapter: "claude",
+    observations: [reserved, claudeAcct("spare", 40, { planTier: "pro" })] });
+  expect(d.account).toBe("spare");
+});
+
+test("runGate threads planTier, capacity and reservePct from accounts.json into the evaluation", async () => {
+  updateAccounts(rt.accountsConfigPath!, c => {
+    c.accounts.codex!.backup = { kind: "codex_home", dir: "/tmp/backup", priority: 3, planTier: "plus", capacity: 4, reservePct: 85 };
+  });
+  const d = await runGate(rt, { adapter: "codex", candidates: ["codex"] });
+  const backup = d.candidates.find(c => c.account === "backup");
+  expect(backup?.quota?.planTier).toBe("plus");
+  expect(backup?.quota?.constraints[0]?.capacity).toMatchObject({ units: 4, source: "configured" });
+  expect(backup).toMatchObject({ status: "TIGHT", usableUnits: 0 }); // 80% headroom <= 85% reserve
+  // work is STOP (96%), so the healthy (if reserve-TIGHT) backup is the replacement; the explicitOnly pool never is.
+  expect(d.account).toBe("backup");
+});
+
+test("Floor QuotaPort JSON stays string-only: bare recommendedAdapter, raw headroomPct, no shift key", () => {
+  for (const preferred of ["active", "best"]) {
+    const d = evaluateGate({ config: routerWith({ preferred }), samples: [], preferredAdapter: "claude",
+      observations: [claudeAcct("a", 95, { planTier: "pro" }), claudeAcct("b", 25, { planTier: "max_20x" }), { adapter: "codex", binaryPresent: true }] });
+    const json = JSON.parse(JSON.stringify(d)) as Record<string, unknown>;
+    expect(json.shift).toBeUndefined();
+    expect(typeof json.recommendedAdapter).toBe("string");
+    expect(json.recommendedAdapter).not.toContain("@");
+    expect(json.headroomPct).toBe(75);
+    expect(json.account).toBe("b");
+  }
+});
+
+test("explicitOnly accounts never join account ranking, even under 'best'", () => {
+  const d = evaluateGate({ config: routerWith({ preferred: "best" }), samples: [], preferredAdapter: "claude",
+    observations: [claudeAcct("main", 60, { planTier: "pro" }), claudeAcct("vault", 0, { planTier: "max_20x", explicitOnly: true })] });
+  expect(d.account).toBe("main");
+});

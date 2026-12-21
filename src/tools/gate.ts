@@ -298,6 +298,9 @@ export async function runGate(
     return {
       adapter: adapterName,
       ...(pool.account && { account: pool.account, poolKey: pool.poolKey, explicitOnly: pool.explicitOnly, priority: pool.priority }),
+      ...(pool.planTier !== undefined && { planTier: pool.planTier }),
+      ...(pool.capacity !== undefined && { capacity: pool.capacity }),
+      ...(pool.reservePct !== undefined && { reservePct: pool.reservePct }),
       binaryPresent,
       snapshot,
       limitsError,
@@ -352,14 +355,17 @@ export function formatGateDecision(d: GateDecision): string {
     const pct = (x: number | undefined) => (typeof x === "number" ? `${Math.round(x * 100)}%` : "?");
     meta.push(`weight ${d.effectiveWeight} (target ${pct(d.targetShare)}, actual ${pct(d.actualShare)})`);
   }
+  if (d.accountNote) meta.push(`accounts ${d.accountNote}`);
+  else if (d.accountStrategy) meta.push(`accounts ${d.accountStrategy}`);
   if (d.panel) meta.push(`panel ${d.panel.map((p) => label(p.adapter, p.account) + (p.model ? ":" + p.model : "")).join(", ")}`);
   const metaLine = meta.length > 0 ? [`  ${meta.join(" · ")}`] : [];
   const rows = d.candidates.map((c) => {
     const hr = c.headroomPct !== null ? `${c.headroomPct}% headroom` : "unmeasured";
+    const unit = typeof c.usableUnits === "number" ? `, ${c.usableUnits.toFixed(2)}u usable` : "";
     const burst = typeof c.used24hPct === "number" ? `, 24h +${c.used24hPct}%` : "";
     // Lowercase candidate status so a naive text regex for overall "STOP" never trips on another candidate row.
     const statusLabel = c.status.toLowerCase();
-    return `  ${label(c.adapter, c.account)} [${c.tier}] ${statusLabel} (${hr}${burst}) — ${c.reason}`;
+    return `  ${label(c.adapter, c.account)} [${c.tier}] ${statusLabel} (${hr}${unit}${burst}) — ${c.reason}`;
   });
   return [head, ...metaLine, ...rows].join("\n");
 }
