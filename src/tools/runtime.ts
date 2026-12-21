@@ -11,6 +11,7 @@
  * discovery is designed to pick up a newly dropped adapter file without a
  * restart — see Phase 1), so there is no cache to keep in sync with Runtime.
  */
+import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discoverAdapters, discoverAdaptersFromDirs, extraAdapterDirs } from "../adapters/discover.ts";
@@ -70,7 +71,7 @@ export interface RuntimeOptions {
 }
 
 export function createRuntime(opts: RuntimeOptions = {}): Runtime {
-  const accountsConfigPath = opts.accountsConfigPath ?? opts.jobStoreOptions?.accountsConfigPath;
+  const accountsConfigPath = opts.accountsConfigPath ?? opts.jobStoreOptions?.accountsConfigPath ?? defaultAccountsConfigPath();
   const jobStore = new JobStore(guardedStoreOptions(opts, { ...opts.jobStoreOptions, accountsConfigPath }));
   return {
     jobStore,

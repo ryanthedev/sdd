@@ -21,7 +21,7 @@ export type DecideResponse = ToolResponse & (
   | (DecisionResponse & Omit<Extract<DecisionBatchOutcome, { dryRun: false }>, "response"> & { timedOut?: true })
   | (Extract<DecisionBatchOutcome, { dryRun: true }> & { calibration: "native"; results: []; usage: DecisionResponse["usage"] })
 );
-export type DispatchResponse = ToolResponse & (
+export type DispatchResponse = ToolResponse & { account?: string } & (
   | ({ dryRun: true; adapter: string; kind?: string } & SpendPreview)
   | {
       dryRun?: false;
@@ -45,6 +45,7 @@ export interface JobResponse {
   job: JobReport;
 }
 interface ResultSummary {
+  account?: string;
   jobId: string;
   adapter: string;
   status: string;

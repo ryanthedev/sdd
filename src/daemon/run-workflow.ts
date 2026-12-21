@@ -37,6 +37,7 @@ import type {
 } from "../decisions/types.ts";
 import {
   DaemonExecutorError,
+  orderedFallback,
   parseQuotaWaitMs,
   type DaemonExecutor,
   type DaemonExecutorErrorCode,
@@ -677,6 +678,7 @@ function buildDispatchInput(
   const serviceTier = attempt === "primary" ? step.serviceTier ?? target.serviceTier : target.serviceTier;
   return {
     adapter: target.adapter,
+    ...(target.account && { account: target.account }),
     prompt,
     ...dispatchMedia(step),
     ...(step.params !== undefined ? { params: step.params } : {}),
@@ -789,7 +791,7 @@ async function executeDispatchStep(
         const nowMs = await ctx.date.now();
         const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
         const cooldown = await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
-          exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
+          exec.recordCooldown(output.poolKey ?? dispatchInput.adapter, output.summary, hintMs ?? undefined),
         );
         const waitMs = parseQuotaWaitMs(output.summary, cooldown.untilMs, nowMs) ?? pollIntervalMs;
         const clampedMs = Math.min(waitMs, maxQuotaWaitMs - waitedMs);
@@ -809,21 +811,23 @@ async function executeDispatchStep(
         attempt += 1;
         output = await executeHarnessMemoized(ctx, exec, `${step.key}:attempt:${attempt}`, step.key, attempt, dispatchInput);
       }
-    } else if (onQuota === "fallback") {
+    } else if (onQuota === "fallback" && !output.explicitOnly) {
       const tried = new Set<string>([dispatchInput.adapter]);
       let attempt = 0;
       while (output.status === "failed" && isQuotaError(output.errorCode)) {
         const nowMs = await ctx.date.now();
         const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
         await ctx.run(`${step.key}:cooldown:${attempt}`, () =>
-          exec.recordCooldown(dispatchInput.adapter, output.summary, hintMs ?? undefined),
+          exec.recordCooldown(output.poolKey ?? dispatchInput.adapter, output.summary, hintMs ?? undefined),
         );
 
         let nextTarget: RouteTarget | null = null;
         if (step.fallback && step.fallback.length > 0) {
-          const explicit = step.fallback.find((candidate) => !tried.has(candidate));
-          if (explicit !== undefined) {
-            nextTarget = { adapter: explicit };
+          const explicit = step.fallback.filter(candidate => !tried.has(candidate));
+          if (explicit.length) {
+            nextTarget = exec.accountPools
+              ? await ctx.run(`${step.key}:fallback-account:${attempt}`, () => orderedFallback(exec, explicit, step.dispatchKind))
+              : { adapter: explicit[0]! };
           }
         }
         if (nextTarget === null) {

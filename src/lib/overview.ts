@@ -36,7 +36,7 @@ interface ProviderSpend {
 export interface SddOverview {
   version: string;
   instanceId: string;
-  pools: Pick<CandidateEvaluation, "adapter" | "tier" | "status" | "healthy" | "tight" |
+  pools: Pick<CandidateEvaluation, "account" | "adapter" | "tier" | "status" | "healthy" | "tight" |
     "headroomPct" | "used24hPct" | "limitsUnavailable">[];
   jobs: { running: number; total: number; recent: OverviewJob[] };
   spend: { ledgerAvailable: boolean; reservationsAvailable: boolean; providers: ProviderSpend[] };
@@ -97,15 +97,15 @@ export async function buildOverview(rt: Runtime, opts: OverviewOptions = {}): Pr
   const context = gateContext(rt, plugins);
   const refresh = opts.refresh === true;
   const gate = await runGate(rt, {
-    candidates: context.all.map(adapter => adapter.name), cachedOnly: !refresh, refresh,
+    candidates: context.all.map(adapter => adapter.name), cachedOnly: !refresh, warmDaemon: true, refresh,
   }, context);
   const now = opts.nowMs ?? Date.now();
   const jobs = rt.jobStore.list();
   return {
     version: opts.version ?? readVersion(),
     instanceId: rt.jobStore.instanceId,
-    pools: gate.candidates.map(({ adapter, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable }) => ({
-      adapter: identifier(adapter), tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable,
+    pools: gate.candidates.map(({ adapter, account, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable }) => ({
+      adapter: identifier(adapter), ...(account && { account: identifier(account) }), tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable,
     })),
     jobs: {
       running: jobs.filter(job => job.state === "running").length,

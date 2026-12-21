@@ -33,7 +33,7 @@ function dashboard({ version, pools, jobs, spend, plugins }: SddOverview, source
   return [
     `sdd v${version}  (${source})`,
     "Prepaid headroom",
-    ...prepaid.map(p => `  ${p.adapter.padEnd(14)} ${headroom(p.headroomPct)}  ${p.status}${p.limitsUnavailable ? " (limits unavailable)" : ""}`),
+    ...prepaid.map(p => `  ${(p.account ? p.adapter + "@" + p.account : p.adapter).padEnd(14)} ${headroom(p.headroomPct)}  ${p.status}${p.limitsUnavailable ? " (limits unavailable)" : ""}`),
     ...(!prepaid.length ? ["  none"] : []),
     `Jobs  ${jobs.running} running / ${jobs.total} total`,
     ...jobs.recent.map(j => `  ${j.jobId}  ${j.adapter}/${j.kind}  ${j.state} ${j.errorCode ?? ""}`.trimEnd()),

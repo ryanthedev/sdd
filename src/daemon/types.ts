@@ -116,6 +116,7 @@ export interface QuotaPoolObjectState {
 
 /** One fully-resolved harness invocation (adapter already chosen). */
 export interface HarnessDispatchInput extends DispatchMedia {
+  account?: string;
   params?: Record<string, unknown>;
   idempotencyKey?: string;
   adapter: string;
@@ -137,6 +138,9 @@ export interface HarnessDispatchInput extends DispatchMedia {
 
 /** Terminal outcome of one harness invocation. */
 export interface HarnessDispatchOutput {
+  poolKey?: string;
+  explicitOnly?: boolean;
+  account?: string;
   jobId: string;
   adapter: string;
   kind: string;
@@ -158,6 +162,7 @@ export interface HarnessDispatchOutput {
 
 /** Input to the router (a JSON-safe subset of the `gate` tool input). */
 export interface RouteRequest {
+  account?: string;
   /** Preferred adapter, or omitted / "auto" to route by profile. */
   adapter?: string;
   profile?: string;
@@ -173,6 +178,7 @@ export interface RouteRequest {
 
 /** A dispatch-ready target picked by the router. */
 export interface RouteTarget {
+  account?: string;
   adapter: string;
   model?: string;
   effort?: DaemonEffort;
@@ -183,12 +189,14 @@ export interface RouteTarget {
 
 /** Router verdict. `allow: false` means no healthy target; `reason` says why. */
 export interface RouteDecision {
+  account?: string;
   allow: boolean;
   profile: string;
   /** The adapter that was gated (preferred or first candidate). */
   adapter: string;
   /** Adapter to actually run (may differ from `adapter` on a shift). */
   recommendedAdapter?: string;
+  recommendedAccount?: string;
   target?: RouteTarget;
   panel?: RouteTarget[];
   reason: string;
@@ -294,6 +302,7 @@ export interface SessionTurnResult {
 // ── Ensemble ────────────────────────────────────────────────────────────────
 
 export interface EnsembleInput {
+  account?: string;
   prompt: string;
   /** Explicit reviewers (2+); omitted = route a healthy `profile` panel. */
   adapters?: string[];

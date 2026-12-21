@@ -9,10 +9,11 @@ import { z } from "zod";
 
 const nameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
 const localPath = z.string().refine(value => isAbsolute(value) && !value.includes("\0"));
+const routing = { explicitOnly: z.boolean().optional(), priority: z.number().optional() };
 const entrySchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("ambient") }),
-  z.strictObject({ kind: z.enum(["claude_config_dir", "codex_home", "agy_home"]), dir: localPath }),
-  z.strictObject({ kind: z.literal("env_file"), envFile: localPath }),
+  z.strictObject({ ...routing, kind: z.literal("ambient") }),
+  z.strictObject({ ...routing, kind: z.enum(["claude_config_dir", "codex_home", "agy_home"]), dir: localPath }),
+  z.strictObject({ ...routing, kind: z.literal("env_file"), envFile: localPath }),
 ]);
 const schema = z.strictObject({
   version: z.literal(1),
@@ -139,6 +140,8 @@ export interface ResolvedAccount extends AccountEnvironment {
   kind: AccountEntry["kind"];
   poolKey: string;
   extraArgs: string[];
+  explicitOnly?: boolean;
+  priority?: number;
 }
 
 function own<T>(record: Record<string, T>, key: string): T | undefined {
@@ -152,6 +155,8 @@ export function resolveAccount(config: AccountsConfig, adapter: string, requeste
   const entry = own(own(config.accounts, adapter) ?? {}, account);
   if (!entry) throw new Error("Unknown account " + key);
   const result: ResolvedAccount = { adapter, account, kind: entry.kind, poolKey: poolKey(adapter, account, entry), extraArgs: [] };
+  if (entry.explicitOnly !== undefined) result.explicitOnly = entry.explicitOnly;
+  if (entry.priority !== undefined) result.priority = entry.priority;
   switch (entry.kind) {
     case "ambient": return result;
     case "env_file": return { ...result, envFile: entry.envFile, envFileOverridesAmbient: true };
@@ -196,4 +201,14 @@ export function sanitizeAccountMetadata(config: AccountsConfig) {
       adapter, Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, { kind: entry.kind }])),
     ])),
   };
+}
+
+/** Active first. An implicit ambient account shares the legacy pool with any named ambient entry. */
+export function routingAccounts(config: AccountsConfig, adapter: string): ResolvedAccount[] {
+  if (!Object.hasOwn(config.accounts, adapter)) return [{ adapter, kind: "ambient", poolKey: adapter, extraArgs: [] }];
+  const accounts = listAdapterAccounts(config, adapter);
+  const active = resolveAccount(config, adapter);
+  const first = accounts.find(a => a.account === active.account) ??
+    accounts.find(a => a.poolKey === active.poolKey) ?? active;
+  return [first, ...accounts.filter(a => a !== first)];
 }

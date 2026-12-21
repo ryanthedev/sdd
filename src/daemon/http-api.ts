@@ -211,6 +211,7 @@ export interface JobResultReport {
 }
 
 export interface JobReport {
+  account?: string;
   jobId: string;
   adapter: string;
   kind: string;
@@ -288,7 +289,7 @@ export const dispatchRequestSchema = z
   });
 export type DispatchRequest = z.output<typeof dispatchRequestSchema>;
 
-export const ensembleRequestSchema = z.object({ ...ensembleInputShape, cwd: absoluteCwd }).strict();
+export const ensembleRequestSchema = z.object({ ...ensembleInputShape, cwd: absoluteCwd, callerDepth: dispatchRequestSchema.shape.callerDepth }).strict();
 export type EnsembleRequest = z.output<typeof ensembleRequestSchema>;
 
 export const jobWaitRequestSchema = z
@@ -472,6 +473,7 @@ const STATUS_BY_CODE: Readonly<Record<string, number>> = {
   unknown_profile: 400,
   unknown_kind: 400,
   unknown_adapter: 400,
+  unknown_account: 400,
   unsupported_modality: 400,
   invalid_target: 400,
   ensemble_invalid_input: 400,
@@ -688,6 +690,7 @@ function jobReport(rt: Runtime, jobId: string): JobReport | undefined {
   return {
     jobId: job.id,
     adapter: job.adapter,
+    ...(job.account && { account: job.account }),
     kind: job.kind,
     state: job.state,
     cwd: job.cwd,
@@ -850,7 +853,6 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
 
   const events = createEventsRoute(deps);
-  const ensembleTool = createEnsembleTool(rt);
   const listJobsTool = createListJobsTool(rt);
   const waitTool = createWaitTool(rt);
   const cancelTool = createCancelTool(rt);
@@ -1038,7 +1040,8 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
 
   const ensemble: RouteHandler = async (ctx) => {
     const args: EnsembleRequest = parseWith(ensembleRequestSchema, await body(ctx));
-    return toolResponse(await ensembleTool.handler(args), { fallbackCode: "ensemble_failed" });
+    const { callerDepth, ...toolArgs } = args;
+    return toolResponse(await createEnsembleTool(rt, callerDepth).handler(toolArgs), { fallbackCode: "ensemble_failed" });
   };
 
   const sessionTurn: RouteHandler = async (ctx) => {

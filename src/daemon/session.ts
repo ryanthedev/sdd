@@ -111,7 +111,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     const limited = () => output.status === "failed" && (output.errorCode === "quota" || output.errorCode === "rate_limit");
 
     if (limited() && policy === "wait") {
-      const pool = await step(ctx, "quota", () => exec.probeLimits(target.adapter, { refresh: true }));
+      const pool = await step(ctx, "quota", () => exec.probeLimits(output.poolKey ?? target.adapter, { refresh: true }));
       const now = await ctx.date.now();
       const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
         .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
@@ -126,7 +126,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       }
     }
 
-    if (limited() && (policy === "fallback" || req.allowHandoff)) {
+    if (limited() && !output.explicitOnly && (policy === "fallback" || req.allowHandoff)) {
       handedOffFrom = target.adapter;
       quotaShifts.push(target.adapter);
       const alternate = await route({ profile, exclude: quotaShifts, candidates: req.fallback, kind: req.kind });

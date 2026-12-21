@@ -37,7 +37,7 @@ import {
 } from "@restatedev/restate-sdk/fetch";
 import { agyModelPinsEffort, applyExcludeFilter } from "../lib/task-profiles.ts";
 import { extractVerdict } from "../tools/ensemble.ts";
-import { DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
+import { DaemonExecutorError, orderedFallback, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
 import { QUOTA_POOL_OBJECT_NAME } from "./quota-pool.ts";
 import {
   QUOTA_POLICIES,
@@ -188,6 +188,7 @@ function fallbackInput(base: HarnessDispatchInput, target: RouteTarget): Harness
   const readOnly = base.readOnly ?? target.readOnly;
   return {
     adapter: target.adapter,
+    ...(target.account && { account: target.account }),
     prompt: base.prompt,
     ...dispatchMedia(base),
     ...(base.params !== undefined ? { params: base.params } : {}),
@@ -317,7 +318,7 @@ async function recordWall(
 ): Promise<number> {
   const nowMs = await ctx.date.now();
   const hintMs = parseQuotaWaitMs(output.summary, null, nowMs);
-  const cooldown = await ctx.run(name, () => exec.recordCooldown(output.adapter, output.summary, hintMs ?? undefined), retry);
+  const cooldown = await ctx.run(name, () => exec.recordCooldown(output.poolKey ?? output.adapter, output.summary, hintMs ?? undefined), retry);
   return cooldown.untilMs;
 }
 
@@ -364,14 +365,18 @@ async function recoverFromQuota(
   let n = 0;
   while (quotaLimited(output)) {
     await recordWall(ctx, exec, `${prefix}:cooldown:${n}`, output, opts.retry);
+    if (output.explicitOnly) break;
     quotaShifts.push(output.adapter);
 
     let next: RouteTarget | null = null;
     let routedProfile: string | undefined;
-    const explicit = opts.fallback?.find((a) => !tried.has(a) && !never.has(a));
-    if (explicit !== undefined) {
-      next = { adapter: explicit };
-    } else {
+    const explicit = opts.fallback?.filter(a => !tried.has(a) && !never.has(a));
+    if (explicit?.length) {
+      next = exec.accountPools
+        ? await ctx.run(`${prefix}:fallback-account:${n}`, () => orderedFallback(exec, explicit, firstInput.kind), opts.retry)
+        : { adapter: explicit[0]! };
+    }
+    if (!next) {
       const req: RouteRequest = {
         exclude: [...new Set([...tried, ...never])],
         ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
@@ -467,6 +472,7 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
         const req: RouteRequest = {
           profile,
           panel: true,
+          ...(input.account && { account: input.account }),
           ...(adapters !== undefined ? { candidates: adapters } : {}),
           ...(exclude !== undefined ? { exclude } : {}),
         };
@@ -487,6 +493,7 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
         const effort = agyModelPinsEffort(t.adapter, t.model) ? undefined : (t.effort ?? input.effort);
         return {
           adapter: t.adapter,
+          ...((t.account ?? input.account) && { account: t.account ?? input.account }),
           prompt,
           readOnly: input.readOnly ?? t.readOnly ?? true,
           ...(t.kind !== undefined ? { kind: t.kind } : {}),
@@ -577,13 +584,21 @@ export function createHarnessServiceHandlers(exec: DaemonExecutor, options: Harn
       const excluded = new Set(exclude);
       names = [...new Set(names)].filter((n) => !excluded.has(n));
 
-      const reads = names.length > 0 ? await ctx.readQuotaPools(names) : [];
+      const groups = exec.accountPools
+        ? await ctx.run("route:account-pools", async () => names.map(name => {
+          const keys = exec.accountPools?.(name);
+          return keys?.length ? keys : [name];
+        }))
+        : names.map(name => [name]);
+      const keys = groups.flat();
+      const reads = keys.length > 0 ? await ctx.readQuotaPools(keys) : [];
       for (const r of reads) if (r.status === "rejected") rethrowIfCancelled(r.reason);
       const nowMs = await ctx.date.now();
-      const pools = names.map((name, i) => judgeWarmPool(name, reads[i], nowMs, warmMaxAgeMs));
+      const pools = keys.map((name, i) => judgeWarmPool(name, reads[i], nowMs, warmMaxAgeMs));
 
       // Warm state only narrows the field; a pinned adapter is left to the gate, which shifts or refuses it.
-      const warmExcluded = pools.filter((p) => p.blocked && p.adapter !== pinned).map((p) => p.adapter);
+      const blocked = new Set(pools.filter(p => p.blocked).map(p => p.adapter));
+      const warmExcluded = names.filter((name, i) => name !== pinned && groups[i]?.every(key => blocked.has(key)));
       const req: RouteRequest = {
         ...input,
         ...(exclude.length > 0 || warmExcluded.length > 0 ? { exclude: [...new Set([...exclude, ...warmExcluded])] } : {}),

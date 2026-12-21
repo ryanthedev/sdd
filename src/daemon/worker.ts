@@ -21,6 +21,7 @@
  * gracefully on SIGINT/SIGTERM. Logging goes to stderr only.
  */
 import { createEndpointHandler } from "@restatedev/restate-sdk/fetch";
+import { loadAccounts, routingAccounts } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
 import { governorDir } from "../lib/governor.ts";
@@ -251,9 +252,11 @@ export async function bootstrapQuotaPolling(
 ): Promise<QuotaPollingBootstrapResult[]> {
   const client = createDaemonClient(ingressUrl, opts.fetch ? { fetch: opts.fetch } : {});
   const req = opts.intervalMs !== undefined ? { intervalMs: opts.intervalMs } : {};
-  const settled = await Promise.allSettled(adapters.map((a) => client.quotaPoolSend(a).startPolling(req)));
+  const config = loadAccounts();
+  const keys = [...new Set(adapters.flatMap(name => routingAccounts(config, name).map(pool => pool.poolKey)))];
+  const settled = await Promise.allSettled(keys.map((a) => client.quotaPoolSend(a).startPolling(req)));
   return settled.map((s, i) => {
-    const adapter = adapters[i] ?? "";
+    const adapter = keys[i] ?? "";
     if (s.status === "fulfilled") return { adapter, ok: true };
     return { adapter, ok: false, error: s.reason instanceof Error ? s.reason.message : String(s.reason) };
   });
