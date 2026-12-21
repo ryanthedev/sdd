@@ -683,6 +683,12 @@ const AUTH_ERROR_RE = /not logged in|unauthorized|authentication|invalid api key
 function selectCodexWindows(windows: readonly UsageWindow[], model?: string): UsageWindow[] {
   const valid = windows.filter((w) => Number.isFinite(w.usedPercent));
   if (valid.length <= 1) return valid;
+  // A display name can match only the primary window. Both slots of the
+  // same bucket constrain the model, even when the weekly label differs.
+  function includeBucketWindows(selected: UsageWindow[]): UsageWindow[] {
+    const ids = new Set(selected.map((w) => w.bucketId));
+    return valid.filter((w) => w.bucketId === undefined ? selected.includes(w) : ids.has(w.bucketId));
+  }
   const baseNames = new Set(["codex", "5h", "weekly", "primary", "secondary"]);
   if (model) {
     const norm = model.toLowerCase();
@@ -690,10 +696,10 @@ function selectCodexWindows(windows: readonly UsageWindow[], model?: string): Us
       const wn = w.name.toLowerCase();
       return norm.includes(wn) || wn.includes(norm);
     });
-    if (matched.length > 0) return matched;
+    if (matched.length > 0) return includeBucketWindows(matched);
   }
   const primary = valid.filter((w) => baseNames.has(w.name.toLowerCase()));
-  return primary.length > 0 ? primary : valid;
+  return primary.length > 0 ? includeBucketWindows(primary) : valid;
 }
 
 /**
