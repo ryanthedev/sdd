@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runAccount, type AccountDeps } from "../src/cli/account.ts";
-import { loadAccounts } from "../src/lib/accounts.ts";
+import { runAccount, runAuth, type AccountDeps } from "../src/cli/account.ts";
+import { loadAccounts, routingAccounts } from "../src/lib/accounts.ts";
 import { createRuntime } from "../src/tools/runtime.ts";
 
 const dirs: string[] = [];
@@ -108,6 +108,9 @@ test("interactive login and live status isolate each vendor and discard raw auth
           ...hermetic(dir),
           accountsConfigPath: join(dir, "accounts.json"),
           stdout: (s) => {
+            out += s;
+          },
+          stderr: (s) => {
             out += s;
           },
           run: async (cmd, env, interactive) => {
@@ -293,8 +296,8 @@ test("add --login authenticates outside the lock, detects the plan tier, and act
   const failed = runner(dir, { run: async () => ({ code: 1, text: "" }) });
   const bad = await failed("add", "claude", "broken", "--login", "--activate");
   expect(bad.code).toBe(1);
-  expect(bad.err).toContain("sdd account login claude broken");
-  expect(config().accounts.claude!.broken).toBeDefined();
+  expect(bad.err).toContain("sdd account add claude broken --login");
+  expect(config().accounts.claude!.broken).toBeUndefined();
   expect(config().active.claude).toBe("work");
 
   // No interactive login exists for env-file providers.
@@ -549,7 +552,7 @@ test("add --login never registers as active without affirmative authentication",
   const denied = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":false}' }) });
   const a = await denied("add", "claude", "denied", "--login", "--activate");
   expect(a.code).toBe(1);
-  expect(a.err).toContain("sdd account login claude denied");
+  expect(a.err).toContain("sdd account add claude denied --login");
   expect(config().active.claude).toBe("main");
   // The login succeeds but the independent status check says not authenticated.
   const calls: string[] = [];
@@ -642,4 +645,135 @@ test("pace reports insufficient history when samples share one timestamp", async
   const text = (await status("status", "claude", "a", "--view", "pace")).out;
   expect(text).toContain("insufficient history");
   expect(text).not.toContain("gate 24h");
+});
+
+test("a failed add --login registers nothing and leaves no routable entry", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "agy", "main", "--activate");
+  const before = readFileSync(join(dir, "accounts.json"), "utf8");
+  const failing = runner(dir, { run: async () => ({ code: 1, text: "" }) });
+  for (const adapter of ["agy", "claude"]) {
+    const res = await failing("add", adapter, "broken", "--login", "--activate");
+    expect(res.code).toBe(1);
+    expect(res.err).toContain(`sdd account add ${adapter} broken --login`);
+    expect(config().accounts[adapter]?.broken).toBeUndefined();
+    expect(routingAccounts(config(), adapter).map((p) => p.account)).not.toContain("broken");
+    // The managed home this add created is cleaned up, and the lock released.
+    expect(existsSync(join(dir, `accounts/${adapter}/broken`))).toBe(false);
+    expect(existsSync(join(dir, `accounts/${adapter}/.broken.login.lock`))).toBe(false);
+  }
+  // Login exits 0 but the status check denies it: still nothing registered.
+  const denied = runner(dir, {
+    run: async (_c, _e, interactive) => interactive ? { code: 0, text: "" } : { code: 0, text: '{"loggedIn":false}' },
+  });
+  expect((await denied("add", "claude", "denied", "--login")).code).toBe(1);
+  expect(config().accounts.claude?.denied).toBeUndefined();
+  expect(readFileSync(join(dir, "accounts.json"), "utf8")).toBe(before);
+  // A retry with a working login succeeds.
+  const good = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":true}' }) });
+  expect((await good("add", "claude", "broken", "--login")).code).toBe(0);
+  expect(config().accounts.claude!.broken).toBeDefined();
+});
+
+test("release never unlinks a reservation that another owner holds", async () => {
+  const { dir, config } = fixture();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const loginStarted = new Promise<void>((r) => { started = r; });
+  const add = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (interactive) {
+        started();
+        await gate;
+      }
+      return { code: 0, text: '{"loggedIn":true}' };
+    },
+  });
+  const first = add("add", "claude", "work", "--login");
+  await loginStarted;
+  const lock = join(dir, "accounts/claude/.work.login.lock");
+  const own = JSON.parse(readFileSync(lock, "utf8"));
+  expect(own).toMatchObject({ pid: process.pid });
+  expect(typeof own.token).toBe("string");
+  expect(statSync(lock).mode & 0o777).toBe(0o600);
+  // Simulate a different owner having taken the reservation in the meantime.
+  writeFileSync(lock, JSON.stringify({ token: "someone-else", pid: process.pid, createdAt: Date.now() }));
+  release();
+  expect((await first).code).toBe(0);
+  expect(config().accounts.claude!.work).toBeDefined();
+  expect(JSON.parse(readFileSync(lock, "utf8")).token).toBe("someone-else");
+  expect(existsSync(lock + ".meta")).toBe(false);
+});
+
+test("a meta-lock left by a killed process is recovered", async () => {
+  const { dir, run, config } = fixture();
+  const meta = join(dir, "accounts/claude/.work.login.lock.meta");
+  mkdirSync(meta, { recursive: true, mode: 0o700 });
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(meta, old, old);
+  expect((await run("add", "claude", "work")).code).toBe(0);
+  expect(config().accounts.claude!.work).toBeDefined();
+  expect(existsSync(meta)).toBe(false);
+});
+
+test("routing view with a positional adapter targets it like gate, incl. an explicit-only account", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  await run("add", "claude", "x", "--explicit-only");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const pinned = JSON.parse((await status("status", "claude", "x", "--view", "routing", "--json", "--refresh")).out);
+  expect(pinned.decision.adapter).toBe("claude");
+  expect(pinned.decision.account).toBe("x");
+  expect(pinned.decision.decision).toBe("RUN");
+  const auto = JSON.parse((await status("status", "claude", "--view", "routing", "--json", "--refresh")).out);
+  expect(auto.decision.account).toBe("a");
+});
+
+test("add --login --json keeps stdout valid JSON; vendor login output goes to stderr", async () => {
+  const { dir } = fixture();
+  const flags: unknown[] = [];
+  const add = runner(dir, {
+    run: async (_cmd, _env, interactive, toStderr) => {
+      if (interactive) flags.push(toStderr);
+      return { code: 0, text: '{"loggedIn":true}' };
+    },
+  });
+  const res = await add("add", "claude", "work", "--login", "--json");
+  expect(res.code).toBe(0);
+  expect(JSON.parse(res.out)).toMatchObject({ ok: true, login: true });
+  expect(flags).toEqual([true]);
+  expect((await add("add", "claude", "plain", "--login")).code).toBe(0);
+  expect(flags).toEqual([true, false]);
+
+  // The real runner sends an interactive command's stdout to fd 2.
+  const script = `import { runAuth } from ${JSON.stringify(join(import.meta.dir, "../src/cli/account.ts"))};
+await runAuth(["sh", "-c", "echo VENDOR-PROMPT"], process.env, true, true);`;
+  const proc = Bun.spawnSync(["bun", "-e", script], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  expect(proc.exitCode).toBe(0);
+  expect(proc.stdout.toString()).not.toContain("VENDOR-PROMPT");
+  expect(proc.stderr.toString()).toContain("VENDOR-PROMPT");
+  expect(typeof runAuth).toBe("function");
+});
+
+test("standalone login warns, without raw auth output, when the plan tier cannot be detected", async () => {
+  const { dir, run, config } = fixture();
+  await run("add", "claude", "work");
+  const login = runner(dir, { run: async () => ({ code: 0, text: '{"loggedIn":true,"token":"SECRET"}' }) });
+  const res = await login("login", "claude", "work");
+  expect(res.code).toBe(0);
+  expect(res.err).toBe("sdd account: login succeeded, but could not detect plan tier\n");
+  expect(res.out + res.err).not.toContain("SECRET");
+  expect(config().accounts.claude!.work!.planTier).toBeUndefined();
+  // A failed status check after login warns the same way.
+  const broken = runner(dir, {
+    run: async (_c, _e, interactive) => {
+      if (interactive) return { code: 0, text: "" };
+      throw new Error("spawn failed");
+    },
+  });
+  expect((await broken("login", "claude", "work")).err).toContain("could not detect plan tier");
 });

@@ -1,4 +1,5 @@
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
 import { createSddHttpClient, type SddHttpClientOptions } from "../daemon/http-client.ts";
@@ -89,13 +90,18 @@ function managedHome(path: string, adapter: string, name: string, create: boolea
 
 /**
  * Exclusive per-account add/login reservation under the managed parent: a 0600
- * lock file created with O_EXCL holding `{ pid, createdAt }`. The name starts
- * with "." so it can never collide with an account directory (account names
- * start with [a-z0-9]). A lock whose owner is dead (or that is unreadable and
- * older than 5s) is stale: it is removed and the reservation retried once. A
- * live owner, including this process, fails cleanly before any login spawns.
+ * lock file created with O_EXCL holding `{ token, pid, createdAt }`. The name
+ * starts with "." so it can never collide with an account directory (account
+ * names start with [a-z0-9]). A lock whose owner is dead (or that is unreadable
+ * and older than 5s) is stale and is reclaimed. A live owner, including this
+ * process, fails cleanly before any login spawns.
+ *
+ * The stale check, reclaim and acquire run inside a short meta-lock
+ * (`<lock>.meta`, an exclusive mkdir released right after), so two racing
+ * reclaimers can never both take the lock. Release re-checks our own token
+ * under the same meta-lock, so a loser can never unlink a winner's lock.
  */
-function reserveLogin(path: string, adapter: string, name: string): string {
+function reserveLogin(path: string, adapter: string, name: string): LoginLock {
   const base = dirname(path);
   mkdirSync(base, { recursive: true, mode: 0o700 });
   let dir = realpathSync(base);
@@ -106,27 +112,61 @@ function reserveLogin(path: string, adapter: string, name: string): string {
       throw new Error("Refusing redirected managed account directory");
     }
   }
-  const lock = join(dir, `.${name}.login.lock`);
-  for (let attempt = 0; ; attempt++) {
+  const lock = { path: join(dir, `.${name}.login.lock`), token: randomUUID() };
+  const busy = () => new Error(`Another add or login for ${adapter}@${name} is already in progress`);
+  const create = () => {
+    const fd = openSync(lock.path, "wx", 0o600);
     try {
-      const fd = openSync(lock, "wx", 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
-      } finally {
-        closeSync(fd);
-      }
-      return lock;
+      writeFileSync(fd, JSON.stringify({ token: lock.token, pid: process.pid, createdAt: Date.now() }));
+    } finally {
+      closeSync(fd);
+    }
+  };
+  withMetaLock(lock.path, () => {
+    try {
+      create();
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
-      if (attempt > 0 || !staleLock(lock)) {
-        throw new Error(`Another add or login for ${adapter}@${name} is already in progress`);
-      }
-      try {
-        unlinkSync(lock);
-      } catch (unlinkError) {
-        if (errorCode(unlinkError) !== "ENOENT") throw unlinkError;
-      }
+      if (!staleLock(lock.path)) throw busy();
+      unlinkSync(lock.path);
+      create();
     }
+  });
+  return lock;
+}
+
+interface LoginLock {
+  path: string;
+  token: string;
+}
+
+/**
+ * Run `fn` holding `<lock>.meta` (exclusive mkdir). The critical section is a
+ * few syscalls, so a contender spins briefly; a meta-lock older than 5s can
+ * only be left by a killed process and is removed.
+ */
+function withMetaLock<T>(lock: string, fn: () => T): T {
+  const meta = lock + ".meta";
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    try {
+      mkdirSync(meta, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+      const age = statSync(meta, { throwIfNoEntry: false });
+      if (age && Date.now() - age.mtimeMs > 5000) {
+        rmSync(meta, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error("Timed out waiting for the account reservation lock");
+      Bun.sleepSync(5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    rmSync(meta, { recursive: true, force: true });
   }
 }
 
@@ -134,12 +174,19 @@ function errorCode(error: unknown): unknown {
   return error instanceof Error && "code" in error ? error.code : undefined;
 }
 
-function releaseLogin(lock: string) {
-  try {
-    unlinkSync(lock);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-  }
+/** Remove the reservation only while it still holds our own token. */
+function releaseLogin(lock: LoginLock) {
+  withMetaLock(lock.path, () => {
+    let token: unknown;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(lock.path, "utf8"));
+      if (parsed && typeof parsed === "object" && "token" in parsed) token = parsed.token;
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return;
+      token = undefined;
+    }
+    if (token === lock.token) unlinkSync(lock.path);
+  });
 }
 
 /** True when the lock's owner is provably gone, or the lock is unreadable and older than 5s. */
@@ -204,16 +251,20 @@ function createEntry(path: string, adapter: string, name: string, ambient: boole
   return entry;
 }
 
-async function runAuth(cmd: string[], env: NodeJS.ProcessEnv, interactive: boolean) {
+/**
+ * Run a vendor auth command. `stdoutToStderr` sends an interactive login's
+ * stdout to fd 2, so vendor prompts and URLs never corrupt `--json` output.
+ */
+export async function runAuth(cmd: string[], env: NodeJS.ProcessEnv, interactive: boolean, stdoutToStderr = false) {
   if (interactive) {
-    const proc = Bun.spawn(cmd, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    const proc = Bun.spawn(cmd, { env, stdin: "inherit", stdout: stdoutToStderr ? 2 : "inherit", stderr: "inherit" });
     return { code: await proc.exited, text: "" };
   }
   const result = Bun.spawnSync(cmd, { env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15000 });
   return { code: result.exitCode, text: result.stdout.toString() + "\n" + result.stderr.toString() };
 }
 
-async function auth(pool: ResolvedAccount, login: boolean, run = runAuth) {
+async function auth(pool: ResolvedAccount, login: boolean, run = runAuth, stdoutToStderr = false) {
   const { adapter, envOverrides, envFile } = pool;
   if (envFile) {
     const vars = parseEnv(readAccountEnvFile(envFile));
@@ -244,7 +295,7 @@ async function auth(pool: ResolvedAccount, login: boolean, run = runAuth) {
     ])
       delete env[key];
   }
-  const { code, text } = await run(cmd, env, login).catch(() => {
+  const { code, text } = await run(cmd, env, login, stdoutToStderr).catch(() => {
     throw new Error("Unable to run " + adapter + " authentication command");
   });
   if (login && code !== 0) throw new Error("Interactive login failed");
@@ -693,7 +744,8 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         if (view === "routing") {
           // Dry run of the real gate: same ranking, never commits route history.
           const decision = await runGate(rt, {
-            ...(adapter && { candidates: [adapter] }),
+            // Same targeting as `sdd gate <adapter> --account <name>`.
+            ...(adapter && { adapter }),
             ...(name !== undefined && { account: name }),
             ...(profile !== undefined && { profile }),
             ...(model !== undefined && { model }),
@@ -776,7 +828,8 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       await auth(pool, true, deps.run);
       if (pool.planTier === undefined && canDetectTier(adapter)) {
         const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
-        if (tier !== undefined && persistDetectedTier(path, adapter, name, tier)) {
+        if (tier === undefined) stderr("sdd account: login succeeded, but could not detect plan tier\n");
+        else if (persistDetectedTier(path, adapter, name, tier)) {
           stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
         }
       }
@@ -869,8 +922,8 @@ function exists(path: string, adapter: string, name: string) {
 /**
  * `sdd account add`. With `--login` the isolated interactive login runs BEFORE
  * the accounts.json lock is taken (it can take minutes), then the entry is
- * registered atomically. A failed login still registers the account (so
- * `sdd account login` can retry) but never activates it, and exits 1.
+ * registered atomically. A failed or unverified login registers nothing:
+ * accounts.json is left untouched, so no unauthenticated account can route.
  */
 async function addAccount(a: {
   path: string; adapter: string; name: string; ambient: boolean; dir?: string; file?: string;
@@ -879,16 +932,6 @@ async function addAccount(a: {
 }): Promise<number> {
   const { path, adapter, name, change, deps } = a;
   if (exists(path, adapter, name)) throw new Error("Account already exists");
-  const register = (entry: AccountEntry, activate: boolean) => {
-    updateAccounts(path, (config) => {
-      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
-      const entries = config.accounts[adapter]!;
-      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
-      entries[name] = entry;
-      if (activate) config.active[adapter] = name;
-    });
-    clearLimitsCache();
-  };
   const next = `sdd account login ${adapter} ${name}`;
   // One add per adapter+name at a time, with or without --login: two
   // concurrent logins into one managed home would overwrite each other's
@@ -921,13 +964,16 @@ async function addAccount(a: {
   let loggedIn = false;
   try {
     if (exists(path, adapter, name)) throw new Error("Account already exists");
+    // A managed home this add creates is removed again if the login fails.
+    const managed = a.dir === undefined ? join(dirname(lock.path), name) : undefined;
+    const fresh = managed !== undefined && !lstatSync(managed, { throwIfNoEntry: false });
     entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
     applyMetadata(entry, change);
     const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
     // Affirmative authentication only: the login must report success AND an
     // independent status check must confirm it before the account can activate.
     try {
-      const loginRes = await auth(pool, true, deps.run);
+      const loginRes = await auth(pool, true, deps.run, a.json);
       if (loginRes.authenticated) {
         const statusRes = await auth(pool, false, deps.run);
         loggedIn = statusRes.authenticated === true;
@@ -938,12 +984,23 @@ async function addAccount(a: {
     } catch {
       loggedIn = false;
     }
-    register(entry, loggedIn && a.activate);
+    if (!loggedIn) {
+      if (fresh) rmSync(managed, { recursive: true, force: true });
+      throw new Error(
+        `Interactive login failed; ${adapter}@${name} was not registered. Retry: sdd account add ${adapter} ${name} --login`,
+      );
+    }
+    const registered = entry;
+    updateAccounts(path, (config) => {
+      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+      const entries = config.accounts[adapter]!;
+      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
+      entries[name] = registered;
+      if (a.activate) config.active[adapter] = name;
+    });
+    clearLimitsCache();
   } finally {
     releaseLogin(lock);
-  }
-  if (!loggedIn) {
-    throw new Error(`Interactive login failed; registered ${adapter}@${name} without activating. Retry: ${next}`);
   }
   a.print(
     { ok: true, action: "add", adapter, account: name, login: true, activated: a.activate, ...(entry.planTier !== undefined && { planTier: entry.planTier }) },
