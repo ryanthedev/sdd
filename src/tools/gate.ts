@@ -99,9 +99,9 @@ export const inputShape = {
 
 export type GateInput = z.output<z.ZodObject<typeof inputShape>>;
 
-type QuotaReader = Pick<DaemonClient, "getQuotaPoolState">;
+export type QuotaReader = Pick<DaemonClient, "getQuotaPoolState">;
 
-async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
+export async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
   // Only production state paths share the implicit localhost daemon.
   if (!process.env.SDD_RESTATE_URL?.trim() && (
     rt.cooldownPath !== defaultCooldownPath() ||

@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
 import { createSddHttpClient, type SddHttpClientOptions } from "../daemon/http-client.ts";
@@ -18,6 +18,7 @@ import {
   evaluateCandidate,
   judgedWindows,
   readQuotaSamples,
+  usedInWindow,
   type AdapterObservation,
   type CandidateEvaluation,
   type QuotaSample,
@@ -27,7 +28,7 @@ import { clearLimitsCache, readAdapterLimits } from "../lib/limits.ts";
 import { capacityRollups, summaryConstraint, type OverviewPoolTotal } from "../lib/overview.ts";
 import type { QuotaConstraint } from "../types.ts";
 import { useAccount } from "../tools/accounts.ts";
-import { formatGateDecision, gateContext, observePools, runGate } from "../tools/gate.ts";
+import { formatGateDecision, gateContext, localDaemon, observePools, runGate, type QuotaReader } from "../tools/gate.ts";
 import type { Runtime } from "../tools/runtime.ts";
 import { createCliRuntime } from "./runtime.ts";
 import type { CliIo } from "./sdd.ts";
@@ -42,6 +43,8 @@ export interface AccountDeps extends Partial<CliIo> {
   which?: (bin: string) => string | null;
   /** Runtime factory (tests inject hermetic state paths). Receives the accounts path in use. */
   runtime?: (accountsConfigPath: string) => Runtime;
+  /** Warm QuotaPool reader (tests); defaults to the gate's own implicit localhost daemon selection. */
+  daemonClient?: QuotaReader;
 }
 
 const PLAN_TIER = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -82,6 +85,34 @@ function managedHome(path: string, adapter: string, name: string, create: boolea
     }
   }
   return dir;
+}
+
+/**
+ * Exclusive per-account login reservation under the managed parent. The lock
+ * name starts with "." so it can never collide with an account directory
+ * (account names start with [a-z0-9]). Fails before any login is spawned.
+ */
+function reserveLogin(path: string, adapter: string, name: string): string {
+  const base = dirname(path);
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  let dir = realpathSync(base);
+  for (const part of ["accounts", adapter]) {
+    dir = join(dir, part);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== dir) {
+      throw new Error("Refusing redirected managed account directory");
+    }
+  }
+  const lock = join(dir, `.${name}.login.lock`);
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      throw new Error(`Another login for ${adapter}@${name} is already in progress`);
+    }
+    throw error;
+  }
+  return lock;
 }
 
 function purge(path: string, adapter: string, name: string, entry: AccountEntry) {
@@ -320,8 +351,11 @@ async function evaluateStatus(
   const known = pools.filter((p) => byName.has(p.adapter));
   // The same probe + observation builder and the same pure evaluator as `sdd gate`,
   // so status can never disagree with gate about a multi-window harness.
+  // Same warm-daemon selection as runGate: warm snapshots and daemon-only cooldowns count here too.
+  const daemon = opts.refresh ? undefined : deps.daemonClient ?? await localDaemon(rt);
   const { observations, evalNowMs } = await observePools(rt, known, byName, config, {
     refresh: opts.refresh,
+    ...(daemon && { daemon }),
     ...(deps.limits && { readLimits: deps.limits }),
     ...(deps.which && { which: deps.which }),
   });
@@ -459,13 +493,8 @@ function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow
     if (used.length < 2) {
       return { window: w.name, samples: used.length, coverageHours, rise24hPct: null, note: "insufficient history" };
     }
-    const series = report.samples
-      .filter((s) => s.adapter === key && s.t <= nowSec && s.t >= used[0]!)
-      .flatMap((s) => {
-        const p = s.windows[w.name]?.pct;
-        return p !== undefined && Number.isFinite(p) ? [p] : [];
-      });
-    const rise = series.length ? Math.max(0, Number((series[series.length - 1]! - Math.min(...series)).toFixed(2))) : null;
+    // The gate's own rolling-window math: sorted, reset-aware, edge-straddling.
+    const rise = usedInWindow(report.samples, key, w.name, nowSec, windowSeconds);
     const partial = coverageHours < (windowSeconds / 3600) * 0.9;
     return {
       window: w.name,
@@ -480,8 +509,11 @@ function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow
 function paceView(report: StatusReport, model?: string) {
   const lines: string[] = [];
   for (const r of report.rows) {
-    lines.push(`${label(r)}  ${r.status ?? "-"}${typeof r.evaluation?.used24hPct === "number" ? `  gate 24h +${r.evaluation.used24hPct}%` : ""}`);
     const pace = paceFor(r, report, model);
+    // The gate's 24h figure reads 0 on sparse history; show it only when every judged window is measured.
+    const measured = pace.length > 0 && pace.every((p) => p.rise24hPct !== null);
+    const gate24h = r.evaluation?.used24hPct;
+    lines.push(`${label(r)}  ${r.status ?? "-"}${measured && typeof gate24h === "number" ? `  gate 24h +${gate24h}%` : ""}`);
     if (!pace.length) lines.push("    no judged quota windows");
     for (const p of pace) {
       lines.push(
@@ -608,12 +640,14 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
           // Dry run of the real gate: same ranking, never commits route history.
           const decision = await runGate(rt, {
             ...(adapter && { candidates: [adapter] }),
+            ...(name !== undefined && { account: name }),
             ...(profile !== undefined && { profile }),
             ...(model !== undefined && { model }),
             refresh: v.refresh === true,
             commit: false,
             ...(deps.limits && { readLimits: deps.limits }),
             ...(deps.which && { which: deps.which }),
+            ...(deps.daemonClient && { daemonClient: deps.daemonClient }),
           });
           print({ view, decision }, formatGateDecision(decision));
           return 0;
@@ -673,7 +707,9 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       throw new UsageError("Expected at least one of --plan --capacity --reserve --priority --explicit-only --label");
     }
     const login = v.login === true;
-    if (login && (file !== undefined || (!ambient && !kind))) {
+    // Refuse before any directory, file or auth process is created.
+    if (login && ambient) throw new UsageError("--login cannot be combined with --ambient (use the vendor's own login)");
+    if (login && (file !== undefined || !kind)) {
       throw new UsageError("No interactive login for this adapter; set the key in its env file instead");
     }
     exit = 1;
@@ -685,7 +721,7 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       }
       await auth(pool, true, deps.run);
       if (pool.planTier === undefined && canDetectTier(adapter)) {
-        const tier = (await auth(pool, false, deps.run)).planTier;
+        const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
         if (tier !== undefined && persistDetectedTier(path, adapter, name, tier)) {
           stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
         }
@@ -693,11 +729,15 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       return 0;
     }
     if (action === "set") {
+      let updated: AccountEntry | undefined;
       updateAccounts(path, (config) => {
         resolveAccount(config, adapter, name);
-        applyMetadata(config.accounts[adapter]![name]!, change);
+        const target = config.accounts[adapter]![name]!;
+        applyMetadata(target, change);
+        updated = structuredClone(target);
       });
-      const entry = loadAccounts(path).accounts[adapter]![name]!;
+      if (!updated) throw new Error("Unknown account " + adapter + "@" + name);
+      const entry = updated;
       const shown = {
         ...(entry.planTier !== undefined && { planTier: entry.planTier }),
         ...(entry.capacity !== undefined && { capacity: entry.capacity }),
@@ -815,20 +855,29 @@ async function addAccount(a: {
     );
     return 0;
   }
-  const entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
-  applyMetadata(entry, change);
-  const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
+  // One login per adapter+name at a time: two concurrent logins into one
+  // managed home would overwrite each other's credentials.
+  const lock = reserveLogin(path, adapter, name);
+  let entry: AccountEntry;
   let loggedIn = true;
   try {
-    await auth(pool, true, deps.run);
-  } catch {
-    loggedIn = false;
+    if (exists(path, adapter, name)) throw new Error("Account already exists");
+    entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+    applyMetadata(entry, change);
+    const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
+    try {
+      await auth(pool, true, deps.run);
+    } catch {
+      loggedIn = false;
+    }
+    if (loggedIn && entry.planTier === undefined && canDetectTier(adapter)) {
+      const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
+      if (tier !== undefined) entry.planTier = tier;
+    }
+    register(entry, loggedIn && a.activate);
+  } finally {
+    rmdirSync(lock);
   }
-  if (loggedIn && entry.planTier === undefined && canDetectTier(adapter)) {
-    const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
-    if (tier !== undefined) entry.planTier = tier;
-  }
-  register(entry, loggedIn && a.activate);
   if (!loggedIn) {
     throw new Error(`Interactive login failed; registered ${adapter}@${name} without activating. Retry: ${next}`);
   }

@@ -371,7 +371,10 @@ test("status views: capacity totals, judged windows, honest pace history, and fl
   const pace = await status("status", "claude", "a", "--view", "pace", "--json");
   const paceRows = JSON.parse(pace.out).accounts[0].pace;
   expect(paceRows[0]).toMatchObject({ window: "weekly", rise24hPct: null, note: "insufficient history" });
-  expect((await status("status", "claude", "a", "--view", "pace")).out).toContain("insufficient history");
+  const paceText = (await status("status", "claude", "a", "--view", "pace")).out;
+  expect(paceText).toContain("insufficient history");
+  // The gate's 0 on sparse history is not a measurement and is never shown.
+  expect(paceText).not.toContain("gate 24h");
 
   expect((await run("status", "--view", "bogus")).code).toBe(2);
   expect((await run("status", "--profile", "fast")).code).toBe(2);
@@ -389,4 +392,152 @@ test("routing view is a dry run that never commits route history", async () => {
   expect(res.code).toBe(0);
   expect(res.out).toContain("profile review");
   expect(existsSync(join(dir, "route-history.jsonl"))).toBe(false);
+});
+
+// ---------- review fixes ----------
+
+import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { snapshotToPoolState } from "../src/daemon/executor.ts";
+
+function liveSnapshot(adapter: string, windows: UsageWindow[]) {
+  const s = snapshotOf(adapter, windows);
+  return { ...s, snapshot: { ...s.snapshot, fetchedAt: Date.now() } };
+}
+
+test("concurrent add --login for one account is refused before a second login spawns", async () => {
+  const { dir, config } = fixture();
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const loginStarted = new Promise<void>((r) => { started = r; });
+  const logins: string[] = [];
+  const add = runner(dir, {
+    run: async (cmd, _env, interactive) => {
+      if (interactive) {
+        logins.push(cmd.join(" "));
+        started();
+        await gate;
+      }
+      return { code: 0, text: '{"loggedIn":true}' };
+    },
+  });
+  const first = add("add", "claude", "work", "--login");
+  await loginStarted;
+  const second = await add("add", "claude", "work", "--login");
+  expect(second.code).toBe(1);
+  expect(second.err).toContain("already in progress");
+  expect(logins).toHaveLength(1);
+  release();
+  expect((await first).code).toBe(0);
+  expect(config().accounts.claude!.work).toBeDefined();
+  expect(existsSync(join(dir, "accounts/claude/.work.login.lock"))).toBe(false);
+  // The reservation is released: a later attempt fails on existence, not on the lock.
+  const again = await add("add", "claude", "work", "--login");
+  expect(again.code).toBe(1);
+  expect(again.err).toContain("already exists");
+  expect(logins).toHaveLength(1);
+});
+
+test("--login with --ambient, --env-file or an env-file adapter exits 2 before touching disk or auth", async () => {
+  const { dir } = fixture();
+  let calls = 0;
+  const add = runner(dir, { run: async () => { calls++; return { code: 0, text: "" }; } });
+  for (const args of [
+    ["add", "claude", "shared", "--ambient", "--login"],
+    ["add", "claude", "file", "--env-file", join(dir, "x.env"), "--login"],
+    ["add", "gemini", "paid", "--login"],
+  ]) {
+    expect((await add(...args)).code).toBe(2);
+  }
+  expect(calls).toBe(0);
+  expect(existsSync(join(dir, "accounts.json"))).toBe(false);
+  expect(existsSync(join(dir, "accounts"))).toBe(false);
+});
+
+test("routing view forwards a positional account to the gate", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  await run("add", "claude", "b");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async (_adapter, pool) => liveSnapshot("claude", [
+      { name: "weekly", usedPercent: pool?.account === "b" ? 60 : 5, resetsAt: null, windowMinutes: 10080 },
+    ]),
+  });
+  const best = JSON.parse((await status("status", "claude", "--view", "routing", "--json", "--refresh")).out);
+  expect(best.decision.account).toBe("a");
+  const pinned = JSON.parse((await status("status", "claude", "b", "--view", "routing", "--json", "--refresh")).out);
+  expect(pinned.decision.account).toBe("b");
+});
+
+test("status shares the gate's warm daemon reader: a daemon-only cooldown stops both", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "work", "--activate");
+  const now = Date.now();
+  const daemonClient = {
+    getQuotaPoolState: async (key: string) => ({
+      ...emptyQuotaPoolObjectState(key),
+      snapshot: snapshotToPoolState({
+        adapter: "claude", plan: null, credits: null, limitReached: null, fetchedAt: now,
+        individualLimit: null, resetCredits: null, spendControlReached: null,
+        windows: [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }],
+      }, undefined, now),
+      lastRefreshedAt: now,
+      cooldown: { adapter: key, untilMs: now + 60_000, reason: "rate limited" },
+    }),
+  };
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    daemonClient,
+    limits: async () => liveSnapshot("claude", [{ name: "weekly", usedPercent: 5, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const own = JSON.parse((await status("status", "claude", "work", "--json")).out).accounts[0];
+  const gate = JSON.parse((await status("status", "claude", "--view", "routing", "--json")).out);
+  const cand = gate.decision.candidates.find((c: { account?: string }) => c.account === "work");
+  expect(own.healthy).toBe(false);
+  expect(own.status).toBe(cand.status);
+  expect(own.healthy).toBe(cand.healthy);
+  expect(gate.decision.allow).toBe(false);
+});
+
+test("status agrees with the gate on a Claude Fable model past its fable hard stop", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "work", "--activate");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [
+      { name: "weekly", usedPercent: 20, resetsAt: null, windowMinutes: 10080 },
+      { name: "weekly-fable", usedPercent: 90, resetsAt: null, windowMinutes: 10080 },
+    ]),
+  });
+  const args = ["--model", "claude-fable-5-2", "--json", "--refresh"];
+  const own = JSON.parse((await status("status", "claude", "work", ...args)).out).accounts[0];
+  const gate = JSON.parse((await status("status", "claude", "--view", "routing", ...args)).out);
+  const cand = gate.decision.candidates.find((c: { account?: string }) => c.account === "work");
+  expect(own.healthy).toBe(false);
+  expect(own.status).toBe(cand.status);
+  expect(own.healthy).toBe(cand.healthy);
+  expect(own.headroomPct).toBe(cand.headroomPct);
+});
+
+test("pace reuses the gate's reset-aware rolling rise on seeded multi-sample history", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "a", "--activate");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sample = (hoursAgo: number, pct: number) =>
+    JSON.stringify({ t: nowSec - hoursAgo * 3600, adapter: "claude@a", windows: { weekly: { pct, resetsAt: null } } });
+  // Out of order on disk, with a weekly reset (60 -> 5) that must not count.
+  writeFileSync(join(dir, "samples.jsonl"), [sample(10, 15), sample(23, 60), sample(20, 5)].join("\n") + "\n");
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [{ name: "weekly", usedPercent: 30, resetsAt: null, windowMinutes: 10080 }]),
+  });
+  const res = JSON.parse((await status("status", "claude", "a", "--view", "pace", "--json", "--refresh")).out);
+  const weekly = res.accounts[0].pace[0];
+  expect(weekly.window).toBe("weekly");
+  expect(weekly.samples).toBeGreaterThanOrEqual(2);
+  expect(weekly.rise24hPct).toBe(25);
+  const text = (await status("status", "claude", "a", "--view", "pace")).out;
+  expect(text).toContain("weekly  +25%");
+  expect(text).toMatch(/gate 24h \+\d/);
 });

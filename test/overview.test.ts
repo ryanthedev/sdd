@@ -198,3 +198,53 @@ test("poolTotals deduplicate accounts that share one pool and reject free-form v
     await shared.jobStore.shutdown();
   }
 });
+
+test("partial capacity (one window unconfigured) is unknown, never the primary window's capacity", async () => {
+  writeFileSync(join(root, "codex.ts"), `
+    export const name = "codex", binary = "echo";
+    export const readLimits = { transport: "cli-stdout", binary, args: ["20"] };
+    export function parseLimits() {
+      return { windows: [
+        { name: "5h", usedPercent: 20, resetsAt: null, windowMinutes: 300 },
+        { name: "weekly", usedPercent: 50, resetsAt: null, windowMinutes: 10080 },
+      ], plan: null, credits: null, limitReached: null };
+    }
+    export function buildArgs(p) { return ["echo", p]; }
+    export function injectContract(p) { return p; }
+    export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+  `);
+  const partial = withAccounts({ codex: {
+    a: { kind: "codex_home", dir: join(root, "home-a"), capacity: { weekly: 10 } },
+    b: { kind: "codex_home", dir: join(root, "home-b"), capacity: 4 },
+  } }, { codex: "a" });
+  try {
+    const out = await buildOverview(partial, { refresh: true });
+    const a = out.pools.find(p => p.account === "a")!;
+    const b = out.pools.find(p => p.account === "b")!;
+    expect(a.capacitySummary).toEqual({ unit: null, total: null, remaining: null, usable: null, source: "unknown" });
+    expect(a.resetsAt).toBeNull();
+    expect(b.capacitySummary.total).toBe(4);
+    expect(out.poolTotals[0]).toMatchObject({ adapter: "codex", accounts: 2, unknownAccounts: 1, complete: false, total: 4 });
+  } finally {
+    await partial.jobStore.shutdown();
+  }
+});
+
+test("a configured planTier survives a cold cache with no quota view", async () => {
+  const cold = withAccounts({ codex: {
+    a: { kind: "codex_home", dir: join(root, "secret-home-a"), planTier: "pro", label: "secret-label" },
+    b: { kind: "codex_home", dir: join(root, "secret-home-b") },
+  } }, { codex: "a" });
+  try {
+    const out = await buildOverview(cold);
+    expect(existsSync(join(root, "probe"))).toBe(false);
+    const a = out.pools.find(p => p.account === "a")!;
+    expect(a.limitsUnavailable || a.headroomPct === null).toBe(true);
+    expect(a.planTier).toBe("pro");
+    expect(out.pools.find(p => p.account === "b")!.planTier).toBeNull();
+    expect(JSON.stringify(out)).not.toContain("secret");
+    expect(JSON.stringify(out)).not.toContain(root);
+  } finally {
+    await cold.jobStore.shutdown();
+  }
+});
