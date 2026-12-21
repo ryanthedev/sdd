@@ -5,7 +5,7 @@
  * env allowlisting, and recursive SDD_DEPTH guards.
  */
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WorkUnit } from "../src/adapters/types.ts";
@@ -202,6 +202,30 @@ test("buildChildEnv filters secrets to base + allowlist + SDD_EXTRA_ENV and incr
   expect(filtered.UNRELATED_DB_PASSWORD).toBeUndefined();
   expect(filtered.GEMINI_API_KEY).toBeUndefined();
   expect(filtered.SDD_DEPTH).toBe("2");
+});
+
+test("buildChildEnv loads allowlisted secrets from 0600 user .env without leaking others", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sdd-dotenv-"));
+  const file = join(dir, ".env");
+  try {
+    writeFileSync(file, "FAL_KEY=fal-secret\nGEMINI_API_KEY=gem-secret\nUNRELATED=nope\n", { mode: 0o600 });
+    chmodSync(file, 0o600);
+    const out = buildChildEnv(["FAL_KEY"], 1, { PATH: "/usr/bin", FAL_KEY: undefined }, file);
+    expect(out.FAL_KEY).toBe("fal-secret");
+    expect(out.GEMINI_API_KEY).toBeUndefined();
+    expect(out.UNRELATED).toBeUndefined();
+
+    // Explicit sourceEnv wins over .env
+    const override = buildChildEnv(["FAL_KEY"], 1, { PATH: "/usr/bin", FAL_KEY: "from-env" }, file);
+    expect(override.FAL_KEY).toBe("from-env");
+
+    // Loose permissions (group/world writable) are ignored
+    chmodSync(file, 0o664);
+    const ignored = buildChildEnv(["FAL_KEY"], 1, { PATH: "/usr/bin" }, file);
+    expect(ignored.FAL_KEY).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("SDD_DEPTH limit prevents unbounded recursive nesting", () => {

@@ -28,8 +28,8 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { type ChildProcess, spawn } from "node:child_process";
-import { type WriteStream, closeSync, createWriteStream, mkdirSync, mkdtempSync, openSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { type WriteStream, closeSync, createWriteStream, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
 import { ERROR_CODES, type AdapterResult, type DispatchOpts, type ErrorCode, type Job, type JobState, type UsageRecord } from "../types.ts";
@@ -165,10 +165,32 @@ export function probeEnv(allowlist?: readonly string[]): NodeJS.ProcessEnv | und
 }
 
 /** Build child environment: filtered when `allowlist` is declared, else inherited. */
+const DOTENV_LINE_RE = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\r\n]+?))[ \t]*(?:#.*)?$/;
+
+function readUserDotenv(path: string): Record<string, string> {
+  try {
+    const lst = lstatSync(path);
+    if (!lst.isFile() || lst.isSymbolicLink()) return {};
+    if (process.getuid && lst.uid !== process.getuid()) return {};
+    if (lst.mode & 0o022) return {};
+    const parsed: Record<string, string> = {};
+    for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+      const m = DOTENV_LINE_RE.exec(line);
+      if (!m) continue;
+      const val = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (val.length > 0) parsed[m[1]!] = val;
+    }
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
 export function buildChildEnv(
   allowlist: readonly string[] | undefined,
   nextDepth: number,
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  envFile?: string,
 ): NodeJS.ProcessEnv {
   if (!allowlist) {
     return { ...sourceEnv, SDD_DEPTH: String(nextDepth) };
@@ -187,6 +209,22 @@ export function buildChildEnv(
       (extraPatterns.length > 0 && envKeyMatches(k, extraPatterns))
     ) {
       out[k] = v;
+    }
+  }
+  if (allowlist.length > 0 || extraPatterns.length > 0) {
+    const xdg = sourceEnv.XDG_CONFIG_HOME;
+    const defaultFile =
+      sourceEnv === process.env
+        ? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".config"), "sdd", ".env")
+        : undefined;
+    const file = envFile ?? defaultFile;
+    if (file) {
+      for (const [k, v] of Object.entries(readUserDotenv(file))) {
+        if (out[k] !== undefined) continue;
+        if (envKeyMatches(k, allowlist) || (extraPatterns.length > 0 && envKeyMatches(k, extraPatterns))) {
+          out[k] = v;
+        }
+      }
     }
   }
   out.SDD_DEPTH = String(nextDepth);
