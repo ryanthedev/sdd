@@ -170,6 +170,12 @@ export interface CandidateEvaluation {
   quota?: AccountQuota;
   /** Binding usable units over `quota`, or null when capacity is not known for every judged window. */
   usableUnits?: number | null;
+  /**
+   * `targetKey()` of the profile target this evaluation judged (e.g.
+   * `claude:fable`), so a caller can dispatch the exact healthy target —
+   * not merely the adapter — that the gate evaluated.
+   */
+  targetKey?: string;
   reason: string;
 }
 
@@ -732,7 +738,8 @@ export function selectCodexWindows(windows: readonly UsageWindow[], model?: stri
   const pick = (match: (b: { id: string; label: string }) => boolean) => valid.filter((w) => match(codexBucketOf(w)));
   if (model) {
     const norm = model.toLowerCase();
-    const matches = (s: string) => norm.includes(s) || s.includes(norm);
+    // An empty id/label must never wildcard-match every model.
+    const matches = (s: string) => s.length > 0 && (norm.includes(s) || s.includes(norm));
     const matched = pick((b) => matches(b.id) || matches(b.label));
     if (matched.length > 0) return matched;
   }
@@ -1278,16 +1285,18 @@ function rankHealthyCandidates(
   order: ReadonlyMap<string, number>,
   allowMetered: boolean,
   accounts: AccountRankingInput,
-): { ranked: TargetEval[]; byKey: Map<string, RankedAccount<CandidateEvaluation>[]> } {
+): { ranked: TargetEval[]; byGroup: Map<string, RankedAccount<CandidateEvaluation>[]> } {
   const eligible = evals.filter((e) => e.ev.healthy && (allowMetered || e.ev.tier !== "metered"));
-  const keyOf = new Map(eligible.map((e) => [e.ev, e.key]));
-  const accountRanks = rankAccountEvaluations(eligible.map((e) => e.ev), accounts, (ev) => keyOf.get(ev) ?? ev.adapter);
+  // One account group per (target key, billing tier): a metered account with no
+  // quota must never force prepaid accounts onto the percentage basis.
+  const groupOf = new Map(eligible.map((e) => [e.ev, accountGroupId(e)]));
+  const accountRanks = rankAccountEvaluations(eligible.map((e) => e.ev), accounts, (ev) => groupOf.get(ev) ?? ev.adapter);
   const position = new Map(accountRanks.map((r, i) => [r.candidate, i]));
-  const byKey = new Map<string, RankedAccount<CandidateEvaluation>[]>();
+  const byGroup = new Map<string, RankedAccount<CandidateEvaluation>[]>();
   for (const r of accountRanks) {
-    const list = byKey.get(r.group);
+    const list = byGroup.get(r.group);
     if (list) list.push(r);
-    else byKey.set(r.group, [r]);
+    else byGroup.set(r.group, [r]);
   }
   const scoreKey = (e: TargetEval): [number, number, number, number, string, number] => [
     tierRankOf(e.ev.tier),
@@ -1305,7 +1314,12 @@ function rankHealthyCandidates(
     }
     return ka[4] < kb[4] ? -1 : ka[4] > kb[4] ? 1 : ka[5] - kb[5];
   });
-  return { ranked, byKey };
+  return { ranked, byGroup };
+}
+
+/** Account-ranking group of a target evaluation: its target key plus billing tier. */
+function accountGroupId(e: TargetEval): string {
+  return `${e.key}\u0000${e.ev.tier}`;
 }
 
 /**
@@ -1417,7 +1431,9 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     if (model !== undefined) bound.model = model;
     if (kind !== undefined) bound.kind = kind;
     const ev = evaluateCandidate(obs, input.samples, config, nowMs, { model, kind });
-    return { key: targetKey(target), target: bound, ev };
+    const key = targetKey(target);
+    ev.targetKey = key;
+    return { key, target: bound, ev };
   };
 
   const evals = targets.flatMap(t => (obsByAdapter.get(t.adapter) ?? [])
@@ -1449,7 +1465,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
     return first !== undefined && first.account === ev.account && first.poolKey === ev.poolKey;
   };
   const accountCtx = accountRankingFor(config, profile.name, nowMs, isActive);
-  const { ranked: rankedKeyed, byKey: accountGroups } = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered, accountCtx);
+  const { ranked: rankedKeyed, byGroup: accountGroups } = rankHealthyCandidates(poolForAuto, rankOrder, allowMetered, accountCtx);
   const accountExplanation = (ranked: readonly RankedAccount[] | undefined): Partial<GateDecision> =>
     ranked && ranked.length > 0
       ? { accountStrategy: accountCtx.strategy, accountNote: explainAccountRanking(ranked) }
@@ -1510,7 +1526,7 @@ export function evaluateGate(input: EvaluateGateInput): GateDecision {
       tier: best.ev.tier,
       headroomPct: best.ev.headroomPct,
       candidates,
-      ...accountExplanation(accountGroups.get(best.key)),
+      ...accountExplanation(accountGroups.get(accountGroupId(best))),
       ...extras(best),
     };
   }

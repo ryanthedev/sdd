@@ -5,7 +5,7 @@
  * Transitivity by construction: `rankAccounts` never compares two accounts
  * with a pairwise rule. For each eligible group (one harness / target) it
  *   1. resolves ONE ranking basis for the whole group (e.g. `capacity` falls
- *      back to percentage order for EVERY member when any verified member has
+ *      back to percentage order for EVERY member when any eligible member has
  *      no comparable capacity), then
  *   2. maps each candidate to an immutable fixed-length tuple, then
  *   3. sorts by plain lexicographic tuple order.
@@ -134,7 +134,7 @@ export interface AccountRankContext<T extends AccountCandidate = AccountCandidat
  * How a group is ordered. `capacity`/`expire-first`/`priority` are the
  * strategies' own bases; `percent` is raw headroom percentage order (the
  * `balance` strategy, and the group-wide fallback when capacity is not
- * comparable for every verified member).
+ * comparable for every eligible member).
  */
 export type RankingBasis = "capacity" | "expire-first" | "priority" | "percent";
 
@@ -221,28 +221,32 @@ function expiringWithin(m: AccountMetrics, nowMs: number, horizonHours: number):
 }
 
 /**
- * Resolve ONE basis for a whole group. Only members whose limits were read
- * (`limitsUnavailable !== true`) decide it: an unverified member has nothing
- * to compare on and already sorts after every verified member.
+ * Resolve ONE basis for a whole group. EVERY eligible member decides it: if
+ * any member — verified or not — lacks comparable capacity, the whole group
+ * is ordered by percentage, so known and unknown members never follow
+ * different rules.
  */
 export function resolveRankingBasis(
   strategy: AccountStrategy,
-  members: readonly { candidate: AccountCandidate; metrics: AccountMetrics; expiringInHorizon: number | null }[],
+  members: readonly { metrics: AccountMetrics; expiringInHorizon: number | null }[],
 ): RankingBasis {
-  const verified = members.filter((m) => m.candidate.limitsUnavailable !== true);
-  const units = new Set(verified.map((m) => m.metrics.unit));
-  const allComparable = verified.length > 0 && units.size === 1 && verified.every((m) => m.metrics.usableUnits !== null);
   switch (strategy) {
     case "balance": return "percent";
     case "priority": return "priority";
-    case "capacity": return allComparable ? "capacity" : "percent";
+    case "capacity": return unitsComparable(members) ? "capacity" : "percent";
     case "expire-first":
-      return allComparable && verified.every((m) => m.expiringInHorizon !== null) ? "expire-first" : "percent";
+      return unitsComparable(members) && members.every((m) => m.expiringInHorizon !== null) ? "expire-first" : "percent";
   }
 }
 
+/** True when every member has usable units in one shared unit (group-wide, never pairwise). */
+export function unitsComparable(members: readonly { metrics: AccountMetrics }[]): boolean {
+  const units = new Set(members.map((m) => m.metrics.unit));
+  return members.length > 0 && units.size === 1 && members.every((m) => m.metrics.usableUnits !== null);
+}
+
 function buildRank(
-  c: AccountCandidate, basis: RankingBasis, m: AccountMetrics, expiring: number | null, active: boolean,
+  c: AccountCandidate, basis: RankingBasis, comparable: boolean, m: AccountMetrics, expiring: number | null, active: boolean,
 ): AccountRank {
   const headroom = desc(c.headroomPct);
   const priority = finiteOr(c.priority, MISSING);
@@ -252,7 +256,9 @@ function buildRank(
   switch (basis) {
     case "capacity": m1 = desc(m.usableUnits); m2 = headroom; break;
     case "expire-first": m1 = desc(expiring); m2 = desc(m.usableUnits); m3 = headroom; break;
-    case "priority": m1 = priority; m2 = headroom; break;
+    // Equal priorities tie-break by usable units only when the WHOLE group is
+    // comparable (resolved once per group), then by headroom.
+    case "priority": m1 = priority; m2 = comparable ? desc(m.usableUnits) : 0; m3 = headroom; break;
     case "percent": m1 = headroom; break;
   }
   return Object.freeze([
@@ -300,10 +306,11 @@ export function rankAccounts<T extends AccountCandidate>(
   const out: RankedAccount<T>[] = [];
   for (const [group, members] of groups) {
     const basis = resolveRankingBasis(context.strategy, members);
+    const comparable = unitsComparable(members);
     for (const { candidate, metrics, expiringInHorizon } of members) {
       out.push({
         candidate, group, basis, strategy: context.strategy, metrics, expiringInHorizon,
-        rank: buildRank(candidate, basis, metrics, expiringInHorizon, context.isActive?.(candidate) === true),
+        rank: buildRank(candidate, basis, comparable, metrics, expiringInHorizon, context.isActive?.(candidate) === true),
       });
     }
   }
@@ -352,7 +359,7 @@ export function explainAccountRanking(ranked: readonly RankedAccount[]): string 
   const head = describe(first, true) + (second && second.group === first.group ? ` vs ${describe(second, false)}` : "");
   let note: string = first.strategy;
   if (first.strategy !== "balance" && first.basis === "percent") {
-    const missing = ranked.filter((r) => r.group === first.group && r.candidate.limitsUnavailable !== true &&
+    const missing = ranked.filter((r) => r.group === first.group &&
       (r.metrics.usableUnits === null || (first.strategy === "expire-first" && r.expiringInHorizon === null)));
     const who = missing.map((r) => accountLabel(r.candidate)).join(", ");
     note = `${first.strategy}→percent order${who ? ` (no comparable capacity: ${who})` : ""}`;

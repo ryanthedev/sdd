@@ -112,12 +112,23 @@ describe("rankAccounts — capacity basis", () => {
     expect(explainAccountRanking(ranked)).toContain("capacity→percent order (no comparable capacity: claude@c)");
   });
 
-  test("unverified members do not decide the basis and sort after verified ones", () => {
+  test("an unverified member without capacity switches the whole group to percent and sorts last", () => {
     const unverified = cand("u", 0, undefined, { limitsUnavailable: true, headroomPct: null });
     delete unverified.quota;
     const ranked = rankAccounts([unverified, cand("pro", 12, "pro"), cand("max", 25, "max_20x")], { strategy: "capacity", nowMs: NOW });
-    expect(ranked.map((r) => r.candidate.account)).toEqual(["max", "pro", "u"]);
+    // Group-wide rule: ANY eligible member lacking capacity → percent for all.
+    expect(resolveRankingBasis("capacity", ranked)).toBe("percent");
+    expect(ranked.every((r) => r.basis === "percent")).toBe(true);
+    expect(ranked.map((r) => r.candidate.account)).toEqual(["pro", "max", "u"]);
+    expect(explainAccountRanking(ranked)).toContain("capacity→percent order (no comparable capacity: claude@u)");
+  });
+
+  test("an unverified member WITH comparable capacity keeps the capacity basis", () => {
+    const ranked = rankAccounts([
+      cand("u", 0, "max_20x", { limitsUnavailable: true }), cand("pro", 12, "pro"), cand("max", 25, "max_20x"),
+    ], { strategy: "capacity", nowMs: NOW });
     expect(resolveRankingBasis("capacity", ranked)).toBe("capacity");
+    expect(ranked.map((r) => r.candidate.account)).toEqual(["max", "pro", "u"]);
   });
 
   test("tight always sorts after non-tight, whatever the basis", () => {
@@ -147,6 +158,20 @@ describe("rankAccounts — other strategies", () => {
       cand("p2", 10, "pro", { priority: 2 }), cand("p1", 60, "pro", { priority: 1 }), cand("none", 0, "pro"),
     ], { strategy: "priority", nowMs: NOW });
     expect(ranked.map((r) => r.candidate.account)).toEqual(["p1", "p2", "none"]);
+  });
+
+  test("priority ties break by usable units (group comparable) before headroom", () => {
+    const ranked = rankAccounts([
+      cand("pro", 12, "pro", { priority: 1 }), cand("max", 25, "max_20x", { priority: 1 }),
+    ], { strategy: "priority", nowMs: NOW });
+    expect(ranked.map((r) => r.candidate.account)).toEqual(["max", "pro"]);
+  });
+
+  test("priority ties fall back to headroom for the whole group when capacity is not comparable", () => {
+    const ranked = rankAccounts([
+      cand("pro", 12, "pro", { priority: 1 }), cand("max", 25, "max_20x", { priority: 1 }), cand("unk", 40, undefined, { priority: 1 }),
+    ], { strategy: "priority", nowMs: NOW });
+    expect(ranked.map((r) => r.candidate.account)).toEqual(["pro", "max", "unk"]);
   });
 
   test("expire-first prefers units forfeited at reset within the horizon", () => {

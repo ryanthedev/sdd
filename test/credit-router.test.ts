@@ -1040,3 +1040,33 @@ describe("capacity-aware routing regressions", () => {
     expect(compareAccounts(ev("x", 50), ev("y", 50))).toBe(0);
   });
 });
+
+describe("review regressions: empty Codex buckets and tier-scoped account groups", () => {
+  test("an empty bucket name or id never wildcard-matches the requested model", () => {
+    const windows = [
+      { name: "codex", bucketId: "codex", slot: "primary" as const, usedPercent: 10, windowMinutes: 300, resetsAt: null },
+      { name: "codex (secondary)", bucketId: "codex", slot: "secondary" as const, usedPercent: 99, windowMinutes: 10080, resetsAt: null },
+      { name: "", bucketId: "", usedPercent: 5, windowMinutes: 300, resetsAt: null },
+    ];
+    expect(selectCodexWindows(windows, "gpt-6.3-astra").map((w) => w.name)).toEqual(["codex", "codex (secondary)"]);
+  });
+
+  test("a metered account without quota never forces prepaid accounts onto the percent basis", () => {
+    const claudeObs = (account: string, usedPercent: number, planTier: string) => ({
+      adapter: "claude", account, poolKey: `claude@${account}`, binaryPresent: true, planTier,
+      snapshot: {
+        adapter: "claude", fetchedAt: Date.now(), plan: null, limitReached: null, spendControlReached: null,
+        credits: null, individualLimit: null, resetCredits: null,
+        windows: [{ name: "weekly", usedPercent, windowMinutes: 10080, resetsAt: null }],
+      },
+    });
+    const observations = [
+      claudeObs("omniping", 12, "pro"),
+      claudeObs("rtd", 25, "max_20x"),
+      { adapter: "claude", account: "api", poolKey: "claude@api", binaryPresent: true, apiKeyBilling: true },
+    ];
+    const d = evaluateGate({ config: mergeRouterConfig(null), samples: [], preferredAdapter: "auto", allowMetered: true, observations });
+    expect(d).toMatchObject({ adapter: "claude", account: "rtd", tier: "prepaid", accountStrategy: "capacity" });
+    expect(d.accountNote).toBe("claude@rtd 6.50u usable (75%, max_20x) vs claude@omniping 0.78u · capacity");
+  });
+});

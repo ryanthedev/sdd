@@ -21,6 +21,7 @@ import {
   applyExcludeFilter,
   getTaskProfile,
   resolveTargetOptions,
+  targetKey,
   type ProfileTarget,
   type ResolvedTargetOptions,
   type TaskProfile,
@@ -285,6 +286,20 @@ export function createDispatchTool(
         profile && explicitProfile !== undefined
           ? applyExcludeFilter(profile.targets, args.exclude).find((t) => t.adapter === adapterName)
           : undefined;
+      // Every target the gate evaluates for `adapterName` (same profile and
+      // exclude filter), in profile order; a bare target when the profile
+      // doesn't name the adapter — exactly the gate's own target list.
+      const gateTargetsFor = (adapterName: string): ProfileTarget[] => {
+        const named = profile
+          ? applyExcludeFilter(profile.targets, args.exclude).filter((t) => t.adapter === adapterName)
+          : [];
+        return named.length > 0 ? named : [{ adapter: adapterName }];
+      };
+      // Without an explicit profile, a target's options apply only when it
+      // pins a model/effort (built-in or router.json default profile) — the
+      // exact options the gate judged; a bare target keeps caller-only opts.
+      const targetPinsOptions = (t: ProfileTarget): boolean =>
+        explicitProfile !== undefined || t.model !== undefined || t.effort !== undefined;
       // The kind a candidate would actually run — same precedence as
       // resolveTargetOptions (caller > target > profile) — so the modality
       // filter judges the capability that will really receive the media.
@@ -360,7 +375,9 @@ export function createDispatchTool(
             : (targetFor(chosenName) ?? { adapter: chosenName });
         commitTarget = winner;
         if (winner.account) resolved = { ...resolved, account: winner.account };
-        if (explicitProfile !== undefined) {
+        // Run the exact target the gate evaluated (model-specific windows
+        // included), so gate and dispatch never disagree on the model.
+        if (targetPinsOptions(winner)) {
           const bad = applyTarget(winner);
           if (bad) return err(`auto-route target invalid: ${bad}`, { code: "invalid_target" });
         }
@@ -401,6 +418,7 @@ export function createDispatchTool(
             adapter: chosenName,
             account: resolved.account,
             profile: profileName,
+            ...(args.exclude !== undefined ? { exclude: args.exclude } : {}),
             model: resolved.model,
             kind: resolved.kind,
             candidates: [chosenName, ...fallback],
@@ -412,39 +430,55 @@ export function createDispatchTool(
             if (check.account) resolved = { ...resolved, account: check.account };
           } else {
             let pickedAccount: string | undefined;
+            let pickedTarget: ProfileTarget | undefined;
             let picked: Adapter | undefined;
             for (const candidateName of pinned ? [] : fallback) {
               if (candidateName === chosenName) continue;
               const candidate = findAdapter(rt, candidateName);
               if (!candidate || !compatible(candidate)) continue;
-              // Same group-wide account ranking the gate uses (one basis per harness, active tie-break).
+              // Same group-wide account ranking the gate uses (one basis per
+              // evaluated target, active tie-break). Each healthy evaluation
+              // carries the key of the exact target (model) it judged.
               const fallbackPools = routingAccounts(loadOptionalAccounts(rt.accountsConfigPath), candidateName);
               const activePool = fallbackPools[0];
-              const ev = rankAccountEvaluations(
+              const ranked = rankAccountEvaluations(
                 check.candidates.filter(c => c.adapter === candidateName && c.healthy && !c.explicitOnly),
                 accountRankingFor(routerConfig, profileName, Date.now(),
                   (c) => activePool !== undefined && c.account === activePool.account),
-              )[0]?.candidate;
-              if (!ev) continue;
-              pickedAccount = ev.account;
+                (c) => c.targetKey ?? c.adapter,
+              );
+              // First target in profile order with a healthy account: a STOPped
+              // model (e.g. fable) never launches when a sibling (sonnet) is healthy.
+              let hit: { target: ProfileTarget; account: string | undefined } | undefined;
+              for (const t of gateTargetsFor(candidateName)) {
+                const top = ranked.find(r => r.group === targetKey(t));
+                if (top) {
+                  hit = { target: t, account: top.candidate.account };
+                  break;
+                }
+              }
+              if (!hit) continue;
+              pickedAccount = hit.account;
+              pickedTarget = hit.target;
               routedFrom = chosenName;
               routeReason = check.reason;
               chosenName = candidateName;
               picked = candidate;
               break;
             }
-            if (!picked) {
+            if (!picked || !pickedTarget) {
               return err(
                 `dispatch blocked: primary "${chosenName}" unavailable (${check.reason}) and no healthy compatible fallback in [${fallback.join(", ")}]`,
                 { code: "no_healthy_adapter", decision: check },
               );
             }
             adapter = picked;
-            // Switch to the fallback's OWN spec: the primary's model / serviceTier
-            // never cross harnesses. kind + readOnly are caller requirements and
-            // carry over; a caller effort carries over only when the fallback
-            // accepts it (compatible() checked) and its model doesn't pin a tier.
-            const own = targetFor(chosenName) ?? { adapter: chosenName };
+            // Switch to the fallback's OWN spec — the exact healthy target the
+            // gate evaluated: the primary's model / serviceTier never cross
+            // harnesses. kind + readOnly are caller requirements and carry
+            // over; a caller effort carries over only when the fallback accepts
+            // it (compatible() checked) and its model doesn't pin a tier.
+            const own = targetPinsOptions(pickedTarget) ? pickedTarget : { adapter: chosenName };
             const { adapter: _a, ...spec } = resolveTargetOptions(
               own,
               {

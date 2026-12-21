@@ -279,3 +279,105 @@ test("explicitOnly accounts never join account ranking, even under 'best'", () =
     observations: [claudeAcct("main", 60, { planTier: "pro" }), claudeAcct("vault", 0, { planTier: "max_20x", explicitOnly: true })] });
   expect(d.account).toBe("main");
 });
+
+// ---- dispatch: exact evaluated target + account on fallback and auto ----
+
+interface DispatchFixture { rt: Runtime; dir: string; calls: { adapter: string; opts: Record<string, unknown> }[] }
+
+async function dispatchFixture(router: Record<string, unknown>): Promise<DispatchFixture> {
+  const fdir = mkdtempSync(join(tmpdir(), "accounts-dispatch-"));
+  const accountsConfigPath = join(fdir, "accounts.json");
+  updateAccounts(accountsConfigPath, c => {
+    c.active.claude = "omniping";
+    c.accounts.claude = {
+      omniping: { kind: "claude_config_dir", dir: "/tmp/omniping", planTier: "pro" },
+      rtd: { kind: "claude_config_dir", dir: "/tmp/rtd", planTier: "max_20x" },
+    };
+  });
+  // Pro at 12% used, Max 20x at 25% used; both have exhausted the fable weekly window (90% >= 75% stop).
+  writeFileSync(join(fdir, "claude.ts"), `
+    export const name = "claude", binary = "echo";
+    export const readLimits = { transport: "cli-stdout", binary: "printenv", args: ["CLAUDE_CONFIG_DIR"] };
+    export function parseLimits(raw) {
+      const used = raw.trim() === "/tmp/rtd" ? 25 : 12;
+      return { windows: [
+        { name: "weekly", usedPercent: used, resetsAt: null, windowMinutes: 10080 },
+        { name: "weekly-fable", usedPercent: 90, resetsAt: null, windowMinutes: 10080 },
+      ], plan: null, credits: null, limitReached: null };
+    }
+    export function buildArgs(p) { return ["echo", p]; }
+    export function injectContract(p) { return p; }
+    export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+  `);
+  writeFileSync(join(fdir, "codex.ts"), `
+    export const name = "codex", binary = "echo";
+    export function buildArgs(p) { return ["echo", p]; }
+    export function injectContract(p) { return p; }
+    export function parseResult(raw) { return { status: "done", summary: raw, artifacts: [], raw }; }
+  `);
+  const routerConfigPath = join(fdir, "router.json");
+  writeFileSync(routerConfigPath, JSON.stringify(router));
+  const frt = createRuntime({ accountsConfigPath, adaptersDir: fdir, routerConfigPath, quotaSamplesPath: join(fdir, "samples"),
+    cooldownPath: join(fdir, "cooldown"), ledgerPath: join(fdir, "ledger"), budgetPath: join(fdir, "budget"),
+    routeHistoryPath: join(fdir, "routes"), jobStoreOptions: { logDir: fdir } });
+  const calls: DispatchFixture["calls"] = [];
+  frt.jobStore.dispatch = (unit, _prompt, o = {}) => {
+    calls.push({ adapter: unit.name, opts: { ...o } });
+    return `job_${calls.length}`;
+  };
+  await createUsageTool(frt).handler({ adapter: "claude" }); // seed the cached limits dispatch reads
+  return { rt: frt, dir: fdir, calls };
+}
+
+const fableThenSonnet = [{ adapter: "codex" }, { adapter: "claude", model: "fable" }, { adapter: "claude", model: "sonnet" }];
+
+test("fallback dispatches the exact healthy target: fable STOPped, sonnet runs, Max beats Pro on capacity", async () => {
+  const f = await dispatchFixture({ disabled: ["codex"], profiles: { work: { targets: fableThenSonnet } } });
+  try {
+    const r = await createDispatchTool(f.rt).handler({ adapter: "codex", fallback: ["claude"], profile: "work", prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(r.structuredContent).toMatchObject({ adapter: "claude", account: "rtd", model: "sonnet" });
+    expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd", model: "sonnet" } });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("fallback without a profile honors a customized default profile's healthy target", async () => {
+  const f = await dispatchFixture({ disabled: ["codex"], profiles: { default: { targets: fableThenSonnet } } });
+  try {
+    const r = await createDispatchTool(f.rt).handler({ adapter: "codex", fallback: ["claude"], prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd", model: "sonnet" } });
+    expect(f.calls[0]?.opts.model).not.toBe("fable");
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("fallback picks Max over the active Pro account under the capacity strategy", async () => {
+  const f = await dispatchFixture({ disabled: ["codex"], profiles: { work: { targets: [{ adapter: "codex" }, { adapter: "claude" }] } } });
+  try {
+    const r = await createDispatchTool(f.rt).handler({ adapter: "codex", fallback: ["claude"], profile: "work", prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd" } });
+    expect(f.calls[0]?.opts.model).toBeUndefined();
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("auto dispatch without a profile runs the customized default target the gate evaluated", async () => {
+  const f = await dispatchFixture({
+    disabled: ["codex"],
+    profiles: { default: { targets: [{ adapter: "claude", model: "sonnet", effort: "high" }] } },
+  });
+  try {
+    const r = await createDispatchTool(f.rt).handler({ adapter: "auto", prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd", model: "sonnet", effort: "high" } });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("auto dispatch never launches a STOPped model target: fable STOP, sonnet sibling runs", async () => {
+  const f = await dispatchFixture({ disabled: ["codex"], profiles: { default: { targets: fableThenSonnet } } });
+  try {
+    const r = await createDispatchTool(f.rt).handler({ adapter: "auto", prompt: "p", cwd: f.dir });
+    expect(r.isError).toBeUndefined();
+    expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { model: "sonnet" } });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
