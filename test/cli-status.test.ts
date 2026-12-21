@@ -10,7 +10,10 @@ import type { SddOverview } from "../src/lib/overview.ts";
 
 const snapshot: SddOverview = {
   version: "1", instanceId: "worker", profiles: 3,
-  pools: [{ adapter: "codex", tier: "prepaid", healthy: true, tight: false, status: "RUN", headroomPct: 50 }],
+  pools: [{ adapter: "codex", tier: "prepaid", healthy: true, tight: false, status: "RUN", headroomPct: 50,
+    planTier: null, capacitySummary: { unit: null, total: null, remaining: null, usable: null, source: "unknown" }, resetsAt: null }],
+  poolTotals: [{ adapter: "codex", unit: "codex-unit", total: null, remaining: null, usable: null,
+    weightedHeadroomPct: null, accounts: 1, unknownAccounts: 1, complete: false }],
   jobs: { running: 1, total: 1, recent: [{ jobId: "job1", adapter: "codex", kind: "code",
     state: "running", startedAt: 1, finishedAt: null, durationMs: 10, errorCode: null }] },
   spend: { ledgerAvailable: true, reservationsAvailable: true, providers: [

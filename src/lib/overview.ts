@@ -1,8 +1,10 @@
 import { readVersion } from "./version.ts";
 import { gateContext, runGate } from "../tools/gate.ts";
 import type { Runtime } from "../tools/runtime.ts";
-import { ERROR_CODES, type ErrorCode, type Job } from "../types.ts";
+import { ERROR_CODES, type AccountQuota, type CapacitySource, type ErrorCode, type Job, type QuotaConstraint } from "../types.ts";
+import { accountMetrics } from "./account-routing.ts";
 import type { CandidateEvaluation } from "./credit-policy.ts";
+import { isDocumentedTier, poolTotals as rollupPools } from "./quota-capacity.ts";
 import { ledgerPath, loadBudget, readLedgerChecked, summarizeSpend, type AdapterBudget } from "./ledger.ts";
 import { discoverPluginsWithCounts } from "./plugins.ts";
 import { readActiveReservations, reservationPath } from "./spend-reservations.ts";
@@ -34,11 +36,46 @@ interface ProviderSpend {
   budget: AdapterBudget | null;
 }
 
+/** Capacity of the constraint routing binds on, in the harness's own unit. Unit fields are null when unknown, never 0. */
+export interface OverviewCapacitySummary {
+  unit: string | null;
+  total: number | null;
+  remaining: number | null;
+  usable: number | null;
+  source: CapacitySource;
+}
+
+export type OverviewPool = Pick<CandidateEvaluation, "account" | "adapter" | "tier" | "status" | "healthy" | "tight" |
+  "headroomPct" | "used24hPct" | "limitsUnavailable"> & {
+  /** Configured or documented-catalog tier only; free-form vendor plan strings never cross this boundary. */
+  planTier: string | null;
+  capacitySummary: OverviewCapacitySummary;
+  /** Epoch ms when the summarized constraint resets, or null when unreported. */
+  resetsAt: number | null;
+};
+
+/** Capacity-weighted rollup of one harness's prepaid pools (one comparable unit per harness). */
+export interface OverviewPoolTotal {
+  adapter: string;
+  unit: string;
+  total: number | null;
+  remaining: number | null;
+  usable: number | null;
+  /** 100 * remaining / total over known-capacity pools, never a mean of percentages. */
+  weightedHeadroomPct: number | null;
+  /** Distinct pools (deduplicated by pool key). */
+  accounts: number;
+  /** Pools with no credible capacity (excluded from the sums). */
+  unknownAccounts: number;
+  /** False whenever any pool's capacity is unknown, so the totals undercount. */
+  complete: boolean;
+}
+
 export interface SddOverview {
   version: string;
   instanceId: string;
-  pools: Pick<CandidateEvaluation, "account" | "adapter" | "tier" | "status" | "healthy" | "tight" |
-    "headroomPct" | "used24hPct" | "limitsUnavailable">[];
+  pools: OverviewPool[];
+  poolTotals: OverviewPoolTotal[];
   jobs: { running: number; total: number; recent: OverviewJob[] };
   spend: { ledgerAvailable: boolean; reservationsAvailable: boolean; providers: ProviderSpend[] };
   plugins: { loaded: number; skipped: number };
@@ -59,6 +96,58 @@ function jobMetadata(job: Job, now: number): OverviewJob {
     durationMs: end === null ? null : Math.max(0, end - job.createdAt),
     errorCode: ERROR_CODES.find(code => code === job.result?.errorCode) ?? null,
   };
+}
+
+/** The constraint routing binds on (least usable units), else the account's primary constraint. */
+export function summaryConstraint(quota: AccountQuota): QuotaConstraint | null {
+  const binding = accountMetrics(quota).bindingConstraint;
+  const id = binding ?? quota.primaryConstraint;
+  return quota.constraints.find(c => c.id === id) ?? null;
+}
+
+const EMPTY_QUOTA: AccountQuota = {
+  planTier: null, planSource: "unknown", constraints: [], primaryConstraint: null,
+  limitingConstraint: null, minimumSlack: null, observedAtMs: null,
+};
+
+function finiteOrNull(n: number | null | undefined): number | null {
+  return typeof n === "number" && Number.isFinite(n) ? n : null;
+}
+
+function poolCapacity(c: CandidateEvaluation): Pick<OverviewPool, "planTier" | "capacitySummary" | "resetsAt"> {
+  const quota = c.quota;
+  const tier = quota?.planTier ?? null;
+  // A configured tier passed the accounts.json schema; a vendor tier is exposed only when the catalog documents it.
+  const planTier = tier !== null && (quota?.planSource === "configured" || isDocumentedTier(c.adapter, tier))
+    ? identifier(tier) : null;
+  const constraint = quota ? summaryConstraint(quota) : null;
+  const capacity = constraint?.capacity ?? null;
+  return {
+    planTier: planTier === "unknown" ? null : planTier,
+    capacitySummary: {
+      unit: capacity ? identifier(capacity.unit) : null,
+      total: finiteOrNull(capacity?.units),
+      remaining: capacity ? finiteOrNull(constraint?.remainingUnits) : null,
+      usable: capacity ? finiteOrNull(constraint?.usableUnits) : null,
+      source: capacity?.source ?? "unknown",
+    },
+    resetsAt: finiteOrNull(constraint?.resetsAt),
+  };
+}
+
+/** Prepaid pools only: metered/local adapters have no comparable capacity unit. */
+export function capacityRollups(candidates: readonly CandidateEvaluation[]): OverviewPoolTotal[] {
+  const entries = candidates.filter(c => c.tier === "prepaid").map(c => ({
+    harness: c.adapter,
+    poolKey: c.poolKey ?? c.adapter,
+    // A pool with no quota view (limits unavailable or uncached) still counts, as unknown.
+    quota: c.quota ?? EMPTY_QUOTA,
+  }));
+  return rollupPools(entries, summaryConstraint).map(t => ({
+    adapter: identifier(t.harness), unit: identifier(t.unit), total: t.total, remaining: t.remaining, usable: t.usable,
+    weightedHeadroomPct: t.weightedHeadroomPct, accounts: t.accounts, unknownAccounts: t.unknownAccounts,
+    complete: t.unknownAccounts === 0,
+  }));
 }
 
 function spendMetadata(rt: Runtime, now: number): SddOverview["spend"] {
@@ -106,9 +195,14 @@ export async function buildOverview(rt: Runtime, opts: OverviewOptions = {}): Pr
   return {
     version: opts.version ?? readVersion(),
     instanceId: rt.jobStore.instanceId,
-    pools: gate.candidates.map(({ adapter, account, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable }) => ({
-      adapter: identifier(adapter), ...(account && { account: identifier(account) }), tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable,
-    })),
+    pools: gate.candidates.map(c => {
+      const { adapter, account, tier, status, healthy, tight, headroomPct, used24hPct, limitsUnavailable } = c;
+      return {
+        adapter: identifier(adapter), ...(account && { account: identifier(account) }), tier, status, healthy, tight, headroomPct,
+        used24hPct, limitsUnavailable, ...poolCapacity(c),
+      };
+    }),
+    poolTotals: capacityRollups(gate.candidates),
     jobs: {
       running: jobs.filter(job => job.state === "running").length,
       total: jobs.length,

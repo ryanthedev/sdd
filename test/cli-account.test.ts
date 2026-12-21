@@ -2,10 +2,27 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runAccount } from "../src/cli/account.ts";
+import { runAccount, type AccountDeps } from "../src/cli/account.ts";
 import { loadAccounts } from "../src/lib/accounts.ts";
+import { createRuntime } from "../src/tools/runtime.ts";
 
 const dirs: string[] = [];
+/** Hermetic runtime: every state path lives in the fixture dir, never the caller's real state. */
+function hermetic(dir: string): Pick<AccountDeps, "runtime" | "which"> {
+  return {
+    which: () => "/usr/bin/true",
+    runtime: (accountsConfigPath) => createRuntime({
+      accountsConfigPath,
+      cooldownPath: join(dir, "cooldowns.jsonl"),
+      quotaSamplesPath: join(dir, "samples.jsonl"),
+      routeHistoryPath: join(dir, "route-history.jsonl"),
+      routerConfigPath: join(dir, "router.json"),
+      ledgerPath: join(dir, "ledger.jsonl"),
+      budgetPath: join(dir, "budget.json"),
+      jobStoreOptions: { logDir: join(dir, "logs") },
+    }),
+  };
+}
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true });
 });
@@ -19,6 +36,7 @@ function fixture() {
       out += s;
     };
     const code = await runAccount(args, {
+      ...hermetic(dir),
       accountsConfigPath,
       stdout: write,
       stderr: write,
@@ -74,10 +92,11 @@ test("purge refuses external and symlinked homes without removing config", async
 
 test("interactive login and live status isolate each vendor and discard raw auth output", async () => {
   const { dir, run } = fixture();
-  for (const [adapter, key, login, status] of [
-    ["claude", "CLAUDE_CONFIG_DIR", "claude auth login", "claude auth status"],
-    ["codex", "CODEX_HOME", "codex login", "codex login status"],
-    ["agy", "HOME", "agy --no-server login", "agy --no-server login --status"],
+  // Window names are each vendor's real judged window, so the shared gate evaluator reads them.
+  for (const [adapter, key, login, status, windowName] of [
+    ["claude", "CLAUDE_CONFIG_DIR", "claude auth login", "claude auth status", "weekly"],
+    ["codex", "CODEX_HOME", "codex login", "codex login status", "weekly"],
+    ["agy", "HOME", "agy --no-server login", "agy --no-server login --status", "gemini-weekly"],
   ] as const) {
     expect((await run("add", adapter, "work")).code).toBe(0);
     for (const action of ["login", "status"]) {
@@ -86,13 +105,14 @@ test("interactive login and live status isolate each vendor and discard raw auth
       const code = await runAccount(
         [action, adapter, "work", ...(action === "status" ? ["--json", "--refresh"] : [])],
         {
+          ...hermetic(dir),
           accountsConfigPath: join(dir, "accounts.json"),
           stdout: (s) => {
             out += s;
           },
           run: async (cmd, env, interactive) => {
             calls.push(cmd.join(" "));
-            expect(interactive).toBe(action === "login");
+            expect(interactive).toBe(action === "login" && calls.length === 1);
             expect(env[key]).toEndWith("/accounts/" + adapter + "/work");
             return { code: 0, text: '{"loggedIn":true,"email":"worker@example.org","token":"SECRET"}' };
           },
@@ -110,14 +130,15 @@ test("interactive login and live status isolate each vendor and discard raw auth
                 spendControlReached: null,
                 resetCredits: null,
                 fetchedAt: 1,
-                windows: [{ name: "weekly", usedPercent: 37, resetsAt: null, windowMinutes: null }],
+                windows: [{ name: windowName, usedPercent: 37, resetsAt: null, windowMinutes: null }],
               },
             };
           },
         },
       );
       expect(code).toBe(0);
-      expect(calls).toEqual([action === "login" ? login : status]);
+      // Claude login re-reads `claude auth status` once to detect an unset plan tier.
+      expect(calls).toEqual(action === "login" ? (adapter === "claude" ? [login, status] : [login]) : [status]);
       if (action === "status") {
         expect(out).toContain("worker@example.org");
         expect(out).toContain('"headroomPct": 63');

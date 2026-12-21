@@ -28,6 +28,7 @@ import {
   evaluateGate,
   type GateDecision,
   loadRouterConfig,
+  type RouterConfig,
   readQuotaSamples,
   readRecentAdapterCounts,
 } from "../lib/credit-policy.ts";
@@ -180,58 +181,46 @@ export function gateContext(rt: Runtime, plugins = discoverPlugins(rt.pluginDirs
   };
 }
 
-export async function runGate(
+/** Options for {@link observePools}. */
+export interface ObservePoolsOptions {
+  /** Epoch ms the probes started (cooldowns active at this instant skip the probe). */
+  probeStartMs?: number;
+  daemon?: QuotaReader;
+  /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only. */
+  cachedOnly?: boolean;
+  refresh?: boolean;
+  kind?: string;
+  /** Limits reader seam (tests); defaults to the shared cached reader. */
+  readLimits?: typeof readAdapterLimits;
+  /** Binary lookup seam (tests); defaults to `Bun.which`. */
+  which?: (bin: string) => string | null;
+}
+
+/**
+ * Probe every pool and build the `AdapterObservation`s the pure evaluator
+ * judges. The gate and `sdd account status` both read quota through this one
+ * function, so they can never disagree about a pool's state.
+ */
+export async function observePools(
   rt: Runtime,
-  args: Omit<GateInput, "panel"> & {
-    /** Internal callers can request all distinct healthy adapters. */
-    panel?: number | true;
-    /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
-    cachedOnly?: boolean;
-    warmDaemon?: boolean;
-    /** Pool keys, including bare ambient pools that share an adapter with named accounts. */
-    excludePools?: readonly string[];
-    daemonClient?: QuotaReader;
-    filterAdapter?: (adapter: Adapter) => boolean;
-    /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
-    commit?: boolean;
-  } = {},
-  { config, all } = gateContext(rt),
-): Promise<GateDecision> {
-  const probeStartMs = Date.now();
-  const profileName = args.profile ?? args.task ?? "default";
-  const byName = new Map(all.map((a) => [a.name, a]));
-
-  const profile = getTaskProfile(config.profiles, profileName);
-  const defaultOrder = profile ? applyExcludeFilter(profile.targets, args.exclude).map((t) => t.adapter) : [];
-  const candidateNames = new Set<string>(
-    args.candidates && args.candidates.length > 0 ? args.candidates : defaultOrder,
-  );
-  if (args.adapter && args.adapter !== "auto") {
-    candidateNames.add(args.adapter);
-  }
-
+  pools: readonly ResolvedAccount[],
+  byName: ReadonlyMap<string, Adapter>,
+  config: RouterConfig,
+  opts: ObservePoolsOptions = {},
+): Promise<{ observations: AdapterObservation[]; evalNowMs: number }> {
+  const probeStartMs = opts.probeStartMs ?? Date.now();
+  const daemon = opts.daemon;
   const budget = loadBudget(rt.budgetPath);
   const ledger = readLedgerStrict({ path: rt.ledgerPath });
   const disabledSet = new Set(config.disabled);
 
-  const discoveredNames = [...candidateNames].filter((n) => {
-    const found = byName.get(n);
-    if (!found) return false; // Undiscovered adapters are omitted so evaluateGate reports "not discovered"
-    if (!args.filterAdapter) return true;
-    return n === args.adapter || args.filterAdapter(found);
-  });
-
   // Phase 1: run live (or cached-only) limits probes in parallel.
-  const accounts = loadOptionalAccounts(rt.accountsConfigPath);
-  const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
-  const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
-    .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));
   const probed = await Promise.all(
     pools.map(async (pool) => {
       const adapterName = pool.adapter;
       const adapter = byName.get(adapterName)!;
       const bin = adapter.binary ?? adapter.name;
-      const binaryPresent = Bun.which(bin) !== null;
+      const binaryPresent = (opts.which ?? Bun.which)(bin) !== null;
       const preCooldown = activeCooldown(pool.poolKey, rt.cooldownPath, probeStartMs);
 
       let snapshot = null;
@@ -250,13 +239,13 @@ export async function runGate(
             return { pool, adapterName, adapter, binaryPresent, ...warm, limitsError };
           }
         }
-        const lim = args.cachedOnly
+        const lim = opts.cachedOnly
           ? readCachedAdapterLimits(adapter, pool)
-          : await readAdapterLimits(adapter, { ...pool, refresh: args.refresh === true });
+          : await (opts.readLimits ?? readAdapterLimits)(adapter, { ...pool, refresh: opts.refresh === true });
         if (lim) {
           if (lim.ok) {
             snapshot = lim.snapshot;
-            if (!args.cachedOnly) appendQuotaSample(lim.snapshot, rt.quotaSamplesPath, pool.poolKey);
+            if (!opts.cachedOnly) appendQuotaSample(lim.snapshot, rt.quotaSamplesPath, pool.poolKey);
           } else {
             limitsError = lim.error;
           }
@@ -275,7 +264,7 @@ export async function runGate(
     const cooldown = daemonCooldown && daemonCooldown.untilMs > (local?.untilMs ?? evalNowMs)
       ? daemonCooldown
       : local;
-    const unit = resolveWorkUnit(adapter, args.kind);
+    const unit = resolveWorkUnit(adapter, opts.kind);
     const admission = "error" in unit ? null : assessSpend(rt, unit, undefined, {}).budget;
     const hasSpendBudget = admission !== null || Object.hasOwn(budget, adapterName);
     const spendUnavailable = hasSpendBudget && ledger.error !== null ? ledger.error : undefined;
@@ -311,6 +300,55 @@ export async function runGate(
       budgetRefusal: admission?.reason ?? undefined,
       apiKeyBilling,
     };
+  });
+
+  return { observations, evalNowMs };
+}
+
+export async function runGate(
+  rt: Runtime,
+  args: Omit<GateInput, "panel"> & {
+    /** Internal callers can request all distinct healthy adapters. */
+    panel?: number | true;
+    /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
+    cachedOnly?: boolean;
+    warmDaemon?: boolean;
+    /** Pool keys, including bare ambient pools that share an adapter with named accounts. */
+    excludePools?: readonly string[];
+    daemonClient?: QuotaReader;
+    filterAdapter?: (adapter: Adapter) => boolean;
+    /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
+    commit?: boolean;
+  } & Pick<ObservePoolsOptions, "readLimits" | "which"> = {},
+  { config, all } = gateContext(rt),
+): Promise<GateDecision> {
+  const probeStartMs = Date.now();
+  const profileName = args.profile ?? args.task ?? "default";
+  const byName = new Map(all.map((a) => [a.name, a]));
+
+  const profile = getTaskProfile(config.profiles, profileName);
+  const defaultOrder = profile ? applyExcludeFilter(profile.targets, args.exclude).map((t) => t.adapter) : [];
+  const candidateNames = new Set<string>(
+    args.candidates && args.candidates.length > 0 ? args.candidates : defaultOrder,
+  );
+  if (args.adapter && args.adapter !== "auto") {
+    candidateNames.add(args.adapter);
+  }
+
+  const discoveredNames = [...candidateNames].filter((n) => {
+    const found = byName.get(n);
+    if (!found) return false; // Undiscovered adapters are omitted so evaluateGate reports "not discovered"
+    if (!args.filterAdapter) return true;
+    return n === args.adapter || args.filterAdapter(found);
+  });
+
+  const accounts = loadOptionalAccounts(rt.accountsConfigPath);
+  const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
+  const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
+    .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));
+  const { observations, evalNowMs } = await observePools(rt, pools, byName, config, {
+    probeStartMs, daemon, cachedOnly: args.cachedOnly, refresh: args.refresh, kind: args.kind,
+    readLimits: args.readLimits, which: args.which,
   });
 
   const samples = readQuotaSamples(rt.quotaSamplesPath);

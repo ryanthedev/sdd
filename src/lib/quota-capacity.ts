@@ -62,6 +62,12 @@ export function documentedCapacity(harness: string, planTier: string | null, win
   return units === undefined ? null : { units, unit: capacityUnit(harness), source: "documented" };
 }
 
+/** True when `planTier` is a documented catalog tier for `harness` (never a free-form vendor string). */
+export function isDocumentedTier(harness: string, planTier: string): boolean {
+  const windows = DOCUMENTED_CAPACITY[harness];
+  return windows !== undefined && Object.values(windows).some((byTier) => byTier !== undefined && Object.hasOwn(byTier, planTier));
+}
+
 export interface CapacityResolution {
   capacity: WindowCapacity | null;
   source: CapacitySource;

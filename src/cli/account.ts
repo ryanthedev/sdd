@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { parseArgs, parseEnv } from "node:util";
+import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
 import { createSddHttpClient, type SddHttpClientOptions } from "../daemon/http-client.ts";
 import {
   accountNameSchema,
@@ -10,21 +10,44 @@ import {
   readAccountEnvFile,
   resolveAccount,
   updateAccounts,
+  type AccountCapacity,
   type AccountEntry,
   type ResolvedAccount,
 } from "../lib/accounts.ts";
+import {
+  evaluateCandidate,
+  judgedWindows,
+  readQuotaSamples,
+  type AdapterObservation,
+  type CandidateEvaluation,
+  type QuotaSample,
+  type RouterConfig,
+} from "../lib/credit-policy.ts";
 import { clearLimitsCache, readAdapterLimits } from "../lib/limits.ts";
+import { capacityRollups, summaryConstraint, type OverviewPoolTotal } from "../lib/overview.ts";
+import type { QuotaConstraint } from "../types.ts";
 import { useAccount } from "../tools/accounts.ts";
-import { findAdapter } from "../tools/runtime.ts";
+import { formatGateDecision, gateContext, observePools, runGate } from "../tools/gate.ts";
+import type { Runtime } from "../tools/runtime.ts";
 import { createCliRuntime } from "./runtime.ts";
 import type { CliIo } from "./sdd.ts";
+import { formatEta } from "./status.ts";
 
 export interface AccountDeps extends Partial<CliIo> {
   accountsConfigPath?: string;
   fetch?: SddHttpClientOptions["fetch"];
   run?: typeof runAuth;
   limits?: typeof readAdapterLimits;
+  /** Binary lookup (tests); defaults to `Bun.which`, exactly as the gate does. */
+  which?: (bin: string) => string | null;
+  /** Runtime factory (tests inject hermetic state paths). Receives the accounts path in use. */
+  runtime?: (accountsConfigPath: string) => Runtime;
 }
+
+const PLAN_TIER = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const WINDOW_KEY = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const VIEWS = ["concise", "capacity", "windows", "pace", "routing"] as const;
+type View = (typeof VIEWS)[number];
 
 function directoryKind(adapter: string) {
   switch (adapter) {
@@ -142,39 +165,383 @@ async function auth(pool: ResolvedAccount, login: boolean, run = runAuth) {
     throw new Error("Unable to run " + adapter + " authentication command");
   });
   if (login && code !== 0) throw new Error("Interactive login failed");
-  // Vendor output can include credentials. Extract only an email identity.
+  // Vendor output can include credentials. Extract only an email identity and a plan tier.
   const authenticated = code === 0 && !/not (?:logged|signed) in|logged out|"loggedIn"\s*:\s*false/i.test(text);
   const identity = authenticated
     ? text.match(/(?:^|["']?email["']?\s*[:=]|(?:logged|signed) in as)\s*["']?([\w.+-]+@[\w.-]+\.[a-z]{2,})/im)?.[1]
     : undefined;
-  return { authenticated, identity };
+  return { authenticated, identity, planTier: authenticated ? detectPlanTier(adapter, text) : undefined };
 }
 
-async function status(pools: ResolvedAccount[], refresh: boolean, deps: AccountDeps) {
-  const rt = createCliRuntime();
-  try {
-    const rows = [];
-    for (const pool of pools) {
-      const adapter = findAdapter(rt, pool.adapter);
-      const info = await auth(pool, false, deps.run);
-      const limits =
-        adapter?.readLimits && adapter.parseLimits
-          ? await (deps.limits ?? readAdapterLimits)(adapter, { ...pool, refresh })
-          : undefined;
-      const usage = limits?.ok ? limits.snapshot.windows.map((w) => w.usedPercent).filter(Number.isFinite) : [];
-      const headroomPct =
-        limits?.ok && (limits.snapshot.limitReached || limits.snapshot.spendControlReached)
-          ? 0
-          : usage.length
-            ? Math.max(0, 100 - Math.max(...usage))
-            : null;
-      rows.push({ adapter: pool.adapter, account: pool.account, kind: pool.kind, ...info, headroomPct });
-    }
-    return rows;
-  } finally {
-    await rt.jobStore.shutdown();
-  }
+/**
+ * `claude auth status` (JSON by default) reports `planTier` (e.g. `max_20x`).
+ * Take only that field, validated against the accounts.json tier schema. The
+ * coarser `subscriptionType` (`max`) is never mapped: it cannot tell 5x from 20x.
+ */
+function canDetectTier(adapter: string): boolean {
+  return adapter === "claude";
 }
+
+function detectPlanTier(adapter: string, text: string): string | undefined {
+  if (!canDetectTier(adapter)) return undefined;
+  const tier = text.match(/"planTier"\s*:\s*"([^"]*)"/)?.[1];
+  return tier !== undefined && PLAN_TIER.test(tier) ? tier : undefined;
+}
+
+// ---------- metadata flags (add / set) ----------
+
+/** One parsed metadata change. `null` clears the field back to automatic. */
+interface MetadataChange {
+  planTier?: string | null;
+  capacity?: AccountCapacity | null;
+  reservePct?: number | null;
+  priority?: number | null;
+  explicitOnly?: boolean | null;
+  label?: string | null;
+}
+
+function parsePlan(value: string): string | null {
+  if (value === "auto") return null;
+  if (!PLAN_TIER.test(value)) throw new Error("Invalid --plan (expected a tier like max_20x, or auto)");
+  return value;
+}
+
+function parseUnits(value: string, flag: string): number {
+  const n = Number(value);
+  if (!value.trim() || !Number.isFinite(n) || n <= 0) throw new Error(`Invalid ${flag} (expected a positive number)`);
+  return n;
+}
+
+/** `--capacity 20`, `--capacity 5h=20 --capacity weekly=10` (or `5h=20,weekly=10`), or `--capacity auto`. */
+function parseCapacity(values: readonly string[]): AccountCapacity | null {
+  const parts = values.flatMap((v) => v.split(",")).map((v) => v.trim());
+  if (parts.length === 1 && parts[0] === "auto") return null;
+  if (parts.length === 1 && !parts[0]!.includes("=")) return parseUnits(parts[0]!, "--capacity");
+  const out: Record<string, number> = {};
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    const key = part.slice(0, eq);
+    if (eq <= 0 || !WINDOW_KEY.test(key) || Object.hasOwn(out, key)) {
+      throw new Error("Invalid --capacity (expected <n>, <window>=<n>[,...], or auto)");
+    }
+    out[key] = parseUnits(part.slice(eq + 1), "--capacity");
+  }
+  return out;
+}
+
+function parseReserve(value: string): number | null {
+  if (value === "auto") return null;
+  const n = Number(value.replace(/%$/, ""));
+  if (!value.trim() || !Number.isFinite(n) || n < 0 || n > 100) throw new Error("Invalid --reserve (expected 0-100, or auto)");
+  return n;
+}
+
+function parsePriority(value: string, allowAuto: boolean): number | null {
+  if (allowAuto && value === "auto") return null;
+  const n = Number(value);
+  if (!value.trim() || !Number.isFinite(n)) throw new Error("Invalid account location or priority");
+  return n;
+}
+
+function parseMetadata(v: Record<string, string | boolean | (string | boolean)[] | undefined>, set: boolean): MetadataChange {
+  const str = (key: string) => (typeof v[key] === "string" ? (v[key] as string) : undefined);
+  const change: MetadataChange = {};
+  const plan = str("plan");
+  if (plan !== undefined) change.planTier = parsePlan(plan);
+  const capacity = v.capacity;
+  if (Array.isArray(capacity)) change.capacity = parseCapacity(capacity.filter((c) => typeof c === "string"));
+  const reserve = str("reserve");
+  if (reserve !== undefined) change.reservePct = parseReserve(reserve);
+  const priority = str("priority");
+  if (priority !== undefined) change.priority = parsePriority(priority, set);
+  const label = str("label");
+  if (label !== undefined) change.label = set && label === "" ? null : label;
+  const explicit = v["explicit-only"];
+  if (typeof explicit === "boolean") change.explicitOnly = explicit ? true : null;
+  else if (typeof explicit === "string") {
+    if (explicit !== "true" && explicit !== "false") throw new Error("Invalid --explicit-only (expected true or false)");
+    change.explicitOnly = explicit === "true" ? true : null;
+  }
+  return change;
+}
+
+/** Apply routing metadata only. Never touches `kind`, `dir` or `envFile` (credentials stay where they are). */
+function applyMetadata(entry: AccountEntry, change: MetadataChange): void {
+  const put = <K extends keyof MetadataChange>(key: K) => {
+    if (!Object.hasOwn(change, key)) return;
+    const value = change[key];
+    if (value === null || value === undefined) delete entry[key];
+    else Object.assign(entry, { [key]: value });
+  };
+  put("planTier");
+  put("capacity");
+  put("reservePct");
+  put("priority");
+  put("explicitOnly");
+  put("label");
+}
+
+// ---------- status (shared gate evaluator) ----------
+
+interface StatusRow {
+  adapter: string;
+  account?: string;
+  kind: AccountEntry["kind"];
+  authenticated: boolean;
+  identity?: string;
+  planTier: string | null;
+  status: CandidateEvaluation["status"] | null;
+  healthy: boolean | null;
+  headroomPct: number | null;
+  usableUnits: number | null;
+  unit: string | null;
+  resetsAt: number | null;
+  reason: string;
+  evaluation: CandidateEvaluation | null;
+  observation: AdapterObservation | null;
+}
+
+interface StatusReport {
+  rows: StatusRow[];
+  poolTotals: OverviewPoolTotal[];
+  samples: QuotaSample[];
+  config: RouterConfig;
+  nowMs: number;
+}
+
+async function evaluateStatus(
+  rt: Runtime,
+  pools: ResolvedAccount[],
+  opts: { refresh: boolean; model?: string },
+  deps: AccountDeps,
+): Promise<StatusReport> {
+  const { config, all } = gateContext(rt);
+  const byName = new Map(all.map((a) => [a.name, a]));
+  const known = pools.filter((p) => byName.has(p.adapter));
+  // The same probe + observation builder and the same pure evaluator as `sdd gate`,
+  // so status can never disagree with gate about a multi-window harness.
+  const { observations, evalNowMs } = await observePools(rt, known, byName, config, {
+    refresh: opts.refresh,
+    ...(deps.limits && { readLimits: deps.limits }),
+    ...(deps.which && { which: deps.which }),
+  });
+  const samples = readQuotaSamples(rt.quotaSamplesPath);
+  const evaluated = new Map<ResolvedAccount, { ev: CandidateEvaluation; obs: AdapterObservation }>();
+  known.forEach((pool, i) => {
+    const obs = observations[i]!;
+    evaluated.set(pool, { obs, ev: evaluateCandidate(obs, samples, config, evalNowMs, opts.model ? { model: opts.model } : {}) });
+  });
+  const rows: StatusRow[] = [];
+  for (const pool of pools) {
+    const info = await auth(pool, false, deps.run);
+    const hit = evaluated.get(pool);
+    const ev = hit?.ev ?? null;
+    const c = ev?.quota ? summaryConstraint(ev.quota) : null;
+    rows.push({
+      adapter: pool.adapter,
+      ...(pool.account !== undefined && { account: pool.account }),
+      kind: pool.kind,
+      authenticated: info.authenticated,
+      ...(info.identity !== undefined && { identity: info.identity }),
+      planTier: pool.planTier ?? ev?.quota?.planTier ?? info.planTier ?? null,
+      status: ev?.status ?? null,
+      healthy: ev?.healthy ?? null,
+      headroomPct: ev?.headroomPct ?? null,
+      usableUnits: c?.capacity ? c.usableUnits : null,
+      unit: c?.capacity?.unit ?? null,
+      resetsAt: c?.resetsAt ?? null,
+      reason: ev?.reason ?? "not a routable adapter (no quota evaluation)",
+      evaluation: ev,
+      observation: hit?.obs ?? null,
+    });
+  }
+  return {
+    rows,
+    poolTotals: capacityRollups(rows.flatMap((r) => (r.evaluation ? [r.evaluation] : []))),
+    samples,
+    config,
+    nowMs: evalNowMs,
+  };
+}
+
+const label = (r: { adapter: string; account?: string }) => (r.account ? `${r.adapter}@${r.account}` : r.adapter);
+const pct = (n: number | null) => (n === null ? "unknown" : `${n}%`);
+const units = (n: number | null) => (n === null ? "?" : n.toFixed(2));
+
+function authText(r: StatusRow) {
+  return r.authenticated ? (r.identity ?? "authenticated") : "not authenticated";
+}
+
+function conciseLine(r: StatusRow, nowMs: number) {
+  const parts = [label(r), authText(r), r.status ?? "-", `${pct(r.headroomPct)} headroom`];
+  if (r.planTier) parts.push(r.planTier);
+  if (r.usableUnits !== null && r.unit) parts.push(`${units(r.usableUnits)} ${r.unit} usable`);
+  if (r.resetsAt !== null) parts.push(`resets ${formatEta(r.resetsAt, nowMs)}`);
+  return parts.join("  ");
+}
+
+function constraintLine(c: QuotaConstraint, nowMs: number) {
+  const cap = c.capacity
+    ? `capacity ${units(c.capacity.units)} ${c.capacity.unit} (${c.capacity.source})  remaining ${units(c.remainingUnits)}  usable ${units(c.usableUnits)}`
+    : "capacity unknown";
+  const reset = c.resetsAt === null ? "" : `  resets ${formatEta(c.resetsAt, nowMs)}`;
+  return `    ${c.id}  used ${c.usedPct}% / stop ${c.stopPct}%  ${cap}${reset}`;
+}
+
+function totalLine(t: OverviewPoolTotal) {
+  const sums = t.total === null ? "capacity unknown" : `${units(t.usable)}/${units(t.total)} ${t.unit} usable, ${units(t.remaining)} remaining`;
+  const coverage = t.complete ? "" : `, ${t.unknownAccounts} unknown (incomplete coverage)`;
+  return `  ${t.adapter} pool  ${sums} (${t.accounts} accounts${coverage})`;
+}
+
+function capacityView(report: StatusReport) {
+  const lines: string[] = [];
+  for (const r of report.rows) {
+    const quota = r.evaluation?.quota;
+    lines.push(`${label(r)}  tier ${r.planTier ?? "unknown"}${quota ? ` (${quota.planSource})` : ""}  ${r.status ?? "-"}`);
+    if (!quota || !quota.constraints.length) lines.push("    no quota windows observed");
+    else for (const c of quota.constraints) lines.push(constraintLine(c, report.nowMs));
+  }
+  if (report.poolTotals.length) lines.push("Pool totals", ...report.poolTotals.map(totalLine));
+  return lines;
+}
+
+function windowsView(report: StatusReport, model?: string) {
+  const lines: string[] = [];
+  for (const r of report.rows) {
+    lines.push(`${label(r)}  ${r.status ?? "-"}  ${r.reason}`);
+    const snap = r.observation?.snapshot;
+    if (!snap || !snap.windows.length) {
+      lines.push(`    ${r.observation?.limitsError ? "limits unavailable" : "no quota windows observed"}`);
+      continue;
+    }
+    const judged = new Map(judgedWindows(r.adapter, snap, report.config, model).map((j) => [j.window, j.stopPct]));
+    for (const w of snap.windows) {
+      const stop = judged.get(w);
+      const reset = w.resetsAt === null ? "" : `  resets ${formatEta(w.resetsAt * 1000, report.nowMs)}`;
+      const len = w.windowMinutes === null ? "" : `  ${w.windowMinutes}m`;
+      lines.push(`  ${stop === undefined ? " " : "*"} ${w.name}  used ${w.usedPercent}%${stop === undefined ? "" : ` / stop ${stop}%`}${len}${reset}`);
+    }
+  }
+  lines.push("(* = judged by the gate for this model)");
+  return lines;
+}
+
+interface PaceWindow {
+  window: string;
+  samples: number;
+  coverageHours: number;
+  rise24hPct: number | null;
+  note: string;
+}
+
+/**
+ * Rolling-window rise per judged window, from the shared quota-samples file.
+ * A rise from fewer than two points is not a measurement: report
+ * `insufficient history` instead of the evaluator's 0.
+ */
+function paceFor(r: StatusRow, report: StatusReport, model?: string): PaceWindow[] {
+  const snap = r.observation?.snapshot;
+  if (!snap) return [];
+  const key = r.evaluation?.poolKey ?? r.adapter;
+  const windowSeconds = report.config.pacing.windowSeconds;
+  const nowSec = Math.floor(report.nowMs / 1000);
+  const start = nowSec - windowSeconds;
+  return judgedWindows(r.adapter, snap, report.config, model).map(({ window: w }) => {
+    const points = report.samples
+      .filter((s) => s.adapter === key && s.t <= nowSec && s.windows[w.name] !== undefined)
+      .map((s) => s.t)
+      .sort((a, b) => a - b);
+    const before = points.filter((t) => t <= start).slice(-1);
+    const inside = points.filter((t) => t > start);
+    const used = [...before, ...inside];
+    const coverageHours = used.length >= 2 ? Math.round(((used[used.length - 1]! - Math.max(used[0]!, start)) / 3600) * 10) / 10 : 0;
+    if (used.length < 2) {
+      return { window: w.name, samples: used.length, coverageHours, rise24hPct: null, note: "insufficient history" };
+    }
+    const series = report.samples
+      .filter((s) => s.adapter === key && s.t <= nowSec && s.t >= used[0]!)
+      .flatMap((s) => {
+        const p = s.windows[w.name]?.pct;
+        return p !== undefined && Number.isFinite(p) ? [p] : [];
+      });
+    const rise = series.length ? Math.max(0, Number((series[series.length - 1]! - Math.min(...series)).toFixed(2))) : null;
+    const partial = coverageHours < (windowSeconds / 3600) * 0.9;
+    return {
+      window: w.name,
+      samples: used.length,
+      coverageHours,
+      rise24hPct: rise,
+      note: partial ? `partial history (${coverageHours}h of ${windowSeconds / 3600}h)` : "ok",
+    };
+  });
+}
+
+function paceView(report: StatusReport, model?: string) {
+  const lines: string[] = [];
+  for (const r of report.rows) {
+    lines.push(`${label(r)}  ${r.status ?? "-"}${typeof r.evaluation?.used24hPct === "number" ? `  gate 24h +${r.evaluation.used24hPct}%` : ""}`);
+    const pace = paceFor(r, report, model);
+    if (!pace.length) lines.push("    no judged quota windows");
+    for (const p of pace) {
+      lines.push(
+        p.rise24hPct === null
+          ? `    ${p.window}  insufficient history (${p.samples} sample${p.samples === 1 ? "" : "s"} in ${report.config.pacing.windowSeconds / 3600}h)`
+          : `    ${p.window}  +${p.rise24hPct}% over ${p.coverageHours}h (${p.samples} samples)${p.note === "ok" ? "" : `  ${p.note}`}`,
+      );
+    }
+  }
+  return lines;
+}
+
+function rowJson(r: StatusRow, view: View, report: StatusReport, model?: string) {
+  const base = {
+    adapter: r.adapter,
+    ...(r.account !== undefined && { account: r.account }),
+    kind: r.kind,
+    authenticated: r.authenticated,
+    ...(r.identity !== undefined && { identity: r.identity }),
+    planTier: r.planTier,
+    status: r.status,
+    healthy: r.healthy,
+    headroomPct: r.headroomPct,
+    usableUnits: r.usableUnits,
+    unit: r.unit,
+    resetsAt: r.resetsAt,
+    reason: r.reason,
+  };
+  if (view === "capacity") return { ...base, quota: r.evaluation?.quota ?? null };
+  if (view === "windows") return { ...base, windows: r.observation?.snapshot?.windows ?? [] };
+  if (view === "pace") return { ...base, pace: paceFor(r, report, model) };
+  return base;
+}
+
+// ---------- command ----------
+
+const OPTIONS: Record<string, ParseArgsOptionsConfig> = {
+  list: { json: { type: "boolean" } },
+  status: {
+    json: { type: "boolean" }, refresh: { type: "boolean" }, view: { type: "string" },
+    profile: { type: "string" }, model: { type: "string" },
+  },
+  env: {},
+  login: {},
+  add: {
+    json: { type: "boolean" }, activate: { type: "boolean" }, ambient: { type: "boolean" },
+    "explicit-only": { type: "boolean" }, priority: { type: "string" }, label: { type: "string" },
+    dir: { type: "string" }, "env-file": { type: "string" }, login: { type: "boolean" },
+    plan: { type: "string" }, capacity: { type: "string", multiple: true }, reserve: { type: "string" },
+  },
+  set: {
+    json: { type: "boolean" }, plan: { type: "string" }, capacity: { type: "string", multiple: true },
+    reserve: { type: "string" }, priority: { type: "string" }, "explicit-only": { type: "string" },
+    label: { type: "string" },
+  },
+  remove: { json: { type: "boolean" }, purge: { type: "boolean" } },
+  use: { json: { type: "boolean" } },
+};
+
+class UsageError extends Error {}
 
 export async function runAccount(argv: readonly string[], deps: AccountDeps = {}): Promise<number> {
   const stdout = deps.stdout ?? ((s) => process.stdout.write(s));
@@ -183,54 +550,44 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
   let exit = 2;
   try {
     const [action, ...args] = argv;
-    const { values: v, positionals } = parseArgs({
-      args,
-      allowPositionals: true,
-      options: {
-        json: { type: "boolean" },
-        refresh: { type: "boolean" },
-        purge: { type: "boolean" },
-        activate: { type: "boolean" },
-        ambient: { type: "boolean" },
-        "explicit-only": { type: "boolean" },
-        priority: { type: "string" },
-        label: { type: "string" },
-        dir: { type: "string" },
-        "env-file": { type: "string" },
-      },
-    });
+    const options = action !== undefined && Object.hasOwn(OPTIONS, action) ? OPTIONS[action] : undefined;
+    const usage = "Expected list|add|set|login|use|status|remove|env with valid arguments";
+    if (!options) throw new UsageError(usage);
+    let parsed;
+    try {
+      parsed = parseArgs({ args, allowPositionals: true, options });
+    } catch {
+      throw new UsageError(usage);
+    }
+    const { values: v, positionals } = parsed;
     const [adapter, name] = positionals;
-    const flags = new Map([
-      ["list", ["json"]],
-      ["status", ["json", "refresh"]],
-      ["env", []],
-      ["login", []],
-      ["add", ["json", "activate", "ambient", "explicit-only", "priority", "label", "dir", "env-file"]],
-      ["remove", ["json", "purge"]],
-      ["use", ["json"]],
-    ]);
-    const allowed = action && flags.get(action);
     if (
-      !allowed ||
-      Object.keys(v).some((k) => !allowed.includes(k)) ||
       positionals.length > (action === "list" ? 1 : 2) ||
       positionals.some((s) => !accountNameSchema.safeParse(s).success)
     ) {
-      throw new Error("Expected list|add|login|use|status|remove|env with valid arguments");
+      throw new UsageError(usage);
     }
-    const print = (data: unknown, text: string) => stdout((v.json ? JSON.stringify(data, null, 2) : text) + "\n");
+    const json = v.json === true;
+    const print = (data: unknown, text: string) => stdout((json ? JSON.stringify(data, null, 2) : text) + "\n");
     if (action === "list" || action === "status") {
+      const viewArg = typeof v.view === "string" ? v.view : "concise";
+      const view = VIEWS.find((x) => x === viewArg);
+      const profile = typeof v.profile === "string" ? v.profile : undefined;
+      const model = typeof v.model === "string" ? v.model : undefined;
+      if (!view || profile === "" || model === "" || (profile !== undefined && view !== "routing")) {
+        throw new UsageError("Expected --view concise|capacity|windows|pace|routing (--profile only with --view routing)");
+      }
       exit = 1;
       const config = loadAccounts(path);
       if (adapter && name) resolveAccount(config, adapter, name);
       const rows = Object.entries(config.accounts).flatMap(([a, entries]) =>
         Object.entries(entries)
           .filter(([n]) => (!adapter || adapter === a) && (!name || name === n))
-          .map(([account, { kind, label, priority, explicitOnly }]) => ({
+          .map(([account, { kind, label: text, priority, explicitOnly }]) => ({
             adapter: a,
             account,
             kind,
-            label,
+            label: text,
             priority,
             explicitOnly,
             active: config.active[a] === account,
@@ -243,25 +600,49 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
             .map((r) => `${r.active ? "*" : " "} ${r.adapter}@${r.account}  ${r.kind} ${r.label ?? ""}`.trimEnd())
             .join("\n") || "No configured accounts",
         );
-      } else {
-        const results = await status(
+        return 0;
+      }
+      const rt = (deps.runtime ?? ((accountsConfigPath) => createCliRuntime({ accountsConfigPath })))(path);
+      try {
+        if (view === "routing") {
+          // Dry run of the real gate: same ranking, never commits route history.
+          const decision = await runGate(rt, {
+            ...(adapter && { candidates: [adapter] }),
+            ...(profile !== undefined && { profile }),
+            ...(model !== undefined && { model }),
+            refresh: v.refresh === true,
+            commit: false,
+            ...(deps.limits && { readLimits: deps.limits }),
+            ...(deps.which && { which: deps.which }),
+          });
+          print({ view, decision }, formatGateDecision(decision));
+          return 0;
+        }
+        const report = await evaluateStatus(
+          rt,
           rows.map((r) => resolveAccount(config, r.adapter, r.account)),
-          !!v.refresh,
+          { refresh: v.refresh === true, ...(model !== undefined && { model }) },
           deps,
         );
+        const text =
+          view === "capacity" ? capacityView(report)
+          : view === "windows" ? windowsView(report, model)
+          : view === "pace" ? paceView(report, model)
+          : report.rows.map((r) => conciseLine(r, report.nowMs));
         print(
-          { accounts: results },
-          results
-            .map(
-              (r) =>
-                `${r.adapter}@${r.account}  ${r.authenticated ? (r.identity ?? "authenticated") : "not authenticated"}  ${r.headroomPct ?? "unknown"}${r.headroomPct === null ? "" : "%"} headroom`,
-            )
-            .join("\n") || "No configured accounts",
+          {
+            view,
+            accounts: report.rows.map((r) => rowJson(r, view, report, model)),
+            ...(view === "capacity" && { poolTotals: report.poolTotals }),
+          },
+          (report.rows.length ? text : ["No configured accounts"]).join("\n"),
         );
+        return 0;
+      } finally {
+        await rt.jobStore.shutdown();
       }
-      return 0;
     }
-    if (!adapter) throw new Error("Expected adapter");
+    if (!adapter) throw new UsageError("Expected adapter");
     if (action === "env") {
       exit = 1;
       const pool = resolveAccount(loadAccounts(path), adapter, name);
@@ -269,23 +650,68 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
       for (const line of accountShellExports(pool)) stdout(line + "\n");
       return 0;
     }
-    if (!name) throw new Error("Expected account name");
-    const file = v["env-file"];
+    if (!name) throw new UsageError("Expected account name");
+    const file = typeof v["env-file"] === "string" ? v["env-file"] : undefined;
+    const dir = typeof v.dir === "string" ? v.dir : undefined;
+    const ambient = v.ambient === true;
     const kind = directoryKind(adapter);
     if (
-      [v.ambient, v.dir, file].filter((x) => x !== undefined).length > 1 ||
-      v.dir === "" ||
+      [ambient || undefined, dir, file].filter((x) => x !== undefined).length > 1 ||
+      dir === "" ||
       file === "" ||
-      (v.dir && !kind) ||
-      (v.priority !== undefined && (!v.priority.trim() || !Number.isFinite(Number(v.priority))))
+      (dir && !kind)
     ) {
-      throw new Error("Invalid account location or priority");
+      throw new UsageError("Invalid account location or priority");
+    }
+    let change: MetadataChange;
+    try {
+      change = parseMetadata(v, action === "set");
+    } catch (error) {
+      throw new UsageError(error instanceof Error ? error.message : usage);
+    }
+    if (action === "set" && !Object.keys(change).length) {
+      throw new UsageError("Expected at least one of --plan --capacity --reserve --priority --explicit-only --label");
+    }
+    const login = v.login === true;
+    if (login && (file !== undefined || (!ambient && !kind))) {
+      throw new UsageError("No interactive login for this adapter; set the key in its env file instead");
     }
     exit = 1;
     if (action === "login") {
       const pool = resolveAccount(loadAccounts(path), adapter, name);
-      if (pool.envFile) stdout(`Set ${keyName(adapter)} in ${pool.envFile} (owner-only .env, mode 0600).\n`);
-      else await auth(pool, true, deps.run);
+      if (pool.envFile) {
+        stdout(`Set ${keyName(adapter)} in ${pool.envFile} (owner-only .env, mode 0600).\n`);
+        return 0;
+      }
+      await auth(pool, true, deps.run);
+      if (pool.planTier === undefined && canDetectTier(adapter)) {
+        const tier = (await auth(pool, false, deps.run)).planTier;
+        if (tier !== undefined && persistDetectedTier(path, adapter, name, tier)) {
+          stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
+        }
+      }
+      return 0;
+    }
+    if (action === "set") {
+      updateAccounts(path, (config) => {
+        resolveAccount(config, adapter, name);
+        applyMetadata(config.accounts[adapter]![name]!, change);
+      });
+      const entry = loadAccounts(path).accounts[adapter]![name]!;
+      const shown = {
+        ...(entry.planTier !== undefined && { planTier: entry.planTier }),
+        ...(entry.capacity !== undefined && { capacity: entry.capacity }),
+        ...(entry.reservePct !== undefined && { reservePct: entry.reservePct }),
+        ...(entry.priority !== undefined && { priority: entry.priority }),
+        ...(entry.explicitOnly !== undefined && { explicitOnly: entry.explicitOnly }),
+      };
+      print(
+        { ok: true, action, adapter, account: name, ...shown },
+        `set ${adapter}@${name}` +
+          (Object.keys(shown).length
+            ? "  " + Object.entries(shown).map(([k, x]) => `${k}=${typeof x === "object" ? JSON.stringify(x) : String(x)}`).join(" ")
+            : ""),
+      );
       return 0;
     }
     let source: "daemon" | "local" | undefined;
@@ -300,27 +726,18 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         await client.useAccount(adapter, name);
         clearLimitsCache();
       } else useAccount(path, adapter, name);
-    } else {
+    } else if (action === "remove") {
       updateAccounts(path, (config) => {
-        if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+        resolveAccount(config, adapter, name);
         const entries = config.accounts[adapter]!;
-        if (action === "remove") {
-          resolveAccount(config, adapter, name);
-          if (v.purge) purge(path, adapter, name, entries[name]!);
-          delete entries[name];
-          if (!Object.keys(entries).length) delete config.accounts[adapter];
-          if (config.active[adapter] === name) delete config.active[adapter];
-          return;
-        }
-        if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
-        const entry = createEntry(path, adapter, name, !!v.ambient, v.dir, file);
-        if (v.priority !== undefined) entry.priority = Number(v.priority);
-        if (v.label !== undefined) entry.label = v.label;
-        if (v["explicit-only"]) entry.explicitOnly = true;
-        entries[name] = entry;
-        if (v.activate) config.active[adapter] = name;
+        if (v.purge) purge(path, adapter, name, entries[name]!);
+        delete entries[name];
+        if (!Object.keys(entries).length) delete config.accounts[adapter];
+        if (config.active[adapter] === name) delete config.active[adapter];
       });
       clearLimitsCache();
+    } else {
+      return await addAccount({ path, adapter, name, ambient, dir, file, change, login, activate: v.activate === true, json, deps, print });
     }
     print(
       { ok: true, action, adapter, account: name, source },
@@ -333,6 +750,91 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         (error instanceof Error && !(error instanceof SyntaxError) ? error.message : "Invalid account data") +
         "\n",
     );
-    return exit;
+    return error instanceof UsageError ? 2 : exit;
   }
+}
+
+/** Persist a detected tier only when none is set (re-checked under the lock). */
+function persistDetectedTier(path: string, adapter: string, name: string, tier: string): boolean {
+  let wrote = false;
+  updateAccounts(path, (config) => {
+    const entry = config.accounts[adapter]?.[name];
+    if (entry && entry.planTier === undefined) {
+      entry.planTier = tier;
+      wrote = true;
+    }
+  });
+  return wrote;
+}
+
+function exists(path: string, adapter: string, name: string) {
+  const entries = loadAccounts(path).accounts;
+  return Object.hasOwn(entries, adapter) && Object.hasOwn(entries[adapter]!, name);
+}
+
+/**
+ * `sdd account add`. With `--login` the isolated interactive login runs BEFORE
+ * the accounts.json lock is taken (it can take minutes), then the entry is
+ * registered atomically. A failed login still registers the account (so
+ * `sdd account login` can retry) but never activates it, and exits 1.
+ */
+async function addAccount(a: {
+  path: string; adapter: string; name: string; ambient: boolean; dir?: string; file?: string;
+  change: MetadataChange; login: boolean; activate: boolean; json: boolean; deps: AccountDeps;
+  print: (data: unknown, text: string) => void;
+}): Promise<number> {
+  const { path, adapter, name, change, deps } = a;
+  if (exists(path, adapter, name)) throw new Error("Account already exists");
+  const register = (entry: AccountEntry, activate: boolean) => {
+    updateAccounts(path, (config) => {
+      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+      const entries = config.accounts[adapter]!;
+      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
+      entries[name] = entry;
+      if (activate) config.active[adapter] = name;
+    });
+    clearLimitsCache();
+  };
+  const next = `sdd account login ${adapter} ${name}`;
+  if (!a.login) {
+    let entry: AccountEntry | undefined;
+    updateAccounts(path, (config) => {
+      if (!Object.hasOwn(config.accounts, adapter)) config.accounts[adapter] = {};
+      const entries = config.accounts[adapter]!;
+      if (Object.hasOwn(entries, name)) throw new Error("Account already exists");
+      entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+      applyMetadata(entry, change);
+      entries[name] = entry;
+      if (a.activate) config.active[adapter] = name;
+    });
+    clearLimitsCache();
+    const hint = entry?.kind === "ambient" ? undefined : next;
+    a.print(
+      { ok: true, action: "add", adapter, account: name, ...(hint && { next: hint }) },
+      `add ${adapter}@${name}${hint ? `\nNext: ${hint}` : ""}`,
+    );
+    return 0;
+  }
+  const entry = createEntry(path, adapter, name, a.ambient, a.dir, a.file);
+  applyMetadata(entry, change);
+  const pool = resolveAccount({ version: 1, active: {}, accounts: { [adapter]: { [name]: entry } } }, adapter, name);
+  let loggedIn = true;
+  try {
+    await auth(pool, true, deps.run);
+  } catch {
+    loggedIn = false;
+  }
+  if (loggedIn && entry.planTier === undefined && canDetectTier(adapter)) {
+    const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
+    if (tier !== undefined) entry.planTier = tier;
+  }
+  register(entry, loggedIn && a.activate);
+  if (!loggedIn) {
+    throw new Error(`Interactive login failed; registered ${adapter}@${name} without activating. Retry: ${next}`);
+  }
+  a.print(
+    { ok: true, action: "add", adapter, account: name, login: true, activated: a.activate, ...(entry.planTier !== undefined && { planTier: entry.planTier }) },
+    `add ${adapter}@${name} (logged in${a.activate ? ", active" : ""}${entry.planTier !== undefined ? `, plan ${entry.planTier}` : ""})`,
+  );
+  return 0;
 }

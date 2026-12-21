@@ -6,10 +6,10 @@ import { appendLedger } from "../lib/ledger.ts";
 import { defaultPluginDirs } from "../lib/plugins.ts";
 import { createRuntime } from "../tools/runtime.ts";
 
-export function createCliRuntime() {
+export function createCliRuntime(overrides: { accountsConfigPath?: string } = {}) {
   const cooldownPath = defaultCooldownPath();
   return createRuntime({
-    accountsConfigPath: defaultAccountsConfigPath(),
+    accountsConfigPath: overrides.accountsConfigPath ?? defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,
