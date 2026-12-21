@@ -26,6 +26,7 @@ import {
   type QuotaSample,
   type RouterConfig,
 } from "../lib/credit-policy.ts";
+import { getTaskProfile } from "../lib/task-profiles.ts";
 import { clearLimitsCache, readAdapterLimits } from "../lib/limits.ts";
 import { capacityRollups, summaryConstraint, type OverviewPoolTotal } from "../lib/overview.ts";
 import type { QuotaConstraint } from "../types.ts";
@@ -405,8 +406,9 @@ function parseCapacity(values: readonly string[]): AccountCapacity | null {
 
 function parseReserve(value: string): number | null {
   if (value === "auto") return null;
-  const n = Number(value.replace(/%$/, ""));
-  if (!value.trim() || !Number.isFinite(n) || n < 0 || n > 100) throw new Error("Invalid --reserve (expected 0-100, or auto)");
+  const digits = value.replace(/%$/, "").trim();
+  const n = Number(digits);
+  if (!digits || !Number.isFinite(n) || n < 0 || n > 100) throw new Error("Invalid --reserve (expected 0-100, or auto)");
   return n;
 }
 
@@ -503,10 +505,24 @@ async function evaluateStatus(
     ...(deps.which && { which: deps.which }),
   });
   const samples = readQuotaSamples(rt.quotaSamplesPath);
+  const defaultProfile = getTaskProfile(config.profiles, "default");
   const evaluated = new Map<ResolvedAccount, { ev: CandidateEvaluation; obs: AdapterObservation }>();
   known.forEach((pool, i) => {
     const obs = observations[i]!;
-    evaluated.set(pool, { obs, ev: evaluateCandidate(obs, samples, config, evalNowMs, opts.model ? { model: opts.model } : {}) });
+    // Same model/kind the gate binds: an explicit --model, else the default
+    // profile's target for this adapter (a customized default counts too).
+    const target = defaultProfile?.targets.find(
+      (t) => t.adapter === pool.adapter && (t.account === undefined || t.account === pool.account),
+    );
+    const model = opts.model ?? target?.model;
+    const kind = target?.kind ?? defaultProfile?.kind;
+    evaluated.set(pool, {
+      obs,
+      ev: evaluateCandidate(obs, samples, config, evalNowMs, {
+        ...(model !== undefined && { model }),
+        ...(kind !== undefined && { kind }),
+      }),
+    });
   });
   const rows: StatusRow[] = [];
   for (const pool of pools) {
@@ -863,14 +879,18 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         stdout(`Set ${keyName(adapter)} in ${pool.envFile} (owner-only .env, mode 0600).\n`);
         return 0;
       }
-      await auth(pool, true, deps.run);
-      if (pool.planTier === undefined && canDetectTier(adapter)) {
-        const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
-        if (tier === undefined) stderr("sdd account: login succeeded, but could not detect plan tier\n");
-        else if (persistDetectedTier(path, adapter, name, binding, tier)) {
-          stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
+      // Same name + canonical-path reservations as add/remove, so a login can
+      // never race a remove + add --login on the same home.
+      await holding(reserveAccount(path, adapter, name, binding), async () => {
+        await auth(pool, true, deps.run);
+        if (pool.planTier === undefined && canDetectTier(adapter)) {
+          const tier = (await auth(pool, false, deps.run).catch(() => undefined))?.planTier;
+          if (tier === undefined) stderr("sdd account: login succeeded, but could not detect plan tier\n");
+          else if (persistDetectedTier(path, adapter, name, binding, tier)) {
+            stdout(`Detected plan ${tier} for ${adapter}@${name}\n`);
+          }
         }
-      }
+      });
       return 0;
     }
     if (action === "set") {
@@ -912,13 +932,18 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
         clearLimitsCache();
       } else useAccount(path, adapter, name);
     } else if (action === "remove") {
-      updateAccounts(path, (config) => {
-        resolveAccount(config, adapter, name);
-        const entries = config.accounts[adapter]!;
-        if (v.purge) purge(path, adapter, name, entries[name]!);
-        delete entries[name];
-        if (!Object.keys(entries).length) delete config.accounts[adapter];
-        if (config.active[adapter] === name) delete config.active[adapter];
+      const loaded = loadAccounts(path);
+      resolveAccount(loaded, adapter, name);
+      const binding = loaded.accounts[adapter]![name]!;
+      await holding(reserveAccount(path, adapter, name, binding), async () => {
+        updateAccounts(path, (config) => {
+          resolveAccount(config, adapter, name);
+          const entries = config.accounts[adapter]!;
+          if (v.purge) purge(path, adapter, name, entries[name]!);
+          delete entries[name];
+          if (!Object.keys(entries).length) delete config.accounts[adapter];
+          if (config.active[adapter] === name) delete config.active[adapter];
+        });
       });
       clearLimitsCache();
     } else {
@@ -965,14 +990,18 @@ function sameBinding(a: AccountEntry, b: AccountEntry): boolean {
 
 /** Canonical form of a (possibly not yet existing) credential path. */
 function canonicalPath(target: string): string {
-  const abs = resolve(target);
-  try {
-    return realpathSync(abs);
-  } catch {
+  // Resolve the nearest existing ancestor and re-append the missing tail, so
+  // nested not-yet-created paths compare on the same canonical prefix.
+  let head = resolve(target);
+  const tail: string[] = [];
+  for (;;) {
     try {
-      return join(realpathSync(dirname(abs)), basename(abs));
+      return join(realpathSync(head), ...tail);
     } catch {
-      return abs;
+      const parent = dirname(head);
+      if (parent === head) return resolve(target);
+      tail.unshift(basename(head));
+      head = parent;
     }
   }
 }
@@ -982,16 +1011,70 @@ function entryPath(entry: AccountEntry): string | undefined {
   return entry.kind === "env_file" ? entry.envFile : entry.dir;
 }
 
-/** Refuse a credential dir/file another registered account already points at. */
+/** True when one path equals or contains the other. */
+function overlaps(a: string, b: string): boolean {
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+/**
+ * Refuse a credential dir/file that equals, contains or lies inside one another
+ * registered account already points at, so a failed-login cleanup can never
+ * reach into another account's credentials.
+ */
 function assertUnusedPath(config: ReturnType<typeof loadAccounts>, canonical: string) {
   for (const entries of Object.values(config.accounts)) {
     for (const entry of Object.values(entries)) {
       const p = entryPath(entry);
-      if (p !== undefined && canonicalPath(p) === canonical) {
+      if (p !== undefined && overlaps(canonicalPath(p), canonical)) {
         throw new Error("That account directory is already used by another account");
       }
     }
   }
+}
+
+/**
+ * Name + canonical-path reservations for an existing account binding (login,
+ * remove). Acquired in order; anything already held is released on failure.
+ */
+function reserveAccount(path: string, adapter: string, name: string, binding: AccountEntry): LoginLock[] {
+  const locks = [reserveLogin(path, adapter, name)];
+  const p = entryPath(binding);
+  if (p !== undefined) {
+    try {
+      locks.push(reservePath(path, canonicalPath(p)));
+    } catch (error) {
+      releaseAll(locks);
+      throw error;
+    }
+  }
+  return locks;
+}
+
+/** Release every lock (newest first); one failure never skips the rest. Returns the first failure. */
+function releaseAll(locks: readonly LoginLock[]): { error: unknown } | undefined {
+  let failure: { error: unknown } | undefined;
+  for (const held of [...locks].reverse()) {
+    try {
+      releaseLogin(held);
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  return failure;
+}
+
+/** Run `fn` holding `locks` (which `fn` may extend); always release them all. */
+async function holding<T>(locks: LoginLock[], fn: () => Promise<T>): Promise<T> {
+  let result: T;
+  try {
+    result = await fn();
+  } catch (error) {
+    releaseAll(locks);
+    throw error;
+  }
+  const failure = releaseAll(locks);
+  if (failure) throw failure.error;
+  return result;
 }
 
 function exists(path: string, adapter: string, name: string) {
@@ -1019,7 +1102,7 @@ async function addAccount(a: {
   const lock = reserveLogin(path, adapter, name);
   const locks = [lock];
   let entry: AccountEntry | undefined;
-  try {
+  await holding(locks, async () => {
     if (exists(path, adapter, name)) throw new Error("Account already exists");
     // The canonical credential dir/file this add will bind. No other account
     // may already use it, and a second lock keyed by it stops two concurrent
@@ -1029,6 +1112,13 @@ async function addAccount(a: {
     const canonical = target === undefined ? undefined : canonicalPath(target);
     if (canonical !== undefined) {
       locks.push(reservePath(path, canonical));
+      // An external --dir/--env-file may never land inside the managed
+      // accounts root, except this account's own managed home.
+      const root = dirname(dirname(lock.path));
+      const own = canonical === managed || canonical.startsWith(managed + "/");
+      if (!own && overlaps(canonical, root)) {
+        throw new Error("Refusing a --dir or --env-file inside the managed accounts directory");
+      }
       assertUnusedPath(loadAccounts(path), canonical);
     }
     const register = (registered: AccountEntry) =>
@@ -1082,9 +1172,7 @@ async function addAccount(a: {
       register(created);
       entry = created;
     }
-  } finally {
-    for (const held of locks.reverse()) releaseLogin(held);
-  }
+  });
   clearLimitsCache();
   if (!a.login) {
     const hint = entry?.kind === "ambient" ? undefined : next;

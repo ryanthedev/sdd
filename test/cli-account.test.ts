@@ -80,7 +80,7 @@ test("private env files, login guidance and secret-free status", async () => {
 
 test("purge refuses external and symlinked homes without removing config", async () => {
   const { dir, run, config } = fixture();
-  await run("add", "codex", "external", "--dir", dir);
+  expect((await run("add", "codex", "external", "--dir", join(dir, "external-home"))).code).toBe(0);
   expect((await run("remove", "codex", "external", "--purge")).code).toBeGreaterThan(0);
   await run("add", "codex", "linked");
   const home = join(dir, "accounts/codex/linked");
@@ -889,24 +889,109 @@ test("pace: one pre-reset plus one post-reset sample is insufficient history, no
   expect((await status("status", "claude", "a", "--view", "pace")).out).not.toContain("gate 24h");
 });
 
-test("login never writes a detected tier onto a re-created account with another binding", async () => {
+test("standalone login holds the account reservation: remove and re-add cannot race it", async () => {
   const { dir, run, config } = fixture();
   await run("add", "claude", "work");
+  const before = config().accounts.claude!.work!;
   const other = join(dir, "other-home");
+  const raced: number[] = [];
   const login = runner(dir, {
     run: async (_cmd, _env, interactive) => {
       if (!interactive) {
-        // Concurrent remove + re-add of the same name with a different dir.
-        await run("remove", "claude", "work");
-        await run("add", "claude", "work", "--dir", other);
+        // A concurrent remove + re-add of the same name is refused mid-login.
+        raced.push((await run("remove", "claude", "work")).code);
+        raced.push((await run("add", "claude", "work", "--dir", other)).code);
       }
       return { code: 0, text: '{"loggedIn":true,"planTier":"max_20x"}' };
     },
   });
   const res = await login("login", "claude", "work");
   expect(res.code).toBe(0);
+  expect(raced).toEqual([1, 1]);
   const entry = config().accounts.claude!.work!;
-  expect(entry.kind === "claude_config_dir" && entry.dir).toBe(other);
-  expect(entry.planTier).toBeUndefined();
-  expect(res.out).not.toContain("Detected plan");
+  expect(entry.kind === "claude_config_dir" && before.kind === "claude_config_dir" && entry.dir === before.dir).toBe(true);
+  expect(entry.planTier).toBe("max_20x");
+  // Every reservation was released: remove now succeeds.
+  expect((await run("remove", "claude", "work")).code).toBe(0);
+});
+
+test("login refuses while a remove or add holds the same account or home", async () => {
+  const { dir, run, config } = fixture();
+  const home = join(dir, "home");
+  await run("add", "codex", "a", "--dir", home);
+  let logins = 0;
+  let release!: () => void;
+  const hold = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const loginStarted = new Promise<void>((r) => { started = r; });
+  const slow = runner(dir, {
+    run: async (_cmd, _env, interactive) => {
+      if (interactive) { logins++; started(); await hold; }
+      return { code: 0, text: "Logged in using ChatGPT" };
+    },
+  });
+  const first = slow("login", "codex", "a");
+  await loginStarted;
+  const second = await slow("login", "codex", "a");
+  expect(second.code).toBe(1);
+  expect(second.err).toContain("already in progress");
+  release();
+  expect((await first).code).toBe(0);
+  expect(logins).toBe(1);
+  expect(Object.keys(config().accounts.codex!)).toEqual(["a"]);
+});
+
+test("--dir may not equal, contain or sit inside another account's home, nor the managed root", async () => {
+  const { dir, run, config } = fixture();
+  const home = join(dir, "home");
+  expect((await run("add", "codex", "a", "--dir", home)).code).toBe(0);
+  expect((await run("add", "codex", "managed")).code).toBe(0);
+  let logins = 0;
+  const add = runner(dir, { run: async () => { logins++; return { code: 0, text: "not logged in" }; } });
+  for (const target of [join(home, "nested"), dir, join(dir, "accounts/codex/managed"), join(dir, "accounts/codex/managed/sub")]) {
+    const res = await add("add", "codex", "b", "--dir", target, "--login");
+    expect(res.code).toBe(1);
+    expect(res.err).toMatch(/already used by another account|inside the managed accounts directory/);
+  }
+  // Inside the managed root but not under any account yet: still refused.
+  const stray = await add("add", "codex", "c", "--dir", join(dir, "accounts/claude/x"));
+  expect(stray.code).toBe(1);
+  expect(stray.err).toContain("inside the managed accounts directory");
+  expect(logins).toBe(0);
+  expect(Object.keys(config().accounts.codex!).sort()).toEqual(["a", "managed"]);
+  // Nothing under the other homes was touched by a refused add.
+  expect(existsSync(join(dir, "accounts/codex/managed"))).toBe(true);
+});
+
+test("status without --model binds the customized default profile's model, like gate", async () => {
+  const { dir, run } = fixture();
+  await run("add", "claude", "work", "--activate");
+  writeFileSync(join(dir, "router.json"), JSON.stringify({
+    profiles: { default: { targets: [{ adapter: "claude", model: "claude-fable-5-2" }] } },
+  }));
+  const status = runner(dir, {
+    run: async () => ({ code: 0, text: "" }),
+    limits: async () => liveSnapshot("claude", [
+      { name: "weekly", usedPercent: 20, resetsAt: null, windowMinutes: 10080 },
+      { name: "weekly-fable", usedPercent: 90, resetsAt: null, windowMinutes: 10080 },
+    ]),
+  });
+  const own = JSON.parse((await status("status", "claude", "work", "--json", "--refresh")).out).accounts[0];
+  const gate = JSON.parse((await status("status", "claude", "--view", "routing", "--json", "--refresh")).out);
+  const cand = gate.decision.candidates.find((c: { account?: string }) => c.account === "work");
+  expect(cand.healthy).toBe(false);
+  expect(own.healthy).toBe(false);
+  expect(own.status).toBe(cand.status);
+  expect(own.headroomPct).toBe(cand.headroomPct);
+});
+
+test("--reserve % (no digits) is a usage error", async () => {
+  const { run, config } = fixture();
+  await run("add", "codex", "work");
+  for (const bad of ["%", " %", ""]) {
+    expect((await run("set", "codex", "work", "--reserve", bad)).code).toBe(2);
+    expect((await run("add", "codex", "other", "--reserve", bad)).code).toBe(2);
+  }
+  expect(config().accounts.codex!.work!.reservePct).toBeUndefined();
+  expect(Object.keys(config().accounts.codex!)).toEqual(["work"]);
 });
