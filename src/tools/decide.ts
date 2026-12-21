@@ -21,6 +21,7 @@
  * with fake providers and temp files and never touch the network or the
  * user's real ledger.
  */
+import { accountNameSchema } from "../lib/accounts.ts";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
@@ -80,6 +81,7 @@ export const inputShape = {
     .min(1)
     .optional()
     .describe("Path to a decision request JSON file inside the cwd (cwd-relative or absolute). Relative media paths resolve against its directory. Exclusive with inline questions/items."),
+  account: accountNameSchema.optional().describe("Named decision account. Overrides the request and active account."),
   provider: z
     .enum(PROVIDERS)
     .optional()
@@ -223,6 +225,7 @@ export function createDecideTool(rt: Runtime, deps: DecideToolDeps = {}): ToolMo
         request = parseDecisionRequest(raw, {
           cwd,
           ...(loaded.baseDir !== undefined ? { baseDir: loaded.baseDir } : {}),
+          account: args.account,
           ...(args.model !== undefined ? { model: args.model } : {}),
         });
       } catch (e) {
@@ -236,6 +239,7 @@ export function createDecideTool(rt: Runtime, deps: DecideToolDeps = {}): ToolMo
       const deadline = args.timeoutMs !== undefined ? AbortSignal.timeout(args.timeoutMs) : undefined;
       const opts: DecisionBatchOpts = {
         cwd,
+        accountsConfigPath: rt.accountsConfigPath,
         ...(deps.providers !== undefined ? { providers: deps.providers } : {}),
         ...(deps.preference !== undefined ? { preference: deps.preference } : {}),
         ...(ledgerPath !== undefined ? { ledgerPath } : {}),
@@ -274,6 +278,7 @@ function render(outcome: DecisionBatchOutcome, timedOutAfterMs: number | undefin
     if (est.problems.length > 0) lines.push(`Estimate problems: ${est.problems.map((p) => `${p.id}: ${p.error}`).join("; ")}`);
     return ok(lines.join("\n"), {
       provider: outcome.provider,
+      ...(outcome.account && { account: outcome.account }),
       model: outcome.model,
       // The engine reports native calibration for every registered provider.
       calibration: "native",
@@ -306,6 +311,7 @@ function render(outcome: DecisionBatchOutcome, timedOutAfterMs: number | undefin
   if (outcome.outputError !== undefined) lines.push(`WARNING: results file NOT written (the batch ran and was billed): ${outcome.outputError}`);
   const structured: Record<string, unknown> = {
     provider: r.provider,
+    ...(r.account && { account: r.account }),
     model: r.model,
     calibration: r.calibration,
     dryRun: false,

@@ -1,3 +1,4 @@
+import { readAccountEnvFile } from "../../lib/accounts.ts";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -12,6 +13,7 @@ const inputPrice = 0.10;
 const cachedPrice = 0.01;
 
 export interface OpenAIDecisionOptions {
+  envFile?: string;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   resolveKey?: () => string | undefined | null;
 }
@@ -19,8 +21,10 @@ export interface OpenAIDecisionOptions {
 export function resolveOpenAIKey(
   env: NodeJS.ProcessEnv = process.env,
   readConfig = () => readFileSync(join(homedir(), ".config", "sdd", ".env"), "utf8"),
+  envFile?: string,
 ): string | undefined {
   try {
+    if (envFile !== undefined) return parseEnv(readAccountEnvFile(envFile)).OPENAI_API_KEY?.trim() || undefined;
     return env.OPENAI_API_KEY?.trim() || parseEnv(readConfig()).OPENAI_API_KEY?.trim() || undefined;
   } catch {
     return undefined;
@@ -178,10 +182,12 @@ async function httpFailure(response: Response): Promise<{ error: string; errorCo
 
 export function createOpenAIDecisionProvider(options: OpenAIDecisionOptions = {}): DecisionProvider {
   function key() {
+    if (options.envFile !== undefined) return resolveOpenAIKey(undefined, undefined, options.envFile);
     try { return (options.resolveKey ?? resolveOpenAIKey)()?.trim(); }
     catch { return undefined; }
   }
   return {
+    withEnvFile: envFile => createOpenAIDecisionProvider({ ...options, envFile }),
     name: "openai-decisions", defaultModel: model, models: [model], modalities: { image: true, json: true },
     pricing: { [model]: { inputPerMTokUsd: inputPrice, outputPerMTokUsd: 0 } },
     supportsCaching: true, maxQuestionsPerRequest: maxQuestions,
