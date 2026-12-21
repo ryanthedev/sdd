@@ -197,6 +197,7 @@ function fallbackInput(base: HarnessDispatchInput, target: RouteTarget): Harness
     ...(target.serviceTier !== undefined ? { serviceTier: target.serviceTier } : {}),
     ...(base.cwd !== undefined ? { cwd: base.cwd } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(base.maxCostUsd !== undefined ? { maxCostUsd: base.maxCostUsd } : {}),
     ...(base.timeoutMs !== undefined ? { timeoutMs: base.timeoutMs } : {}),
     ...(base.stateful !== undefined ? { stateful: base.stateful } : {}),
   };

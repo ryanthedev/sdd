@@ -33,6 +33,10 @@ export interface AdapterResult {
   status: "done" | "failed";
   summary: string;
   artifacts: string[];
+  /** True only for a replay with verified artifacts. */
+  cacheHit?: boolean;
+  /** Canonical absolute artifact path to sha256:<64 hex digits>. */
+  artifactDigests?: Record<string, string>;
   raw: string;
   errorCode?: ErrorCode;
   /** Parsed & validated JSON payload when `opts.outputSchema` was requested. */
@@ -229,6 +233,7 @@ export interface Job {
   /** Unix epoch ms at which the job turned terminal. */
   finishedAt?: number;
   exitCode?: number;
+  usage?: UsageRecord;
   result?: AdapterResult;
 }
 

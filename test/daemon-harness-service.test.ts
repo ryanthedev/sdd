@@ -260,7 +260,7 @@ describe("HarnessService.dispatch", () => {
   });
 
   test("fallback: routes excluding the failed adapter, never inherits the primary's model, commits the routed win", async () => {
-    const media = { params: { model: "nested" }, images: ["i.png"], audio: ["a.wav"], video: ["v.mp4"], outputPath: "out.png", outputDir: "frames" };
+    const media = { maxCostUsd: 0.75, params: { model: "nested" }, images: ["i.png"], audio: ["a.wav"], video: ["v.mp4"], outputPath: "out.png", outputDir: "frames" };
     const { exec, calls } = makeExec({
       ...scripted({ codex: [quotaOut("codex")], claude: [out("claude")] }),
       async route(req) {

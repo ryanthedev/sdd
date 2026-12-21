@@ -7,8 +7,11 @@
  * state. Decision providers are fakes; the daemon client is a recording fake,
  * so no Restate is needed.
  */
+import { createHash } from "node:crypto";
+import { createSddHttpClient } from "../src/daemon/http-client.ts";
+import { DaemonJobBackend } from "../src/tools/job-backend.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
@@ -24,6 +27,7 @@ import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus } from
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
 import type { DecisionItemResult, DecisionProvider } from "../src/decisions/types.ts";
 import { createRuntimeExecutor } from "../src/daemon/executor.ts";
+import { createResultTool } from "../src/tools/result.ts";
 import { createCheckTool } from "../src/tools/check.ts";
 import { createEnsembleTool } from "../src/tools/ensemble.ts";
 import { runGate } from "../src/tools/gate.ts";
@@ -1321,3 +1325,38 @@ for (const path of ["/v1/overview", "/v1/plugins"]) {
     expect((await call(h, post(path, {}))).status).toBe(405);
   });
 }
+
+test("dispatch cap and settled replay metadata cross the job API but stay out of SSE", async () => {
+  const env = newEnv();
+  const h = api(env);
+  const path = join(realpathSync(env.dir), "private-artifact");
+  writeFileSync(path, "cached");
+  const artifactDigests = { [path]: "sha256:" + createHash("sha256").update("cached").digest("hex") };
+  const replay = { cacheHit: true, artifacts: [path], artifactDigests };
+  writeFileSync(join(env.rt.adaptersDir, "paid.ts"), PLAIN_ADAPTER("paid").replace("artifacts: []", `...${JSON.stringify(replay)}`) +
+    "export const estimateCost = () => ({costUsd: 1});");
+  writeFileSync(env.paths.budgetPath, JSON.stringify({ paid: { dailyUsd: 2, monthlyUsd: 2 } }));
+  const exec = createRuntimeExecutor(env.rt);
+  const args = { adapter: "paid", prompt: "secret-replay-prompt", cwd: env.dir };
+  await expect(exec.executeHarness({ ...args, maxCostUsd: 0.5 })).rejects.toMatchObject({ code: "budget_refused" });
+  const out = await exec.executeHarness({ ...args, maxCostUsd: 1 });
+  expect(out).toMatchObject({ ...replay, usage: { costUsd: 1, unknownCalls: 1 } });
+  const client = createSddHttpClient({ fetch: async (url, init) => {
+    const res = await h.handle(new Request(url, init));
+    if (!res) throw new Error("unmatched route");
+    return res;
+  } });
+  const expected = { result: replay, usage: out.usage };
+  expect((await client.getJob(out.jobId)).job).toMatchObject(expected);
+  const jobBackend = new DaemonJobBackend(client);
+  expect(await jobBackend.get(out.jobId)).toMatchObject(expected);
+  const result = await createResultTool({ ...env.rt, jobBackend }).handler({ jobId: out.jobId });
+  expect(result.structuredContent).toMatchObject({ ...replay, usage: out.usage });
+  const reader = (await h.handle(get("/v1/events?afterSeq=0")))?.body?.getReader();
+  if (!reader) throw new Error("no stream");
+  const events = await readUntil(reader, "event: job.completed");
+  await reader.cancel();
+  for (const secret of [path, args.prompt, "artifactDigests", artifactDigests[path]!, "sha256:"]) {
+    expect(events).not.toContain(secret);
+  }
+});

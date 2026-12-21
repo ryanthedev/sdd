@@ -1,8 +1,8 @@
 import type { WorkUnit } from "../adapters/types.ts";
 import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
-import type { DispatchOpts } from "../types.ts";
+import type { DispatchOpts, UsageRecord } from "../types.ts";
 import { MAX_JOB_TIMEOUT_MS, type JobStoreOptions } from "./jobs.ts";
-import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD, type LedgerInput } from "./ledger.ts";
+import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD } from "./ledger.ts";
 import { releaseReservation, reservationPath, withReservations } from "./spend-reservations.ts";
 
 interface Paths {
@@ -70,16 +70,15 @@ function checkSpend(
   }
 }
 
-function chargeUnknown(entry: LedgerInput, estimate: number): LedgerInput {
-  const usage = entry.usage;
+function chargeUnknown(usage: UsageRecord | null, estimate: number): UsageRecord {
   if (usage && (usage.calls === 0 || (usage.costUsd !== null && Number.isFinite(usage.costUsd) && usage.costUsd >= 0))) {
-    return entry;
+    return usage;
   }
-  return { ...entry, usage: {
+  return {
     model: null, calls: 1, items: null, ok: null, failed: null, inputTokens: null, outputTokens: null,
     ...usage, costIsEstimate: true, unknownCalls: usage?.calls ?? 1,
     costUsd: Math.max(estimate, UNKNOWN_COST_CHARGE_USD),
-  } };
+  };
 }
 
 export function guardedStoreOptions(paths: Paths, options: JobStoreOptions = {}): JobStoreOptions {
@@ -96,11 +95,14 @@ export function guardedStoreOptions(paths: Paths, options: JobStoreOptions = {})
       if (!file) throw new BudgetRefused("missing reservation path");
       active.set(id, { estimate: estimateUsd ?? 0, path: file });
     },
+    settleUsage(id, usage) {
+      const parsed = options.settleUsage ? options.settleUsage(id, usage) : usage;
+      const hold = active.get(id);
+      return hold ? chargeUnknown(parsed, hold.estimate) : parsed;
+    },
     ledger(entry) {
-      const hold = active.get(entry.jobId);
-      const charged = hold ? chargeUnknown(entry, hold.estimate) : entry;
-      if (options.ledger) return options.ledger(charged);
-      return hold ? appendLedger(charged, path) : undefined;
+      if (options.ledger) return options.ledger(entry);
+      return active.has(entry.jobId) ? appendLedger(entry, path) : undefined;
     },
     onSettle(job, canRelease) {
       const hold = active.get(job.id);

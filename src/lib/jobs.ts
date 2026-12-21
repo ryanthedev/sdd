@@ -28,7 +28,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { type ChildProcess, spawn } from "node:child_process";
-import { type WriteStream, closeSync, createWriteStream, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, statSync } from "node:fs";
+import { type WriteStream, closeSync, constants, createWriteStream, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { RunContext, WorkUnit } from "../adapters/types.ts";
@@ -255,6 +255,8 @@ export interface JobStoreOptions {
    * Only literal true confirms a write. A throw is contained and leaves the hold in place.
    */
   ledger?: (entry: LedgerInput) => unknown;
+  /** Apply accounting policy once, before publishing usage or writing the ledger. */
+  settleUsage?: (jobId: string, usage: UsageRecord | null) => UsageRecord | null;
   /** Grace between SIGTERM and SIGKILL on cancel/shutdown, ms. Default 1500. */
   killGraceMs?: number;
   /** Max time to wait for pipes to close after child exit, ms. Default 300. */
@@ -355,6 +357,7 @@ export class JobStore {
   readonly #logDir: string;
   readonly #defaultTimeoutMs: number;
   readonly #maxTimeoutMs: number;
+  readonly #settleUsage: JobStoreOptions["settleUsage"];
   readonly #ledger: (entry: LedgerInput) => unknown;
   readonly #killGraceMs: number;
   readonly #pipeDrainGraceMs: number;
@@ -380,6 +383,7 @@ export class JobStore {
     this.#logDir = opts.logDir ?? mkdtempLogDir();
     this.#defaultTimeoutMs = opts.defaultTimeoutMs ?? DEFAULT_WAIT_MS;
     this.#maxTimeoutMs = opts.maxTimeoutMs ?? MAX_WAIT_MS;
+    this.#settleUsage = opts.settleUsage;
     this.#ledger = opts.ledger ?? (() => {});
     this.#killGraceMs = opts.killGraceMs ?? KILL_GRACE_MS;
     this.#pipeDrainGraceMs = opts.pipeDrainGraceMs ?? PIPE_DRAIN_GRACE_MS;
@@ -1008,6 +1012,16 @@ export class JobStore {
     let result: AdapterResult;
     try {
       result = adapter.parseResult(stdout, stderr, exitCode, ctx);
+      if (result.cacheHit === true) {
+        try {
+          result = verifyReplay(result, job.cwd);
+        } catch (error) {
+          result = {
+            status: "failed", errorCode: "contract_missing", artifacts: [], raw: stdout,
+            summary: `cacheHit verification failed: ${errMessage(error)}`,
+          };
+        }
+      }
     } catch (e) {
       job.state = "failed";
       job.result = {
@@ -1077,8 +1091,8 @@ export class JobStore {
 
   /**
    * Usage + ledger for a job that just turned terminal. Runs for done, failed,
-   * signal-killed, cancelled and parseResult-threw alike; touches no job state,
-   * so it can never change a classification.
+   * signal-killed, cancelled and parseResult-threw alike. Records settled usage
+   * without changing the classification.
    */
   #record(tracked: TrackedJob): boolean {
     const { job, adapter } = tracked;
@@ -1089,6 +1103,8 @@ export class JobStore {
       usage = null;
     }
     try {
+      if (this.#settleUsage) usage = this.#settleUsage(job.id, usage);
+      if (usage) job.usage = usage;
       const ts = job.finishedAt ?? Date.now();
       return this.#ledger({
         ts,
@@ -1189,6 +1205,54 @@ function extractAndValidateJson(
   const err = validateJsonSchema(value, schema, "$");
   if (err) return { ok: false, error: err };
   return { ok: true, value };
+}
+
+/** Hash in bounded chunks, checking the opened file rather than following a swapped symlink. */
+function artifactDigest(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile()) throw new Error("cached artifact must be a regular file");
+    const hash = createHash("sha256");
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    let offset = 0;
+    while (offset < before.size) {
+      const n = readSync(fd, buffer, 0, Math.min(buffer.length, before.size - offset), offset);
+      if (!n) throw new Error("cached artifact truncated during verification");
+      hash.update(buffer.subarray(0, n));
+      offset += n;
+    }
+    const after = lstatSync(path);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.ctimeMs !== after.ctimeMs) {
+      throw new Error("cached artifact changed during verification");
+    }
+    return `sha256:${hash.digest("hex")}`;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function verifyReplay(result: AdapterResult, cwd: string): AdapterResult {
+  const { artifacts, artifactDigests } = result;
+  if (!Array.isArray(artifacts) || !artifacts.length || !artifactDigests || typeof artifactDigests !== "object" ||
+      Array.isArray(artifactDigests) || Object.keys(artifactDigests).length !== artifacts.length) {
+    throw new Error("expected one artifact digest per cached file");
+  }
+  const verified: Record<string, string> = {};
+  for (const artifact of artifacts) {
+    const path = resolve(cwd, artifact);
+    if (realpathSync(path) !== path || Object.hasOwn(verified, path)) {
+      throw new Error("expected distinct canonical regular files");
+    }
+    const expected = artifactDigests[path];
+    if (!Object.hasOwn(artifactDigests, path) || typeof expected !== "string" ||
+        !/^sha256:[a-f0-9]{64}$/.test(expected) ||
+        expected !== artifactDigest(path)) {
+      throw new Error("missing or mismatched artifact digest");
+    }
+    verified[path] = expected;
+  }
+  return { ...result, artifacts: [...artifacts], artifactDigests: verified };
 }
 
 function errMessage(e: unknown): string {

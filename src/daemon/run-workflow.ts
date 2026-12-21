@@ -97,6 +97,7 @@ export interface DispatchWorkflowStep extends RunWorkflowStepBase, DispatchMedia
   readOnly?: boolean;
   serviceTier?: string;
   timeoutMs?: number;
+  maxCostUsd?: number;
   /** Policy when the harness reports quota or rate-limit exhaustion. Defaults to input `onQuota` or `"fail"`. */
   onQuota?: QuotaPolicy;
   /** Explicit fallback adapters to try in order under `onQuota: "fallback"`. */
@@ -580,6 +581,9 @@ function validateInput(input: RunWorkflowInput): void {
 
     switch (step.kind) {
       case "dispatch":
+        if (step.maxCostUsd !== undefined && (!Number.isFinite(step.maxCostUsd) || step.maxCostUsd <= 0)) {
+          throw new TerminalError(`RunWorkflow: dispatch step "${step.key}" maxCostUsd must be positive`, { errorCode: 400 });
+        }
         if (typeof step.prompt !== "string") {
           throw new TerminalError(`RunWorkflow: dispatch step "${step.key}" requires a string prompt`, { errorCode: 400 });
         }
@@ -682,6 +686,7 @@ function buildDispatchInput(
     ...(cwd !== undefined ? { cwd } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
+    ...(step.maxCostUsd !== undefined ? { maxCostUsd: step.maxCostUsd } : {}),
     ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
   };
 }

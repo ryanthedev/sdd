@@ -55,6 +55,9 @@ export function createResultTool(rt: Runtime): ToolModule<typeof inputShape> {
         artifacts,
         raw,
         logPath: job.logPath,
+        ...(job.result.cacheHit !== undefined ? { cacheHit: job.result.cacheHit } : {}),
+        ...(job.result.artifactDigests !== undefined ? { artifactDigests: job.result.artifactDigests } : {}),
+        ...(job.usage !== undefined ? { usage: job.usage } : {}),
         ...(errorCode ? { errorCode } : {}),
         ...(structuredOutput !== undefined ? { structuredOutput } : {}),
       });

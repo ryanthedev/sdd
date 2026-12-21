@@ -559,7 +559,7 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
           key: "code",
           adapter: "claude",
           prompt: "write feature",
-          params: { model: "nested" },
+          maxCostUsd: 0.75, params: { model: "nested" },
           ...media,
           model: "primary",
           serviceTier: "priority",
@@ -571,9 +571,9 @@ describe("RunWorkflow quota policies (wait, fallback, fail) and routing", () => 
 
     expect(res.status).toBe("done");
     expect(res.outputs.code?.summary).toBe("handled by codex");
-    expect(dispatches[0]).toMatchObject({ ...media, model: "primary", serviceTier: "priority" });
+    expect(dispatches[0]).toMatchObject({ ...media, maxCostUsd: 0.75, model: "primary", serviceTier: "priority" });
     expect(dispatches[1]).toEqual({ adapter: "codex", prompt: "write feature", ...media,
-      params: { model: "nested" }, idempotencyKey: JSON.stringify(["RunWorkflow", harness.key, "code", 1]) });
+      maxCostUsd: 0.75, params: { model: "nested" }, idempotencyKey: JSON.stringify(["RunWorkflow", harness.key, "code", 1]) });
     expect(dispatches[0]?.params).toEqual({ model: "nested" });
     expect(dispatches[0]?.idempotencyKey).toBe(JSON.stringify(["RunWorkflow", harness.key, "code", 0]));
     expect(dispatches.map((d) => d.adapter)).toEqual(["claude", "codex"]);

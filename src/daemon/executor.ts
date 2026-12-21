@@ -217,6 +217,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         ...(input.params !== undefined ? { params: input.params } : {}),
         ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+        ...(input.maxCostUsd !== undefined ? { maxCostUsd: input.maxCostUsd } : {}),
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
@@ -257,6 +258,9 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         startedAtMs,
         finishedAtMs: job.finishedAt ?? now(),
       };
+      if (result?.cacheHit !== undefined) out.cacheHit = result.cacheHit;
+      if (result?.artifactDigests !== undefined) out.artifactDigests = { ...result.artifactDigests };
+      if (job.usage !== undefined) out.usage = { ...job.usage };
       if (result?.errorCode !== undefined) out.errorCode = result.errorCode;
       else if (out.status === "failed") out.errorCode = "unknown";
       if (result?.vendorSessionId !== undefined) out.vendorSessionId = result.vendorSessionId;

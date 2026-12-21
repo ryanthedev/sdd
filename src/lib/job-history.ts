@@ -26,6 +26,8 @@ export function appendJobHistory(historyPath: string, job: Job): void {
               status: job.result.status,
               summary: job.result.summary.slice(0, 2000),
               artifacts: job.result.artifacts,
+              ...(job.result.cacheHit !== undefined ? { cacheHit: job.result.cacheHit } : {}),
+              ...(job.result.artifactDigests !== undefined ? { artifactDigests: job.result.artifactDigests } : {}),
               raw: "",
               ...(job.result.errorCode ? { errorCode: job.result.errorCode } : {}),
             },
@@ -70,6 +72,7 @@ export function loadJobHistory(historyPath: string, limit = 200): Job[] {
           createdAt: parsed.createdAt,
           ...(typeof parsed.finishedAt === "number" ? { finishedAt: parsed.finishedAt } : {}),
           ...(typeof parsed.exitCode === "number" ? { exitCode: parsed.exitCode } : {}),
+          ...(parsed.usage ? { usage: parsed.usage } : {}),
           ...(parsed.result ? { result: parsed.result } : {}),
         });
       }

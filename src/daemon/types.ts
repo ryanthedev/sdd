@@ -11,6 +11,7 @@
  * merge, so the services and their tests can depend on it without side effects.
  */
 
+import type { UsageRecord } from "../types.ts";
 import { type DispatchMedia } from "../lib/modalities.ts";
 import type { DecisionItem, DecisionQuestion, DecisionResponse } from "../decisions/types.ts";
 
@@ -126,6 +127,7 @@ export interface HarnessDispatchInput extends DispatchMedia {
   readOnly?: boolean;
   serviceTier?: string;
   timeoutMs?: number;
+  maxCostUsd?: number;
   /** Ask the harness for a resumable session. */
   stateful?: boolean;
   sessionId?: string;
@@ -141,6 +143,9 @@ export interface HarnessDispatchOutput {
   status: "done" | "failed";
   summary: string;
   artifacts: string[];
+  cacheHit?: boolean;
+  artifactDigests?: Record<string, string>;
+  usage?: UsageRecord;
   logPath: string;
   exitCode: number | null;
   errorCode?: DaemonErrorCode;
@@ -337,6 +342,7 @@ interface StepBase {
 }
 
 export interface DispatchStepSpec extends StepBase {
+  maxCostUsd?: number;
   type: "dispatch";
   prompt: string;
   /** Explicit harness, or omitted / "auto" to route by `profile`. */

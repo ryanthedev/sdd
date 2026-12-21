@@ -242,6 +242,8 @@ export function jobFromReport(r: JobReport): Job {
       status: r.result.status,
       summary: r.result.summary,
       artifacts: [...r.result.artifacts],
+      ...(r.result.cacheHit !== undefined ? { cacheHit: r.result.cacheHit } : {}),
+      ...(r.result.artifactDigests !== undefined ? { artifactDigests: r.result.artifactDigests } : {}),
       raw: r.result.raw,
       ...(errorCode !== undefined ? { errorCode } : {}),
       ...(r.result.structuredOutput !== undefined ? { structuredOutput: r.result.structuredOutput } : {}),
@@ -257,6 +259,7 @@ export function jobFromReport(r: JobReport): Job {
     createdAt: r.createdAt,
     ...(r.finishedAt !== undefined ? { finishedAt: r.finishedAt } : {}),
     ...(r.exitCode !== undefined ? { exitCode: r.exitCode } : {}),
+    ...(r.usage !== undefined ? { usage: r.usage } : {}),
     ...(result !== undefined ? { result } : {}),
   };
 }

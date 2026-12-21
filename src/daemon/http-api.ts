@@ -34,7 +34,7 @@ import { isAbsolute } from "node:path";
 import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
 import { capabilityReports } from "../tools/list-adapters.ts";
-import type { AdapterModalities, ParamSchema } from "../types.ts";
+import type { AdapterModalities, ParamSchema, UsageRecord } from "../types.ts";
 import { loadRouterConfig } from "../lib/credit-policy.ts";
 import type { JobEvent } from "../lib/jobs.ts";
 import { log } from "../lib/log.ts";
@@ -200,6 +200,8 @@ export interface ProfilesResponse {
 }
 
 export interface JobResultReport {
+  cacheHit?: boolean;
+  artifactDigests?: Record<string, string>;
   status: string;
   summary: string;
   artifacts: string[];
@@ -218,6 +220,7 @@ export interface JobReport {
   createdAt: number;
   finishedAt?: number;
   exitCode?: number;
+  usage?: UsageRecord;
   result?: JobResultReport;
 }
 
@@ -692,12 +695,15 @@ function jobReport(rt: Runtime, jobId: string): JobReport | undefined {
     createdAt: job.createdAt,
     ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
     ...(job.exitCode !== undefined ? { exitCode: job.exitCode } : {}),
+    ...(job.usage !== undefined ? { usage: job.usage } : {}),
     ...(job.state !== "running" && r
       ? {
           result: {
             status: r.status,
             summary: r.summary,
             artifacts: [...r.artifacts],
+            ...(r.cacheHit !== undefined ? { cacheHit: r.cacheHit } : {}),
+            ...(r.artifactDigests !== undefined ? { artifactDigests: r.artifactDigests } : {}),
             raw: r.raw,
             ...(r.errorCode ? { errorCode: r.errorCode } : {}),
             ...(r.structuredOutput !== undefined ? { structuredOutput: r.structuredOutput } : {}),
