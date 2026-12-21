@@ -51,6 +51,8 @@ import type {
 export type EvaluateDecisionOptions = Partial<DecisionBatchOpts>;
 
 export interface DaemonExecutor {
+  /** Resolve an unpinned destination before deciding whether to resume. */
+  activeAccount?(adapter: string): string | undefined;
   /** Configured pool identities for warm reads and ordered fallback. */
   accountPools?(adapter: string): string[];
   /**
@@ -59,21 +61,31 @@ export interface DaemonExecutor {
    * disabled targets, binary presence and spend caps — `route` is the authority
    * on whether to dispatch; this answers "is the wall still up?" while waiting.
    */
-  probeLimits(adapter: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
+  probeLimits(poolKey: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
   /** Run one harness invocation to a terminal state and return its outcome. */
   executeHarness(input: HarnessDispatchInput): Promise<HarnessDispatchOutput>;
   /** Pick a healthy target (read-only: never commits route history). */
   route(req: RouteRequest): Promise<RouteDecision>;
   /** Persist a quota cooldown and return the effective (longest active) deadline. */
-  recordCooldown(adapter: string, reason: string, durationMs?: number): Promise<CooldownRecord>;
-  /** Drop one adapter's persisted cooldown so later probes no longer report it. */
-  clearCooldown?(adapter: string): Promise<void>;
+  recordCooldown(poolKey: string, reason: string, durationMs?: number): Promise<CooldownRecord>;
+  /** Drop one pool's persisted cooldown so later probes no longer report it. */
+  clearCooldown?(poolKey: string): Promise<void>;
   /** Append a committed route selection (call only after a successful spawn). */
   recordRouteCommit(commit: RouteCommit): Promise<void>;
   /** Discovered harnesses as JSON summaries. */
   listAdapters(): Promise<AdapterSummary[]>;
   /** Evaluate a typed decision batch via the decision engine. */
   evaluateDecision?(req: DecisionRequest, opts?: EvaluateDecisionOptions): Promise<DecisionBatchOutcome>;
+}
+
+/** A shift may recommend another adapter whose ambient account has no name. */
+export function targetFromDecision(decision: RouteDecision): RouteTarget | null {
+  if (!decision.allow) return null;
+  const adapter = decision.target?.adapter ?? decision.recommendedAdapter ?? decision.adapter;
+  if (!adapter || adapter === "auto") return null;
+  const account = decision.target?.account ?? decision.recommendedAccount ??
+    (adapter === decision.adapter ? decision.account : undefined);
+  return { ...decision.target, adapter, ...(account !== undefined && { account }) };
 }
 
 /** A named fallback adapter is not permission to use its private active account. */
@@ -136,6 +148,10 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
   };
 
   return {
+    activeAccount(adapter) {
+      const config = loadAccounts(rt.accountsConfigPath);
+      return Object.hasOwn(config.active, adapter) ? config.active[adapter] : undefined;
+    },
     accountPools(adapter) {
       const config = loadAccounts(rt.accountsConfigPath);
       return Object.hasOwn(config.accounts, adapter) ? routingAccounts(config, adapter).map(p => p.poolKey) : [];
@@ -257,6 +273,9 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         const config = loadAccounts(rt.accountsConfigPath);
         if (input.account !== undefined || Object.hasOwn(config.active, adapter.name)) {
           account = resolveAccount(config, adapter.name, input.account);
+          if (input.resumeSessionId !== undefined && account.account !== input.account) {
+            throw new Error("Cannot resume a vendor session after an account change");
+          }
           dispatchOpts.account = account.account;
         }
         jobId = rt.jobStore.dispatch(unit, input.prompt, dispatchOpts);
@@ -298,10 +317,10 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
     async route(req) {
       const decision = await runGate(rt, {
-        ...(req.account && { account: req.account }),
+        ...(req.account !== undefined && { account: req.account }),
         ...(req.adapter !== undefined ? { adapter: req.adapter } : {}),
         ...(req.profile !== undefined ? { profile: req.profile } : {}),
-        ...(req.exclude !== undefined ? { exclude: req.exclude } : {}),
+        ...(req.excludePoolsOnly ? { excludePools: req.exclude } : { exclude: req.exclude }),
         ...(req.candidates !== undefined ? { candidates: req.candidates } : {}),
         ...(req.model !== undefined ? { model: req.model } : {}),
         ...(req.kind !== undefined ? { kind: req.kind } : {}),
@@ -362,6 +381,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
     async evaluateDecision(req, evalOpts = {}) {
       const batchOpts: DecisionBatchOpts = {
+        accountsConfigPath: rt.accountsConfigPath,
         ...evalOpts,
         cwd: evalOpts.cwd ?? process.cwd(),
         ...(evalOpts.ledgerPath === undefined && rt.ledgerPath !== undefined ? { ledgerPath: rt.ledgerPath } : {}),

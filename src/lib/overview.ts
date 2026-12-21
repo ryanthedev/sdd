@@ -15,6 +15,7 @@ export interface OverviewOptions {
 }
 
 interface OverviewJob {
+  account?: string;
   jobId: string;
   adapter: string;
   kind: string;
@@ -53,6 +54,7 @@ function jobMetadata(job: Job, now: number): OverviewJob {
   const end = job.finishedAt ?? (job.state === "running" ? now : null);
   return {
     jobId: identifier(job.id), adapter: identifier(job.adapter), kind: identifier(job.kind),
+    ...(job.account && { account: identifier(job.account) }),
     state: job.state, startedAt: job.createdAt, finishedAt: job.finishedAt ?? null,
     durationMs: end === null ? null : Math.max(0, end - job.createdAt),
     errorCode: ERROR_CODES.find(code => code === job.result?.errorCode) ?? null,

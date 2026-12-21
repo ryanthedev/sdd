@@ -21,7 +21,7 @@
  * gracefully on SIGINT/SIGTERM. Logging goes to stderr only.
  */
 import { createEndpointHandler } from "@restatedev/restate-sdk/fetch";
-import { loadAccounts, routingAccounts } from "../lib/accounts.ts";
+import { defaultAccountsConfigPath, loadAccounts, routingAccounts } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
 import { governorDir } from "../lib/governor.ts";
@@ -248,11 +248,11 @@ export interface QuotaPollingBootstrapResult {
 export async function bootstrapQuotaPolling(
   ingressUrl: string,
   adapters: readonly string[],
-  opts: { intervalMs?: number; fetch?: typeof globalThis.fetch } = {},
+  opts: { accountsConfigPath?: string; intervalMs?: number; fetch?: typeof globalThis.fetch } = {},
 ): Promise<QuotaPollingBootstrapResult[]> {
   const client = createDaemonClient(ingressUrl, opts.fetch ? { fetch: opts.fetch } : {});
   const req = opts.intervalMs !== undefined ? { intervalMs: opts.intervalMs } : {};
-  const config = loadAccounts();
+  const config = loadAccounts(opts.accountsConfigPath);
   const keys = [...new Set(adapters.flatMap(name => routingAccounts(config, name).map(pool => pool.poolKey)))];
   const settled = await Promise.allSettled(keys.map((a) => client.quotaPoolSend(a).startPolling(req)));
   return settled.map((s, i) => {
@@ -270,6 +270,7 @@ async function main(): Promise<void> {
   const cfg = defaultDaemonConfig();
   const cooldownPath = defaultCooldownPath();
   const runtime = createRuntime({
+    accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
     governorDir: governorDir(),
     cooldownPath,
@@ -322,7 +323,7 @@ async function main(): Promise<void> {
   }
 
   const adapters = (await exec.listAdapters()).filter((a) => a.supportsLimits).map((a) => a.name);
-  const results = await bootstrapQuotaPolling(cfg.ingressUrl, adapters);
+  const results = await bootstrapQuotaPolling(cfg.ingressUrl, adapters, { accountsConfigPath: runtime.accountsConfigPath });
   for (const r of results) {
     if (!r.ok) log(`quota polling bootstrap failed for ${r.adapter}: ${r.error ?? "unknown error"}`);
   }

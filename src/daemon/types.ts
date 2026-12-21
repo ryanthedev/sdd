@@ -167,6 +167,8 @@ export interface RouteRequest {
   adapter?: string;
   profile?: string;
   exclude?: string[];
+  /** Interpret bare exclusions as ambient pools, keeping named siblings eligible. */
+  excludePoolsOnly?: boolean;
   candidates?: string[];
   model?: string;
   kind?: string;
@@ -227,6 +229,7 @@ export interface AdapterSummary {
 
 /** One completed turn of a durable cross-harness session. */
 export interface SessionTurn {
+  account?: string;
   handedOffFrom?: string;
   /** 1-based turn index. */
   index: number;
@@ -251,7 +254,8 @@ export interface SessionState {
   cwd?: string;
   /** Adapter that served the most recent successful turn. */
   currentAdapter?: string;
-  /** Vendor session id of `currentAdapter`, resumable only on that adapter. */
+  currentAccount?: string;
+  /** Resumable only on the same adapter and account. */
   vendorSessionId?: string;
   turns: SessionTurn[];
   createdAtMs: number;
@@ -259,6 +263,7 @@ export interface SessionState {
 }
 
 export interface ForkSeed {
+  account?: string;
   targetSessionId?: string;
   turns: SessionTurn[];
   cwd?: string;
@@ -269,6 +274,7 @@ export interface ForkSeed {
 
 /** Request for the next turn of a session. */
 export interface SessionTurnRequest {
+  account?: string;
   /** Takes precedence over quotaPolicy when both are supplied. */
   onQuota?: QuotaPolicy;
   allowHandoff?: boolean;
@@ -351,6 +357,7 @@ interface StepBase {
 }
 
 export interface DispatchStepSpec extends StepBase {
+  account?: string;
   maxCostUsd?: number;
   type: "dispatch";
   prompt: string;
@@ -385,6 +392,7 @@ export interface WaitSignalStepSpec extends StepBase {
 }
 
 export interface DecideStepSpec extends StepBase {
+  account?: string;
   kind: "decide";
   type?: "decide";
   /** Unique step key (used for `ctx.run` memoization and `{{steps.<key>.summary}}`). */

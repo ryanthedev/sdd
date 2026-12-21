@@ -38,6 +38,7 @@ import type {
 import {
   DaemonExecutorError,
   orderedFallback,
+  targetFromDecision,
   parseQuotaWaitMs,
   type DaemonExecutor,
   type DaemonExecutorErrorCode,
@@ -50,7 +51,6 @@ import {
   type HarnessDispatchInput,
   type HarnessDispatchOutput,
   type QuotaPolicy,
-  type RouteDecision,
   type RouteTarget,
   type SessionTurnRequest,
   type SessionTurnResult,
@@ -86,6 +86,7 @@ interface RunWorkflowStepBase {
 export interface DispatchWorkflowStep extends RunWorkflowStepBase, DispatchMedia {
   params?: Record<string, unknown>;
   kind: "dispatch";
+  account?: string;
   prompt: string;
   /** Explicit adapter name, or omitted / `"auto"` to route by `profile`. */
   adapter?: string;
@@ -153,6 +154,7 @@ export interface DecideWorkflowStep extends RunWorkflowStepBase {
   /** Items to evaluate; text parts support `{{steps.<k>.summary}}` and `{{signals.<name>}}` interpolation. */
   items: DecisionItem[];
   provider?: string;
+  account?: string;
   model?: string;
   maxCostUsd?: number;
   concurrency?: number;
@@ -678,7 +680,7 @@ function buildDispatchInput(
   const serviceTier = attempt === "primary" ? step.serviceTier ?? target.serviceTier : target.serviceTier;
   return {
     adapter: target.adapter,
-    ...(target.account && { account: target.account }),
+    ...(target.account !== undefined && { account: target.account }),
     prompt,
     ...dispatchMedia(step),
     ...(step.params !== undefined ? { params: step.params } : {}),
@@ -691,13 +693,6 @@ function buildDispatchInput(
     ...(step.maxCostUsd !== undefined ? { maxCostUsd: step.maxCostUsd } : {}),
     ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
   };
-}
-
-function targetFromDecision(decision: RouteDecision): RouteTarget | null {
-  if (!decision.allow) return null;
-  if (decision.target) return decision.target;
-  const adapter = decision.recommendedAdapter ?? decision.adapter;
-  return adapter ? { adapter } : null;
 }
 
 // ── Step executors ──────────────────────────────────────────────────────────
@@ -741,7 +736,7 @@ async function executeDispatchStep(
   let currentTarget: RouteTarget | null = null;
 
   if (step.adapter !== undefined && step.adapter !== "" && step.adapter !== "auto") {
-    currentTarget = { adapter: step.adapter };
+    currentTarget = { adapter: step.adapter, account: step.account };
   } else {
     let waitedForRouteMs = 0;
     let routeAttempt = 0;
@@ -749,6 +744,7 @@ async function executeDispatchStep(
       const routeName = routeAttempt === 0 ? `${step.key}:route` : `${step.key}:route:${routeAttempt}`;
       const decision = await ctx.run(routeName, () =>
         exec.route({
+          ...(step.account !== undefined && { account: step.account }),
           ...(step.profile !== undefined ? { profile: step.profile } : {}),
           ...(step.model !== undefined ? { model: step.model } : {}),
           ...(step.dispatchKind !== undefined ? { kind: step.dispatchKind } : {}),
@@ -997,6 +993,7 @@ async function executeDecideStep(
 
   const interpolatedItems = interpolateDecisionItems(step.items, templateCtx);
   const rawReq: Record<string, unknown> = {
+    ...(step.account !== undefined && { account: step.account }),
     ...(step.provider !== undefined ? { provider: step.provider } : {}),
     ...(step.model !== undefined ? { model: step.model } : {}),
     questions: step.questions,

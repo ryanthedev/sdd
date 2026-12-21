@@ -499,6 +499,10 @@ export class JobStore {
       const config = loadAccounts(this.#accountsConfigPath);
       if (opts.account !== undefined || Object.hasOwn(config.active, adapter.name)) {
         account = resolveAccount(config, adapter.name, opts.account);
+        // The active account can change between the session check and this final config read.
+        if (opts.resumeSessionId !== undefined && account.account !== opts.account) {
+          throw new Error("Cannot resume a vendor session after an account change");
+        }
         opts = { ...opts, account: account.account, ...(account.kind === "agy_home" && { noServer: true }) };
       }
     }

@@ -37,7 +37,7 @@ import {
 } from "@restatedev/restate-sdk/fetch";
 import { agyModelPinsEffort, applyExcludeFilter } from "../lib/task-profiles.ts";
 import { extractVerdict } from "../tools/ensemble.ts";
-import { DaemonExecutorError, orderedFallback, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
+import { DaemonExecutorError, orderedFallback, parseQuotaWaitMs, targetFromDecision, type DaemonExecutor } from "./executor.ts";
 import { QUOTA_POOL_OBJECT_NAME } from "./quota-pool.ts";
 import {
   QUOTA_POLICIES,
@@ -162,13 +162,6 @@ function errorMessage(err: unknown): string {
 /** Cancellation must end the invocation, never be recorded as one member's failure. */
 function rethrowIfCancelled(err: unknown): void {
   if (err instanceof CancelledError) throw err;
-}
-
-function targetFromDecision(decision: RouteDecision): RouteTarget | null {
-  if (!decision.allow) return null;
-  if (decision.target) return decision.target;
-  const adapter = decision.recommendedAdapter ?? decision.adapter;
-  return adapter && adapter !== "auto" ? { adapter } : null;
 }
 
 /** The executor-facing input: the service-only fields stripped. */

@@ -181,6 +181,8 @@ export async function runGate(
     /** Never spawn live quota probes — use in-memory cache + disk cooldowns/ledger only (0ms, for dispatch). */
     cachedOnly?: boolean;
     warmDaemon?: boolean;
+    /** Pool keys, including bare ambient pools that share an adapter with named accounts. */
+    excludePools?: readonly string[];
     daemonClient?: QuotaReader;
     filterAdapter?: (adapter: Adapter) => boolean;
     /** Record the selected route in route-history.jsonl. Only programmatic callers set this; the MCP tool never does. */
@@ -215,8 +217,10 @@ export async function runGate(
   // Phase 1: run live (or cached-only) limits probes in parallel.
   const accounts = loadAccounts(rt.accountsConfigPath);
   const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
+  const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
+    .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));
   const probed = await Promise.all(
-    discoveredNames.flatMap(name => routingAccounts(accounts, name)).map(async (pool) => {
+    pools.map(async (pool) => {
       const adapterName = pool.adapter;
       const adapter = byName.get(adapterName)!;
       const bin = adapter.binary ?? adapter.name;
