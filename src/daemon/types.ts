@@ -183,6 +183,7 @@ export interface RouteTarget {
 
 /** Router verdict. `allow: false` means no healthy target; `reason` says why. */
 export interface RouteDecision {
+  tier?: import("../lib/credit-policy.ts").BillingTier;
   allow: boolean;
   profile: string;
   /** The adapter that was gated (preferred or first candidate). */
@@ -342,6 +343,8 @@ interface StepBase {
 }
 
 export interface DispatchStepSpec extends StepBase {
+  idempotencyKey?: string;
+  allowMetered?: boolean;
   maxCostUsd?: number;
   type: "dispatch";
   prompt: string;
@@ -381,7 +384,7 @@ export interface DecideStepSpec extends StepBase {
   /** Unique step key (used for `ctx.run` memoization and `{{steps.<key>.summary}}`). */
   key: string;
   questions: DecisionQuestion[];
-  /** Items to evaluate; text parts support `{{steps.<k>.summary}}` and `{{signals.<name>}}` interpolation. */
+  /** Text supports summaries and signals. Local media paths accept whole `{{steps.<k>.artifacts[0]}}` references. */
   items: DecisionItem[];
   provider?: string;
   model?: string;

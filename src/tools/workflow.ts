@@ -22,7 +22,8 @@ export const description =
   "Durable multi-step workflow on the sdd daemon (requires `sdd daemon start`). action=start submits ordered steps " +
   "(dispatch | session_turn | sleep | wait_signal | decide) under runId (generated if omitted) and returns immediately; " +
   "prompts may reference {{steps.<key>.summary}} and {{signals.<name>}}. action=status reports progress and step " +
-  "outputs. action=signal resolves a wait_signal step with signalName + payload.";
+  "outputs. Use {{steps.<key>.artifacts[0]}} as a complete local media path under cwd. " +
+  "Metered dispatch requires allowMetered=true. action=signal resolves a wait_signal step with signalName + payload.";
 
 const effort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const onQuota = z.enum(["fail", "wait", "fallback"]);
@@ -35,6 +36,9 @@ const dispatchStep = z.object({
   ...stepBase,
   kind: z.literal("dispatch"),
   params: dispatchParams,
+  maxCostUsd: z.number().positive().optional(),
+  idempotencyKey: z.string().regex(/\S/).optional(),
+  allowMetered: z.boolean().optional(),
   prompt: z.string(),
   adapter: z.string().min(1).optional(),
   profile: z.string().min(1).optional(),

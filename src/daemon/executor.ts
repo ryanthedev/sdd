@@ -280,6 +280,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         ...(req.refresh !== undefined ? { refresh: req.refresh } : {}),
       });
       const out: RouteDecision = {
+        tier: decision.tier,
         allow: decision.allow,
         profile: decision.profile ?? req.profile ?? "default",
         adapter: decision.adapter,

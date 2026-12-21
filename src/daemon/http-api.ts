@@ -344,6 +344,7 @@ export const workflowStartRequestSchema = z
     onQuota: quotaPolicySchema.optional(),
   })
   .strict();
+export type WorkflowDispatchStepRequest = Extract<z.output<typeof strictStepSchema>, { kind: "dispatch" }>;
 export type WorkflowStartRequest = z.output<typeof workflowStartRequestSchema>;
 
 export const workflowSignalRequestSchema = z

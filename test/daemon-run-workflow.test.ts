@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   createEndpointHandler,
@@ -261,8 +264,8 @@ function createMockExecutor(hooks: MockExecutorHooks = {}): {
       return {
         allow: true,
         profile: req.profile ?? "default",
-        adapter: "claude",
-        target: { adapter: "claude" },
+        adapter: req.adapter ?? "claude",
+        target: { adapter: req.adapter ?? "claude" },
         reason: "healthy",
         headroomPct: 90,
       };
@@ -742,4 +745,130 @@ describe("RunWorkflow failure propagation and continueOnError", () => {
     expect(res.outputs.turn?.status).toBe("failed");
     expect(res.error).toBe("spawn_error: session crashed");
   });
+});
+
+test("workflow gates named and auto adapters and scopes caller keys to the run and attempt", async () => {
+  for (const adapter of ["auto", "paid"]) {
+    for (const allowMetered of [false, true]) {
+      const { exec, dispatches, routes } = createMockExecutor({
+        async route(req) {
+          return { adapter: "paid", profile: "image", allow: req.allowMetered === true, reason: "metered", headroomPct: null };
+        },
+      });
+      const harness = new FakeWorkflowHarness();
+      const result = await createRunWorkflowHandlers(exec).run(harness.createContext(), {
+        steps: [{ kind: "dispatch", key: "draw", adapter, prompt: "draw", allowMetered, maxCostUsd: 2, idempotencyKey: "a:b" }],
+      });
+      expect(routes[0]?.allowMetered).toBe(allowMetered);
+      expect(result.status).toBe(allowMetered ? "done" : "failed");
+      expect(dispatches).toHaveLength(allowMetered ? 1 : 0);
+      if (allowMetered) expect(dispatches[0]).toMatchObject({
+        maxCostUsd: 2, idempotencyKey: JSON.stringify(["RunWorkflow", harness.key, "draw", 0, "a:b"]),
+      });
+    }
+  }
+});
+
+test("paid timeout never submits fallback with a fresh key", async () => {
+  const { exec, dispatches } = createMockExecutor({
+    async executeHarness() { return makeOutput({ status: "failed", errorCode: "timeout", summary: "submission uncertain" }); },
+  });
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    steps: [{ kind: "dispatch", key: "draw", prompt: "draw", allowMetered: true, onQuota: "fallback", fallback: ["other"] }],
+  });
+  expect(result.status).toBe("failed");
+  expect(dispatches).toHaveLength(1);
+});
+
+test("live dispatch rejects unresolved text and nested renderer templates", async () => {
+  for (const fields of [{ prompt: "{{steps.missing.summary}}" }, { params: { renderer: ["{{steps.first.summary}}"] } }, { images: ["{{steps.first.summary}}"] }]) {
+    const { exec, dispatches } = createMockExecutor();
+    const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+      steps: [{ kind: "dispatch", key: "first", prompt: "make" }, { kind: "dispatch", key: "second", prompt: "use", ...fields }],
+    });
+    expect(result.status).toBe("failed");
+    expect(dispatches).toHaveLength(1);
+  }
+});
+
+test("live dispatch and decide consume the verified image instead of prose", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "workflow-image-")));
+  try {
+    const path = join(cwd, "image.png");
+    writeFileSync(path, "image");
+    const { exec, dispatches } = createMockExecutor({
+      async executeHarness() { return makeOutput({ artifacts: [path], summary: "/etc/hosts" }); },
+    });
+    const ref = "{{steps.make.artifacts[0]}}";
+    let seen: unknown;
+    exec.evaluateDecision = async (request) => {
+      seen = request.items;
+      return { ok: false, code: "no_provider", error: "offline", skipped: [] };
+    };
+    await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+      cwd, steps: [
+        { kind: "dispatch", key: "make", prompt: "make" },
+        { kind: "dispatch", key: "use", prompt: "use", images: [ref] },
+        { kind: "decide", key: "judge", questions: [{ id: "q", type: "boolean", instructions: "good?" }],
+          items: [{ id: "one", parts: [{ type: "image", source: { kind: "path", path: ref } }] }] },
+      ],
+    });
+    expect(dispatches[1]?.images).toEqual([path]);
+    expect(seen).toMatchObject([{ id: "one", parts: [{ type: "image", source: { kind: "path", path } }] }]);
+  } finally {
+    rmSync(cwd, { recursive: true });
+  }
+});
+
+test("a quota failure with recorded calls never starts another paid attempt", async () => {
+  const { exec, dispatches } = createMockExecutor({
+    async executeHarness() {
+      return makeOutput({
+        status: "failed", errorCode: "rate_limit",
+        usage: { model: null, calls: 1, items: null, ok: null, failed: null, inputTokens: null,
+          outputTokens: null, costUsd: null, costIsEstimate: true, unknownCalls: 1 },
+      });
+    },
+  });
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    steps: [{ kind: "dispatch", key: "draw", prompt: "draw", allowMetered: true, onQuota: "fallback", fallback: ["other"] }],
+  });
+  expect(result.status).toBe("failed");
+  expect(dispatches).toHaveLength(1);
+});
+
+test("an explicit fallback cannot bypass metered authorization even if the preferred adapter is healthy", async () => {
+  for (const allowMetered of [false, true]) {
+    const { exec, dispatches, routes } = createMockExecutor({
+      async route(req) {
+        return { adapter: req.adapter ?? "free", allow: true, tier: req.adapter === "paid" ? "metered" : "prepaid",
+          reason: "healthy", profile: "default", headroomPct: 90 };
+      },
+      async executeHarness(input) {
+        return input.adapter === "free" ? makeOutput({ status: "failed", errorCode: "quota" }) : makeOutput();
+      },
+    });
+    const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+      steps: [{ kind: "dispatch", key: "draw", prompt: "draw", allowMetered, onQuota: "fallback", fallback: ["paid"] }],
+    });
+    expect(routes[1]).toMatchObject({ adapter: "paid", allowMetered });
+    expect(dispatches).toHaveLength(allowMetered ? 2 : 1);
+    expect(result.status).toBe(allowMetered ? "done" : "failed");
+  }
+});
+
+test("metered quota without usage evidence stops before fallback routing", async () => {
+  const { exec, dispatches, routes } = createMockExecutor({
+    async route(req) {
+      return { allow: true, adapter: req.exclude ? "other" : "paid", tier: "metered",
+        reason: "healthy", profile: "default", headroomPct: null };
+    },
+    async executeHarness() { return makeOutput({ status: "failed", errorCode: "quota" }); },
+  });
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    steps: [{ kind: "dispatch", key: "draw", prompt: "draw", allowMetered: true, onQuota: "fallback" }],
+  });
+  expect(result.status).toBe("failed");
+  expect(dispatches).toHaveLength(1);
+  expect(routes).toHaveLength(1);
 });

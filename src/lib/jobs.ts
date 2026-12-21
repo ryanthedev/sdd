@@ -1208,7 +1208,7 @@ function extractAndValidateJson(
 }
 
 /** Hash in bounded chunks, checking the opened file rather than following a swapped symlink. */
-function artifactDigest(path: string): string {
+export function artifactDigest(path: string): string {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd);
