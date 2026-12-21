@@ -1050,6 +1050,31 @@ describe("capacity-aware routing regressions", () => {
     expect(pinned.adapter).toBe("codex");
   });
 
+  test("a partial Claude snapshot (no weekly window) still STOPs on weekly-fable and an exhausted 5h session", () => {
+    const fableOnly = snap("claude", [{ name: "weekly-fable", usedPercent: 99, windowMinutes: 10080, resetsAt: nowSec + 86400 }]);
+    const fable = evaluateCandidate({ adapter: "claude", binaryPresent: true, snapshot: fableOnly }, [], DEFAULT_ROUTER_CONFIG, nowMs, { model: "fable" });
+    expect(fable).toMatchObject({ status: "STOP", healthy: false });
+    expect(fable.reason).toContain("fable weekly 99%");
+    expect(fable.limitsUnavailable).toBeUndefined();
+    // Non-fable work on the same partial snapshot is not judged by weekly-fable.
+    const sonnet = evaluateCandidate({ adapter: "claude", binaryPresent: true, snapshot: fableOnly }, [], DEFAULT_ROUTER_CONFIG, nowMs, { model: "sonnet" });
+    expect(sonnet).toMatchObject({ status: "RUN", limitsUnavailable: true });
+    const session = evaluateCandidate({ adapter: "claude", binaryPresent: true,
+      snapshot: { ...snap("claude", [{ name: "5h", usedPercent: 100, windowMinutes: 300, resetsAt: null }]), limitReached: "5h" } },
+      [], DEFAULT_ROUTER_CONFIG, nowMs);
+    expect(session.status).toBe("STOP");
+    expect(session.reason).toContain("limit reached (5h)");
+  });
+
+  test("reservePct compares UNROUNDED headroom: 60.4% used leaves 39.6% <= a 39.7% reserve", () => {
+    const obs = (reservePct: number) => ({ adapter: "claude", binaryPresent: true, reservePct,
+      snapshot: snap("claude", [{ name: "weekly", usedPercent: 60.4, windowMinutes: 10080, resetsAt: nowSec + 86400 }]) });
+    const tight = evaluateCandidate(obs(39.7), [], DEFAULT_ROUTER_CONFIG, nowMs);
+    expect(tight).toMatchObject({ status: "TIGHT", tight: true, healthy: true, headroomPct: 40 }); // rounded 40 > 39.7, raw 39.6 <= 39.7
+    expect(tight.reason).toContain("reserve 39.7% protected");
+    expect(evaluateCandidate(obs(39.5), [], DEFAULT_ROUTER_CONFIG, nowMs)).toMatchObject({ status: "RUN", tight: false });
+  });
+
   test("router.json accountRouting is parsed; invalid values are rejected, never coerced", () => {
     expect(DEFAULT_ROUTER_CONFIG.accountRouting).toEqual({ strategy: "capacity", preferred: "active", expiringHorizonHours: 24, profiles: {} });
     expect(mergeRouterConfig({ accountRouting: { strategy: "expire-first", preferred: "best", profiles: { review: "balance" } } }).accountRouting)

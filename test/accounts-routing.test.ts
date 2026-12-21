@@ -341,6 +341,28 @@ test("fallback dispatches the exact healthy target: fable STOPped, sonnet runs, 
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+test("fallback takes the target pinned to the winning account, never a same-key sibling's effort", async () => {
+  const pinned = [
+    { adapter: "codex" },
+    { adapter: "claude", model: "sonnet", account: "omniping", effort: "low" },
+    { adapter: "claude", model: "sonnet", account: "rtd", effort: "high" },
+  ];
+  const unpinned = [
+    { adapter: "codex" },
+    { adapter: "claude", model: "sonnet", account: "omniping", effort: "low" },
+    { adapter: "claude", model: "sonnet", effort: "high" },
+  ];
+  for (const targets of [pinned, unpinned]) {
+    const f = await dispatchFixture({ disabled: ["codex"], profiles: { work: { targets } } });
+    try {
+      // Max (rtd) outranks Pro (omniping) on capacity; it must run with ITS target's effort.
+      const r = await createDispatchTool(f.rt).handler({ adapter: "codex", fallback: ["claude"], profile: "work", prompt: "p", cwd: f.dir });
+      expect(r.isError).toBeUndefined();
+      expect(f.calls[0]).toMatchObject({ adapter: "claude", opts: { account: "rtd", model: "sonnet", effort: "high" } });
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  }
+});
+
 test("fallback without a profile honors a customized default profile's healthy target", async () => {
   const f = await dispatchFixture({ disabled: ["codex"], profiles: { default: { targets: fableThenSonnet } } });
   try {

@@ -458,15 +458,27 @@ export function createDispatchTool(
               // Cheapest tier first; within it, the first target in profile order
               // with a healthy account: a STOPped model (e.g. fable) never
               // launches when a sibling (sonnet) is healthy.
+              // Several targets may share one key (same adapter+model, different
+              // pinned accounts / efforts): the winning account takes the target
+              // pinned to IT, else the unpinned one — never another account's.
               let hit: { target: ProfileTarget; account: string | undefined } | undefined;
+              const fallbackTargets = gateTargetsFor(candidateName);
               const tiers = [...new Set(healthy.map(c => c.tier))];
+              const keys = [...new Set(fallbackTargets.map(t => targetKey(t)))];
               for (const tier of tiers) {
-                for (const t of gateTargetsFor(candidateName)) {
-                  const top = ranked.find(r => r.group === `${targetKey(t)}\u0000${tier}`);
-                  if (top) {
-                    hit = { target: t, account: top.candidate.account };
-                    break;
+                for (const key of keys) {
+                  for (const r of ranked) {
+                    if (r.group !== `${key}\u0000${tier}`) continue;
+                    const account = r.candidate.account;
+                    const sameKey = fallbackTargets.filter(t => targetKey(t) === key);
+                    const t = sameKey.find(t => t.account !== undefined && t.account === account)
+                      ?? sameKey.find(t => t.account === undefined);
+                    if (t) {
+                      hit = { target: t, account };
+                      break;
+                    }
                   }
+                  if (hit) break;
                 }
                 if (hit) break;
               }

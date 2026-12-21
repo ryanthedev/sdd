@@ -873,10 +873,18 @@ function attachQuota(
     }
   }
   const reserve = obs.reservePct;
-  if (reserve !== undefined && reserve > 0 && result.healthy && result.headroomPct !== null && result.headroomPct <= reserve) {
-    result.tight = true;
-    if (result.status === "RUN") result.status = "TIGHT";
-    result.reason = `${result.reason}; reserve ${reserve}% protected (headroom ${result.headroomPct}%)`;
+  if (reserve !== undefined && reserve > 0 && result.healthy && result.headroomPct !== null) {
+    // Compare the UNROUNDED headroom of the judged windows: a rounded integer
+    // would let 30.6% remaining slip past a 30.7% reserve.
+    const judged = snap && !obs.limitsError ? judgedWindows(obs.adapter, snap, config, model) : [];
+    const exact = judged.length > 0
+      ? Math.min(...judged.map((j) => Math.max(0, 100 - j.window.usedPercent)))
+      : result.headroomPct;
+    if (exact <= reserve) {
+      result.tight = true;
+      if (result.status === "RUN") result.status = "TIGHT";
+      result.reason = `${result.reason}; reserve ${reserve}% protected (headroom ${result.headroomPct}%)`;
+    }
   }
 }
 
@@ -953,7 +961,42 @@ function evaluateHealth(
       };
     }
     const weekly = snap.windows.find((w) => w.name === "weekly");
+    const nowSec = Math.max(Math.floor(nowMs / 1000), Math.floor(snap.fetchedAt / 1000));
+    const liveSample = snapshotToSample(snap, obs.poolKey);
+    const combinedSamples = liveSample ? [...samples, liveSample] : samples;
     if (!weekly) {
+      // A partial snapshot (no general weekly window) still carries hard
+      // limits: an exhausted 5h session and, for Fable work, the model-specific
+      // weekly-fable window. Only when none of them stops is it "limits unavailable".
+      const c = config.pacing.claude;
+      const partialStops: string[] = [];
+      const session = snap.windows.find((w) => w.name === "5h");
+      if (snap.limitReached) partialStops.push(`limit reached (${snap.limitReached})`);
+      else if (session && session.usedPercent >= 100) partialStops.push(`5h ${session.usedPercent}% exhausted`);
+      const fableWin = wantsFableModel(opts.model) ? snap.windows.find((w) => w.name === "weekly-fable") : undefined;
+      let fableHeadroom: number | null = null;
+      if (fableWin) {
+        fableHeadroom = Math.max(0, Math.round(100 - fableWin.usedPercent));
+        if (fableWin.usedPercent >= c.fableHardStop) {
+          partialStops.push(`fable weekly ${fableWin.usedPercent}% >= hard stop ${c.fableHardStop}%`);
+        }
+        const fableUsed24h = usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly-fable", nowSec, config.pacing.windowSeconds);
+        if (fableUsed24h > c.fableDailyBurst) {
+          partialStops.push(`fable 24h rise ${fableUsed24h}% > daily burst ${c.fableDailyBurst}%`);
+        }
+      }
+      if (partialStops.length > 0) {
+        return {
+          adapter: "claude",
+          tier,
+          healthy: false,
+          tight: true,
+          status: "STOP",
+          headroomPct: fableHeadroom ?? 0,
+          used24hPct: null,
+          reason: `claude halted: ${partialStops.join("; ")}`,
+        };
+      }
       return {
         adapter: "claude",
         tier,
@@ -966,9 +1009,6 @@ function evaluateHealth(
         reason: "limits unavailable (no weekly window parsed)",
       };
     }
-    const nowSec = Math.max(Math.floor(nowMs / 1000), Math.floor(snap.fetchedAt / 1000));
-    const liveSample = snapshotToSample(snap, obs.poolKey);
-    const combinedSamples = liveSample ? [...samples, liveSample] : samples;
     const used24h = usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly", nowSec, config.pacing.windowSeconds);
     const c = config.pacing.claude;
     const sh = config.pacing.shift;
