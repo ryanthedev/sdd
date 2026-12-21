@@ -58,6 +58,7 @@ export interface DaemonExecutor {
    */
   probeLimits(adapter: string, opts?: { refresh?: boolean }): Promise<QuotaPoolState>;
   /** Run one harness invocation to a terminal state and return its outcome. */
+  estimateHarnessCost?(input: HarnessDispatchInput): number | undefined;
   executeHarness(input: HarnessDispatchInput): Promise<HarnessDispatchOutput>;
   /** Pick a healthy target (read-only: never commits route history). */
   route(req: RouteRequest): Promise<RouteDecision>;
@@ -173,6 +174,17 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       appendQuotaSample(lim.snapshot, rt.quotaSamplesPath);
       return snapshotToPoolState(lim.snapshot, cooldown ? { untilMs: cooldown.untilMs, reason: cooldown.reason } : undefined, probedAtMs);
+    },
+
+    estimateHarnessCost(input) {
+      const unit = resolveWorkUnit(requireAdapter(input.adapter), input.kind);
+      if ("error" in unit) throw new DaemonExecutorError("unknown_kind", unit.error);
+      try {
+        const { prompt, adapter, kind, ...opts } = input;
+        return unit.estimateCost?.(prompt, opts).costUsd;
+      } catch (error) {
+        throw new DaemonExecutorError("budget_refused", `Cost estimate unavailable: ${String(error)}`);
+      }
     },
 
     async executeHarness(input) {

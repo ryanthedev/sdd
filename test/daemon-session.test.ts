@@ -165,3 +165,15 @@ test("a missing vendor id cannot silently start a fresh conversation", async () 
   await expect(handlers.turn(ctx, { prompt: "second" })).rejects.toBeInstanceOf(TerminalError);
   expect(calls).toHaveLength(1);
 });
+
+test("session handoff refuses a second unknown charge and returns prior spend", async () => {
+  const { handlers, ctx, calls } = fixture({ ...quota, usage: {
+    calls: 1, model: null, items: null, failed: null, ok: null, inputTokens: null,
+    outputTokens: null, costUsd: null, costIsEstimate: true,
+  } });
+  const result = await handlers.turn(ctx, { ...first, onQuota: "fallback", workflowBudget: { remainingUsd: 0.4 } });
+  expect(calls).toHaveLength(1);
+  expect(result.costUsd).toBe(0.25);
+  expect(result.turn.status).toBe("failed");
+  expect(result.turn.summary).toContain("maxTotalCostUsd");
+});

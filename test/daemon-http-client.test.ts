@@ -42,7 +42,7 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
   await client.sessionTurn(id, prompt);
   await client.sessionStatus(id);
   await client.sessionClose(id);
-  await client.workflowStart(id, { steps: [{ kind: "sleep", key: "s", ms: 2 }] });
+  await client.workflowStart(id, { steps: [{ kind: "sleep", key: "s", ms: 2 }], maxTotalCostUsd: 1.25 });
   await client.workflowStatus(id);
   await client.workflowSignal(id, "go", false);
   expect(signals.size).toBe(19);
@@ -53,7 +53,7 @@ test("all routes, encoded IDs, JSON bodies and independent deadlines", async () 
     ["POST", "jobs/" + key + "/wait", { timeoutMs: 200 }], ["POST", "jobs/" + key + "/cancel", {}],
     ["POST", "ensemble", prompt], ["POST", "sessions/" + key + "/turn", prompt],
     ["GET", "sessions/" + key], ["DELETE", "sessions/" + key],
-    ["POST", "workflows/" + key + "/start", { steps: [{ kind: "sleep", key: "s", ms: 2 }] }],
+    ["POST", "workflows/" + key + "/start", { steps: [{ kind: "sleep", key: "s", ms: 2 }], maxTotalCostUsd: 1.25 }],
     ["GET", "workflows/" + key], ["POST", "workflows/" + key + "/signal", { name: "go", payload: false }],
   ]);
 });

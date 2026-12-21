@@ -1611,3 +1611,17 @@ describe("RunWorkflow decide step media path barricade, cwd validation, and retr
     }
   });
 });
+
+test("decision admission uses remaining workflow dollars and settles response usage once", async () => {
+  const { exec, decisionCalls } = makeFakeExecutor();
+  const step: DecideWorkflowStep = {
+    key: "first", kind: "decide", questions: SAMPLE_QUESTIONS, maxCostUsd: 0.5,
+    items: [{ id: "one", parts: [{ type: "text", text: "sample" }] }],
+  };
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    cwd: "/tmp", maxTotalCostUsd: 0.5, steps: [step, { ...step, key: "second" }],
+  });
+  expect(result.totalCostUsd).toBe(0.0002);
+  expect(result.error).toContain("maxTotalCostUsd");
+  expect(decisionCalls).toHaveLength(1);
+});

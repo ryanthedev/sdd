@@ -141,6 +141,7 @@ export const inputShape = {
     .max(256)
     .optional()
     .describe("Run id. Optional for start (a uuid is generated and returned); required for status/signal."),
+      maxTotalCostUsd: z.number().positive().optional().describe("Cumulative workflow budget in USD."),
   steps: z.array(stepSchema).min(1).optional().describe("action=start: ordered workflow steps."),
   cwd: z.string().optional().describe("action=start: default working directory for steps that set none."),
   onQuota: onQuota.optional().describe("action=start: default quota policy for steps that set none."),
@@ -167,6 +168,7 @@ async function durable(port: DaemonWorkflowPort, runId: string, args: Input): Pr
       const input: RunWorkflowInput = {
         steps: args.steps,
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+        ...(args.maxTotalCostUsd !== undefined ? { maxTotalCostUsd: args.maxTotalCostUsd } : {}),
         ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
       };
       const { invocationId } = await port.workflowSubmit(input);

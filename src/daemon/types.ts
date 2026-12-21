@@ -264,6 +264,8 @@ export interface ForkSeed {
 
 /** Request for the next turn of a session. */
 export interface SessionTurnRequest {
+  /** Internal workflow caller needs settlement even without a cap. */
+  workflowBudget?: { remainingUsd?: number };
   /** Takes precedence over quotaPolicy when both are supplied. */
   onQuota?: QuotaPolicy;
   allowHandoff?: boolean;
@@ -284,6 +286,8 @@ export interface SessionTurnRequest {
 
 /** Outcome of one session turn. */
 export interface SessionTurnResult {
+  /** Settled across all attempts, including handoffs. */
+  costUsd?: number;
   sessionId: string;
   turn: SessionTurn;
   /** True when this turn moved to a different harness and got a handoff transcript. */
@@ -414,6 +418,7 @@ export type WorkflowStepType =
     : never;
 
 export interface RunWorkflowInput {
+  maxTotalCostUsd?: number;
   steps: WorkflowStepSpec[];
   cwd?: string;
   /** Default quota policy for steps that don't set one. */
@@ -433,6 +438,7 @@ export type RunWorkflowState =
   | "cancelled";
 
 export interface RunWorkflowStatus {
+  totalCostUsd: number;
   workflowId: string;
   state: RunWorkflowState;
   /** 0-based index of the step in progress (== totalSteps once finished). */

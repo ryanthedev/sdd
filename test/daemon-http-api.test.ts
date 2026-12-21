@@ -213,6 +213,7 @@ interface DaemonCalls {
 const RUN_STATUS: RunWorkflowStatus = {
   status: "waiting_signal",
   currentStep: "approve",
+  totalCostUsd: 0,
   completedSteps: ["build"],
   waitingFor: "signal:approve",
   outputs: {},
@@ -778,10 +779,10 @@ describe("sessions and workflows", () => {
     expect(closed.body).toEqual({ ok: true, sessionId: "s1", closed: true });
     expect(calls.closes).toEqual(["s1"]);
 
-    const started = await call(h, post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail" }));
+    const started = await call(h, post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail", maxTotalCostUsd: 1.25 }));
     expect(started.status).toBe(202);
     expect(started.body).toEqual({ ok: true, runId: "r1", invocationId: "inv_1" });
-    expect(calls.submits).toEqual([{ runId: "r1", input: { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail" } }]);
+    expect(calls.submits).toEqual([{ runId: "r1", input: { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail", maxTotalCostUsd: 1.25 } }]);
 
     const status = await call(h, get("/v1/workflows/r1"));
     expect(status.status).toBe(200);

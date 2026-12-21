@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, constants, copyFileSync, mkdirSync, realpathSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
+import { settledCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
 import { artifactDigest } from "../lib/jobs.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 import { dispatchMedia, type DispatchMedia } from "../lib/modalities.ts";
@@ -173,6 +174,7 @@ export type RunWorkflowStep =
   | DecideWorkflowStep;
 
 export interface RunWorkflowInput {
+  maxTotalCostUsd?: number;
   steps: RunWorkflowStep[];
   /** Default working directory for steps that do not specify one. */
   cwd?: string;
@@ -207,6 +209,7 @@ export interface RunWorkflowStepOutput {
 }
 
 export interface RunWorkflowStatus {
+  totalCostUsd: number;
   status: RunWorkflowPhase;
   currentStep: string | null;
   completedSteps: string[];
@@ -214,6 +217,8 @@ export interface RunWorkflowStatus {
   outputs: Record<string, RunWorkflowStepOutput>;
   error: string | null;
 }
+
+type StoredStatus = Omit<RunWorkflowStatus, "totalCostUsd"> & { totalCostUsd?: number };
 
 export type RunWorkflowStore = {
   [RUN_WORKFLOW_STATUS_KEY]: RunWorkflowStatus;
@@ -230,7 +235,7 @@ export interface RunWorkflowOptions {
 
 export interface RunWorkflowSharedCtx {
   readonly key: string;
-  get(name: typeof RUN_WORKFLOW_STATUS_KEY): Promise<RunWorkflowStatus | null>;
+  get(name: typeof RUN_WORKFLOW_STATUS_KEY): Promise<StoredStatus | null>;
   promise<T>(name: string): DurablePromise<T>;
 }
 
@@ -444,6 +449,7 @@ function canRetryQuota(output: WorkflowDispatchResult): boolean {
 
 function initialStatus(): RunWorkflowStatus {
   return {
+    totalCostUsd: 0,
     status: "pending",
     currentStep: null,
     completedSteps: [],
@@ -453,8 +459,9 @@ function initialStatus(): RunWorkflowStatus {
   };
 }
 
-function snapshotStatus(state: RunWorkflowStatus): RunWorkflowStatus {
+function snapshotStatus(state: StoredStatus): RunWorkflowStatus {
   return {
+    totalCostUsd: state.totalCostUsd ?? 0,
     status: state.status,
     currentStep: state.currentStep,
     completedSteps: [...state.completedSteps],
@@ -681,6 +688,9 @@ function validateInput(input: RunWorkflowInput): void {
   if (!input || !Array.isArray(input.steps) || input.steps.length === 0) {
     throw new TerminalError("RunWorkflow: steps must be a non-empty array", { errorCode: 400 });
   }
+  if (input.maxTotalCostUsd !== undefined && (!Number.isFinite(input.maxTotalCostUsd) || input.maxTotalCostUsd <= 0)) {
+    throw new TerminalError("RunWorkflow: maxTotalCostUsd must be positive and finite", { errorCode: 400 });
+  }
   if (input.cwd !== undefined && !isNonEmptyString(input.cwd)) {
     throw new TerminalError("RunWorkflow: cwd must be a non-empty string", { errorCode: 400 });
   }
@@ -835,6 +845,15 @@ function targetFromDecision(decision: RouteDecision, allowMetered = false): Rout
 
 // ── Step executors ──────────────────────────────────────────────────────────
 
+function remainingUsd(input: RunWorkflowInput, state: RunWorkflowStatus): number | undefined {
+  return input.maxTotalCostUsd === undefined ? undefined : input.maxTotalCostUsd - state.totalCostUsd;
+}
+
+function checkBudget(remaining: number | undefined, estimate?: number): void {
+  const error = workflowBudgetError(remaining, estimate);
+  if (error) throw new TerminalError(error, { errorCode: 402 });
+}
+
 async function executeHarnessMemoized(
   ctx: RunWorkflowCtx,
   exec: DaemonExecutor,
@@ -844,6 +863,8 @@ async function executeHarnessMemoized(
   autoRoute: RouteDecision | undefined,
   attempt: number,
   dispatchInput: HarnessDispatchInput,
+  workflow: RunWorkflowInput,
+  state: RunWorkflowStatus,
 ): Promise<WorkflowDispatchResult> {
   // Journal the gate separately. A crash after submission must replay the
   // same attempt, even if the adapter has since entered cooldown.
@@ -864,7 +885,7 @@ async function executeHarnessMemoized(
       throw err;
     }
   });
-  return ctx.run(runName, async () => {
+  const result = await ctx.run(runName, async () => {
     try {
       // Encode the tuple so separators in user-supplied keys cannot collide.
       const tuple = ["RunWorkflow", ctx.key, step.key, attempt];
@@ -881,6 +902,15 @@ async function executeHarnessMemoized(
           const paths = input[field];
           if (paths) input[field] = paths.map((path) => resolveArtifactPath(path, input.cwd, steps, snapshots));
         }
+        const remaining = remainingUsd(workflow, state);
+        if (remaining !== undefined) {
+          const estimate = input.maxCostUsd ?? exec.estimateHarnessCost?.(input);
+          if (estimate !== undefined || requiresMeteredConsent(decision.tier)) {
+            checkBudget(remaining, estimate);
+            // Keep the store's independent global admission check bounded too.
+            input.maxCostUsd ??= remaining;
+          }
+        }
         const output = await exec.executeHarness(input);
         return { ...output, billingTier: decision.tier ?? "metered" };
       } finally {
@@ -893,6 +923,11 @@ async function executeHarnessMemoized(
       throw err;
     }
   });
+  // Replay reconstructs the running sum from each memoized attempt exactly once.
+  if (result.status !== "unavailable" && !result.cacheHit && (result.usage || requiresMeteredConsent(result.billingTier))) {
+    state.totalCostUsd += settledCostUsd(result.usage);
+  }
+  return result;
 }
 
 async function executeDispatchStep(
@@ -958,7 +993,7 @@ async function executeDispatchStep(
   // pass its own authorization and health check.
   let routedProfile = autoRoute?.profile;
   let dispatchInput = buildDispatchInput(step, prompt, currentTarget, input.cwd, "primary");
-  let output = await executeHarnessMemoized(ctx, exec, step.key, step, artifacts, autoRoute, 0, dispatchInput);
+  let output = await executeHarnessMemoized(ctx, exec, step.key, step, artifacts, autoRoute, 0, dispatchInput, input, state);
 
   if (canRetryQuota(output)) {
     if (onQuota === "wait") {
@@ -987,7 +1022,7 @@ async function executeDispatchStep(
 
         attempt += 1;
         output = await executeHarnessMemoized(
-          ctx, exec, `${step.key}:attempt:${attempt}`, step, artifacts, autoRoute, attempt, dispatchInput,
+          ctx, exec, `${step.key}:attempt:${attempt}`, step, artifacts, autoRoute, attempt, dispatchInput, input, state,
         );
       }
     } else if (onQuota === "fallback") {
@@ -1032,7 +1067,7 @@ async function executeDispatchStep(
         currentTarget = nextTarget;
         dispatchInput = buildDispatchInput(step, prompt, nextTarget, input.cwd, "fallback");
         output = await executeHarnessMemoized(
-          ctx, exec, `${step.key}:fallback:${nextTarget.adapter}`, step, artifacts, autoRoute, attempt + 1, dispatchInput,
+          ctx, exec, `${step.key}:fallback:${nextTarget.adapter}`, step, artifacts, autoRoute, attempt + 1, dispatchInput, input, state,
         );
         attempt += 1;
       }
@@ -1071,10 +1106,14 @@ async function executeSessionTurnStep(
   step: SessionTurnWorkflowStep,
   prompt: string,
   input: RunWorkflowInput,
+  state: RunWorkflowStatus,
 ): Promise<RunWorkflowStepOutput> {
+  const workflowRemainingUsd = remainingUsd(input, state);
+  checkBudget(workflowRemainingUsd);
   const cwd = step.cwd ?? input.cwd;
   const quotaPolicy = step.onQuota ?? input.onQuota;
   const req: SessionTurnRequest = {
+    workflowBudget: { remainingUsd: workflowRemainingUsd },
     prompt,
     ...(step.adapter !== undefined ? { adapter: step.adapter } : {}),
     ...(step.profile !== undefined ? { profile: step.profile } : {}),
@@ -1089,6 +1128,7 @@ async function executeSessionTurnStep(
   };
 
   const result = await ctx.objectClient(SESSION_OBJECT, step.sessionId).turn(req);
+  state.totalCostUsd += result.costUsd ?? settledCostUsd();
   if (result.turn.status === "done") {
     return {
       kind: "session_turn",
@@ -1167,6 +1207,7 @@ async function executeDecideStep(
   outputs: ArtifactSteps,
   templateCtx: TemplateContext,
   input: RunWorkflowInput,
+  state: RunWorkflowStatus,
 ): Promise<RunWorkflowStepOutput> {
   const evaluateDecision = exec.evaluateDecision;
   if (!evaluateDecision) {
@@ -1213,6 +1254,7 @@ async function executeDecideStep(
         }),
       }));
       const request = parseDecisionRequest({ ...rawReq, items }, { cwd: effectiveCwd });
+      checkBudget(remainingUsd(input, state), request.maxCostUsd);
       const evalOpts: EvaluateDecisionOptions = {
         cwd: effectiveCwd,
         ...(step.allowFallback !== undefined ? { fallback: step.allowFallback } : {}),
@@ -1256,6 +1298,7 @@ async function executeDecideStep(
   }
 
   const response = outcome.response;
+  state.totalCostUsd += settledCostUsd(response.usage);
   const summary = formatDecisionSummary(response);
   const { items: totalItems, ok: okCount, failed: failedCount, skipped: skippedCount, stopped } = response.summary;
   // Partial-failure policy: a decide step succeeds only when every item
@@ -1320,6 +1363,7 @@ export function createRunWorkflowHandlers(
       validateInput(input);
 
       const state: RunWorkflowStatus = {
+        totalCostUsd: 0,
         status: "running",
         currentStep: input.steps[0]?.key ?? null,
         completedSteps: [],
@@ -1360,7 +1404,7 @@ export function createRunWorkflowHandlers(
             case "session_turn": {
               const prompt = renderTemplate(step.prompt, templateCtx);
               rejectTemplates(step.cwd ?? input.cwd);
-              stepOutput = await executeSessionTurnStep(ctx, step, prompt, input);
+              stepOutput = await executeSessionTurnStep(ctx, step, prompt, input, state);
               break;
             }
             case "sleep": {
@@ -1372,7 +1416,7 @@ export function createRunWorkflowHandlers(
               break;
             }
             case "decide": {
-              stepOutput = await executeDecideStep(ctx, exec, step, artifacts, templateCtx, input);
+              stepOutput = await executeDecideStep(ctx, exec, step, artifacts, templateCtx, input, state);
               break;
             }
           }
@@ -1431,7 +1475,7 @@ export function createRunWorkflowHandlers(
 
     async status(ctx: RunWorkflowSharedCtx): Promise<RunWorkflowStatus> {
       const stored = await ctx.get(RUN_WORKFLOW_STATUS_KEY);
-      return stored ?? initialStatus();
+      return stored ? snapshotStatus(stored) : initialStatus();
     },
   };
 }

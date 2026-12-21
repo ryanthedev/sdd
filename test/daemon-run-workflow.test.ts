@@ -350,6 +350,7 @@ describe("RunWorkflow validation & initial status", () => {
     expect(st).toEqual({
       status: "pending",
       currentStep: null,
+      totalCostUsd: 0,
       completedSteps: [],
       waitingFor: null,
       outputs: {},
@@ -364,6 +365,9 @@ describe("RunWorkflow validation & initial status", () => {
 
     const badInputs: RunWorkflowInput[] = [
       { steps: [] },
+      ...[0, -1, NaN, Infinity].map((maxTotalCostUsd): RunWorkflowInput => ({
+        maxTotalCostUsd, steps: [{ key: "x", kind: "sleep", ms: 1 }],
+      })),
       { steps: [{ kind: "sleep", key: "   ", ms: 10 }] },
       {
         steps: [
@@ -1009,4 +1013,54 @@ test("a policy refusal cannot be bypassed with a named fallback", async () => {
   expect(result.status).toBe("failed");
   expect(routes).toHaveLength(1);
   expect(dispatches).toHaveLength(0);
+});
+
+test("workflow replays settled spend once and refuses unaffordable steps before submission", async () => {
+  const { exec, dispatches } = createMockExecutor({
+    async executeHarness() {
+      return makeOutput({ usage: { model: null, calls: 1, items: null, ok: null, failed: null,
+        inputTokens: null, outputTokens: null, costUsd: null, costIsEstimate: true } });
+    },
+  });
+  const harness = new FakeWorkflowHarness();
+  const wf = createRunWorkflowHandlers(exec);
+  const input: RunWorkflowInput = { maxTotalCostUsd: 0.4, steps: [
+    { kind: "dispatch", key: "first", prompt: "x", maxCostUsd: 0.4 },
+    { kind: "dispatch", key: "next", prompt: "y", maxCostUsd: 0.2, continueOnError: true },
+    { kind: "session_turn", key: "last", sessionId: "s", prompt: "z" },
+  ] };
+  for (let i = 0; i < 2; i++) {
+    const result = await wf.run(harness.createContext(), input);
+    expect(result.totalCostUsd).toBe(0.25);
+    expect(result.outputs.next?.error).toContain("maxTotalCostUsd");
+    expect(result.outputs.last?.error).toContain("maxTotalCostUsd");
+    expect((await wf.status(harness.createContext())).totalCostUsd).toBe(0.25);
+  }
+  expect(dispatches).toHaveLength(1);
+  expect(harness.sessionCalls).toHaveLength(0);
+});
+
+test("legacy workflow snapshots hydrate a zero total and preserve step history", async () => {
+  const ctx = new FakeWorkflowHarness().createContext();
+  const status = await createRunWorkflowHandlers(createMockExecutor().exec).status({
+    ...ctx, get: async () => ({
+      status: "done", currentStep: null, completedSteps: ["old"], waitingFor: null, outputs: {}, error: null,
+    }),
+  });
+  expect(status.totalCostUsd).toBe(0);
+  expect(status.completedSteps).toEqual(["old"]);
+});
+
+test("fallback uses the new adapter's estimate before dispatch", async () => {
+  const { exec, dispatches } = createMockExecutor({
+    async executeHarness() { return makeOutput({ status: "failed", errorCode: "quota" }); },
+  });
+  exec.estimateHarnessCost = input => input.adapter === "expensive" ? 0.6 : 0;
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    maxTotalCostUsd: 0.5,
+    steps: [{ kind: "dispatch", key: "draw", prompt: "draw", onQuota: "fallback", fallback: ["expensive"] }],
+  });
+  expect(result.error).toContain("maxTotalCostUsd");
+  expect(result.totalCostUsd).toBe(0);
+  expect(dispatches).toHaveLength(1);
 });

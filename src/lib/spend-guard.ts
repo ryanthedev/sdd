@@ -115,3 +115,18 @@ export function guardedStoreOptions(paths: Paths, options: JobStoreOptions = {})
     },
   };
 }
+
+// Workflow accounting only observes the journaled outcome. The job store and
+// decision engine own reservations and ledger writes.
+export function settledCostUsd(usage?: Pick<UsageRecord, "calls" | "costUsd">): number {
+  const cost = usage?.costUsd;
+  if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) return cost;
+  return (usage?.calls ?? 1) * UNKNOWN_COST_CHARGE_USD;
+}
+
+export function workflowBudgetError(remaining: number | undefined, estimate = UNKNOWN_COST_CHARGE_USD): string | undefined {
+  if (remaining === undefined) return;
+  if (!Number.isFinite(estimate) || estimate < 0 || !Number.isFinite(remaining) || remaining <= 0 || estimate > remaining) {
+    return `Workflow budget refused: maxTotalCostUsd has $${remaining} remaining, requires $${estimate}`;
+  }
+}

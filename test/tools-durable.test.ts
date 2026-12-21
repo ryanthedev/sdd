@@ -95,6 +95,7 @@ function newCalls(): Calls {
 const RUN_STATUS: RunWorkflowStatus = {
   status: "waiting_signal",
   currentStep: "approve",
+  totalCostUsd: 0,
   completedSteps: ["build"],
   waitingFor: "signal:approve",
   outputs: {},
@@ -415,10 +416,10 @@ const STEPS: RunWorkflowStep[] = [
 test("workflow start submits steps to RunWorkflow under the given runId", async () => {
   const calls = newCalls();
   const tool = createWorkflowTool(newRuntime(fakeDaemon(UP, calls)));
-  const r = await tool.handler(workflowArgs.parse({ action: "start", runId: "run-1", steps: STEPS, cwd: "/repo", onQuota: "wait" }));
+  const r = await tool.handler(workflowArgs.parse({ action: "start", runId: "run-1", steps: STEPS, cwd: "/repo", onQuota: "wait", maxTotalCostUsd: 1.25 }));
   expect(r.isError).toBeUndefined();
   expect(calls.runIds).toEqual(["run-1"]);
-  const expected: RunWorkflowInput = { steps: STEPS, cwd: "/repo", onQuota: "wait" };
+  const expected: RunWorkflowInput = { steps: STEPS, cwd: "/repo", onQuota: "wait", maxTotalCostUsd: 1.25 };
   expect(calls.submits).toEqual([expected]);
   expect(structured(r)).toEqual({ mode: "durable", runId: "run-1", invocationId: "inv_1" });
 });

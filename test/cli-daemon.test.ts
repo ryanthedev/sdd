@@ -385,6 +385,7 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     const workflowStatus: RunWorkflowStatus = {
       status: "waiting_signal",
       currentStep: "approval",
+      totalCostUsd: 0,
       completedSteps: ["plan", "build"],
       waitingFor: "signal:approve",
       outputs: {},

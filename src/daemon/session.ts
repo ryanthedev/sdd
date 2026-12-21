@@ -1,4 +1,5 @@
 import { handlers, object, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
+import { settledCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
 import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, type DaemonExecutor } from "./executor.ts";
 import {
   resolveDaemonConfig, type DaemonConfig, type ForkSeed, type HarnessDispatchInput,
@@ -103,36 +104,57 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     }
 
     let input = dispatchInput(target);
-    const dispatch = (name: string) => step(ctx, name, () => exec.executeHarness(input));
+    let costUsd = 0;
+    const dispatch = async (name: string) => {
+      const result = await step(ctx, name, () => {
+        if (req.workflowBudget?.remainingUsd === undefined) return exec.executeHarness(input);
+        const remaining = req.workflowBudget.remainingUsd - costUsd;
+        const error = workflowBudgetError(remaining, exec.estimateHarnessCost?.(input));
+        if (error) throw new TerminalError(error, { errorCode: 402 });
+        return exec.executeHarness({ ...input, maxCostUsd: remaining });
+      });
+      if (!result.cacheHit) costUsd += settledCostUsd(result.usage);
+      return result;
+    };
     let output = await dispatch(`turn-${index}`);
     let quotaWaitedMs = 0;
     const quotaShifts: string[] = [];
     const policy = req.onQuota ?? req.quotaPolicy ?? "fail";
     const limited = () => output.status === "failed" && (output.errorCode === "quota" || output.errorCode === "rate_limit");
 
-    if (limited() && policy === "wait") {
-      const pool = await step(ctx, "quota", () => exec.probeLimits(target.adapter, { refresh: true }));
-      const now = await ctx.date.now();
-      const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
-        .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
-      quotaWaitedMs = parseQuotaWaitMs(output.summary, reset, now) ?? Math.min(config.pollIntervalMs, config.maxQuotaWaitMs);
-      if (quotaWaitedMs > config.maxQuotaWaitMs) throw new TerminalError("Quota reset exceeds maxQuotaWaitMs");
-      ctx.set("state", { ...state, profile, status: "waiting_quota", updatedAtMs: now });
-      try {
-        await ctx.sleep(quotaWaitedMs);
-        output = await dispatch(`turn-${index}-retry`);
-      } finally {
-        ctx.set("state", { ...state, profile, status: "active", updatedAtMs: await ctx.date.now() });
+    const primaryInput = input;
+    const primaryHandoff = handedOffFrom;
+    try {
+      if (limited() && policy === "wait") {
+        const pool = await step(ctx, "quota", () => exec.probeLimits(target.adapter, { refresh: true }));
+        const now = await ctx.date.now();
+        const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
+          .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
+        quotaWaitedMs = parseQuotaWaitMs(output.summary, reset, now) ?? Math.min(config.pollIntervalMs, config.maxQuotaWaitMs);
+        if (quotaWaitedMs > config.maxQuotaWaitMs) throw new TerminalError("Quota reset exceeds maxQuotaWaitMs");
+        ctx.set("state", { ...state, profile, status: "waiting_quota", updatedAtMs: now });
+        try {
+          await ctx.sleep(quotaWaitedMs);
+          output = await dispatch(`turn-${index}-retry`);
+        } finally {
+          ctx.set("state", { ...state, profile, status: "active", updatedAtMs: await ctx.date.now() });
+        }
       }
-    }
 
-    if (limited() && (policy === "fallback" || req.allowHandoff)) {
-      handedOffFrom = target.adapter;
-      quotaShifts.push(target.adapter);
-      const alternate = await route({ profile, exclude: quotaShifts, candidates: req.fallback, kind: req.kind });
-      target = { ...alternate, readOnly: target.readOnly ?? alternate.readOnly, kind: req.kind ?? alternate.kind };
-      input = dispatchInput(target);
-      output = await dispatch(`turn-${index}-handoff`);
+      if (limited() && (policy === "fallback" || req.allowHandoff)) {
+        handedOffFrom = target.adapter;
+        quotaShifts.push(target.adapter);
+        const alternate = await route({ profile, exclude: quotaShifts, candidates: req.fallback, kind: req.kind });
+        target = { ...alternate, readOnly: target.readOnly ?? alternate.readOnly, kind: req.kind ?? alternate.kind };
+        input = dispatchInput(target);
+        output = await dispatch(`turn-${index}-handoff`);
+      }
+    } catch (error) {
+      // A rejected retry must still return the earlier attempt's settled spend.
+      if (!(error instanceof TerminalError) || !req.workflowBudget || !costUsd) throw error;
+      input = primaryInput;
+      handedOffFrom = primaryHandoff;
+      output = { ...output, summary: error.message, errorCode: "unknown" };
     }
 
     const { adapter, status, summary, jobId, errorCode, startedAtMs, finishedAtMs } = output;
@@ -145,7 +167,10 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       ...state, profile, status: "active", turns: [...state.turns, turn], updatedAtMs: await ctx.date.now(),
       ...(status === "done" ? { currentAdapter: adapter, target, vendorSessionId } : {}),
     });
-    return { sessionId: ctx.key, turn, handoff: !!handedOffFrom, quotaShifts, quotaWaitedMs };
+    return {
+      sessionId: ctx.key, turn, handoff: !!handedOffFrom, quotaShifts, quotaWaitedMs,
+      ...(req.workflowBudget ? { costUsd } : {}),
+    };
   }
 
   return { getState, fork, close, turn };

@@ -339,6 +339,7 @@ export const strictStepSchema = z.discriminatedUnion("kind", [
 
 export const workflowStartRequestSchema = z
   .object({
+    maxTotalCostUsd: z.number().positive().optional().describe("Cumulative workflow budget in USD."),
     steps: z.array(strictStepSchema).min(1),
     cwd: z.string().min(1).optional(),
     onQuota: quotaPolicySchema.optional(),
@@ -1092,6 +1093,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     const input: RunWorkflowInput = {
       steps: args.steps,
       ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+      ...(args.maxTotalCostUsd !== undefined ? { maxTotalCostUsd: args.maxTotalCostUsd } : {}),
       ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
     };
     const invocationId = await daemonCall("workflow start", () => daemon.submitRun(runId, input));
