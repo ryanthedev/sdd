@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultDaemonConfig, type DaemonClientConfig } from "../src/daemon/client.ts";
@@ -297,6 +297,21 @@ function opts() {
   };
 }
 
+describe("restate node name", () => {
+  const written = async (stores: string[]) => {
+    const paths = daemonPaths(stateDir);
+    for (const s of stores) mkdirSync(join(paths.restateBaseDir, s), { recursive: true });
+    await startDaemon(opts());
+    return readFileSync(paths.restateConfig, "utf8");
+  };
+  test("keeps the name of an existing store, so a changed hostname cannot orphan it", async () => {
+    expect(await written(["Old-Host.local"])).toContain('\n\nnode-name = "Old-Host.local"\n\n[ingress]');
+  });
+  test("leaves the choice to Restate when there are several stores", async () => {
+    expect(await written(["a.local", "b.local"])).not.toContain("node-name");
+  });
+});
+
 // ── startDaemon ─────────────────────────────────────────────────────────────
 
 describe("startDaemon", () => {
@@ -318,7 +333,7 @@ describe("startDaemon", () => {
       PATH: "/usr/bin:/fake/bin",
     });
 
-    expect(readFileSync(paths.restateConfig, "utf8")).toBe(renderRestateConfigToml(config));
+    expect(readFileSync(paths.restateConfig, "utf8")).toBe(renderRestateConfigToml({ ...config, nodeName: "sdd" }));
     expect(statSync(paths.pidFile).mode & 0o777).toBe(0o600);
     const pidFile = parseDaemonPidFile(readFileSync(paths.pidFile, "utf8"));
     expect(pidFile.restate?.pid).toBe(res.restatePid ?? -1);
