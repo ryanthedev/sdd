@@ -309,7 +309,7 @@ Prerequisite: `restate-server` on `PATH` (see Restate's install docs). The worke
 
 Every subcommand takes `--json`. `start` and `install` are alternatives: with the LaunchAgents loaded, `start` refuses (`endpoints are already served by another process`). A per-state-dir lock serializes concurrent `start`/`stop`/`install`/`uninstall` calls.
 
-Files under `${XDG_STATE_HOME:-~/.local/state}/sdd/`: `restate.toml` (generated; binds ingress and admin to the daemon host), `restate/` (Restate's durable store), `daemon-pids.json` (`0600`), `daemon.lock`, and `logs/restate.log` / `logs/worker.log`.
+Files under `${XDG_STATE_HOME:-~/.local/state}/sdd/`: `restate.toml` (generated; binds ingress and admin to the daemon host and pins the node name, so a hostname change cannot orphan the store), `restate/` (Restate's durable store), `daemon-pids.json` (`0600`), `daemon.lock`, and `logs/restate.log` / `logs/worker.log`.
 
 Addresses can be overridden through the environment, and nothing widens the host implicitly (`0.0.0.0` only when you set it):
 
