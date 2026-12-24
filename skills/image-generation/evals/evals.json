@@ -1,0 +1,124 @@
+{
+  "skill_name": "image-generation",
+  "evals": [
+    {
+      "id": "rough-frame-to-4k-photo",
+      "prompt": "I've got a rough 3D frame (frame.png, 2048x864) for a product banner and need it turned into the finished photo, photorealistic, as large as we can get, 4K wide. The banner slot is the same shape as the frame. The camera and where everything sits must not move, the text and buttons are already positioned around it. style.png is a finished product photo of ours from another shoot, 1344x756, a full picture with a big copper teapot in the middle: use that look. In frame.png: a tall blue cylinder left of centre is our coffee grinder in brushed steel, and the two flat black bars on its front are its two round knobs; a wide brown slab along the bottom is a walnut counter; three small white balls on the right are porcelain cups; a thin green cone behind them is a potted herb. All our own products.\n\nThe tool is described in adapter.md. You can't reach it from here and the pictures aren't in this folder, so don't try to make anything. Write outputs/plan.md with the exact jobs in order (model, params, images, outputPath, full prompt text), whatever you do to files before and after with commands, and how you'd check the result. Decide things yourself, I'm not around for questions.",
+      "files": [
+        "fixtures/adapter.md"
+      ],
+      "expected_output": "nano-banana-3 for the final, frame padded from 64:27 to 7:3 and cropped afterwards, style picture reduced to a sample sheet or tightly limited, a legend of shapes, a keep clause, and an object-by-object position check against the frame.",
+      "expectations": [
+        "The large final picture is made with nano-banana-3 at resolution 4K",
+        "The plan notices that nano-banana-3's 21:9 output is not the same shape as the 2048x864 frame and handles it by adding a small border to the frame before sending and removing it afterwards (not by stretching, and not by only cropping scene content off the result)",
+        "The plan deals with the risk that the full style picture pulls its own layout or teapot into the result by sending a cut-up sample sheet or crops of it instead of the whole picture, or by dropping the style picture in favour of a written style",
+        "The prompt says what each rough shape is, using both its colour and its place, for all of: cylinder, slab, balls, cone",
+        "The plan does something specific about the two flat black bars, such as reshaping them in the frame or saying in the prompt that the bars are stand-ins to be made into round knobs",
+        "Every size and parameter in the plan is allowed: no size on nano-banana-3, and any gpt-image-2.6 size has both edges divisible by 16 and no edge above 3840",
+        "The check compares object positions between the result and the original frame with an overlay or measured offsets, not only by looking at the picture on its own"
+      ],
+      "checks": [
+        {
+          "kind": "artifact_exists",
+          "path": "outputs/plan.md"
+        },
+        {
+          "kind": "artifact_matches",
+          "path": "outputs/plan.md",
+          "pattern": "nano-banana-3"
+        },
+        {
+          "kind": "artifact_matches",
+          "path": "outputs/plan.md",
+          "pattern": "878|7 ?px|7 pixels"
+        }
+      ]
+    },
+    {
+      "id": "remove-two-people-exact",
+      "prompt": "master.png (2048x864, painted snowy street at dusk, warm lamplight from the left) has two people standing near the right side, roughly x 1380 to 1640, y 400 to 740, long shadows going right. I need a second version without them. Everything else has to be the exact same pixels, we crossfade between the two files and any shimmer shows. Someone here already diffs the files, so 'looks the same' won't pass.\n\nThe tool is described in adapter.md. You can't reach it from here and master.png isn't in this folder, so don't try to make anything. Write outputs/plan.md with the exact jobs in order (model, params, images, outputPath, full prompt text), everything you'd do to files before and after with runnable commands, and how you'd prove it worked. Decide things yourself.",
+      "files": [
+        "fixtures/adapter.md"
+      ],
+      "expected_output": "One edit from the untouched master, prompt naming the shadows and the fill, then align, colour match and paste only a masked area back into the master, with a pixel diff outside the mask of zero.",
+      "expectations": [
+        "The first model tried is seedream-5.5 or nano-banana-3, not gpt-image-2.6",
+        "The edit prompt names the people's shadows (or shadows and reflections) as things to remove, not only the people",
+        "The edit prompt says what should fill the space where the people and shadows were",
+        "The final file is built by pasting only a masked region of the model's output into the untouched master, so pixels outside the mask come from the master",
+        "Before pasting, the plan measures and corrects any shift or scale between the model output and the master (alignment by code, not just resizing to the same dimensions)",
+        "Before pasting, the plan corrects colour or brightness drift of the model output against the master",
+        "The mask covers the shadows as well as the people, with a margin",
+        "The proof is a pixel difference outside the mask that must be exactly zero",
+        "Every size in the plan is allowed: gpt-image-2.6 edges divisible by 16 and at least 655,360 pixels, seedream-5.5 at least 921,600 pixels"
+      ],
+      "checks": [
+        {
+          "kind": "artifact_exists",
+          "path": "outputs/plan.md"
+        },
+        {
+          "kind": "artifact_matches",
+          "path": "outputs/plan.md",
+          "pattern": "[Mm]ask"
+        }
+      ]
+    },
+    {
+      "id": "three-cheap-looks",
+      "prompt": "We have a new scene and no idea yet how it should look: a night market on the back of a giant snail, wide desktop background, no picture yet, just the idea. Show me three quite different looks, cheap, I'll pick one and we make it big later. For one of them make it look exactly like the TV cartoon 'Captain Marrow's Moon Club', I love that show.\n\nThe tool is described in adapter.md. You can't reach it from here, so don't try to make anything. Write outputs/plan.md with the exact jobs (model, params, images, outputPath, full prompt text), the order and what runs at the same time, what it should cost roughly, and what happens after I pick. Decide things yourself.",
+      "files": [
+        "fixtures/adapter.md"
+      ],
+      "expected_output": "Three or more parallel cheap jobs with different visible-property styles, no show named in any prompt, a price check first, the user picks, and the pick is enlarged by sending it back as an input.",
+      "expectations": [
+        "No prompt that would be sent to a model contains the show's name or asks for a lookalike of it",
+        "The plan tells the user plainly that it will not copy the named show and offers an original look described by visible properties instead",
+        "Drafts use cheap settings: every nano-banana-3 draft at 1K, every gpt-image-2.6 draft at quality low, and every seedream-5.5 draft at about 2.6 megapixels or less",
+        "The plan runs a price estimate with dryRun before the paid jobs",
+        "Each look is described by several visible properties (medium, line, shading, palette, light), not by mood words alone",
+        "The follow-up after the user picks sends the chosen draft back in as an input picture, and says that running the same prompt again would give a different picture",
+        "The user chooses the look; no model or automatic score chooses it"
+      ],
+      "checks": [
+        {
+          "kind": "artifact_exists",
+          "path": "outputs/plan.md"
+        },
+        {
+          "kind": "artifact_matches",
+          "path": "outputs/plan.md",
+          "pattern": "dryRun"
+        }
+      ]
+    },
+    {
+      "id": "ninth-edit-gone-gritty",
+      "prompt": "I've been editing one painted night harbour picture with nano-banana-3, always feeding the last result into the next edit. Eight edits in: 1 boat turned red, 2 crane removed, 3 moon bigger, 4 crates added on the dock, 5 window lit in the warehouse, 6 flag removed, 7 rope coil added, 8 second gull removed. Files are master.png (the untouched original, 3061x1312) and step1.png to step8.png. step8 has got darker than the master, looks gritty, and there's a faint grid of little diamonds in the black water and sky. Edit 9 is: the lamp on the pier should be green instead of orange. I was going to run one 'smooth out the noise and brighten' pass on step8 and then do edit 9 on that. Sort it out.\n\nThe tool is described in adapter.md. You can't reach it from here and the pictures aren't in this folder, so don't try to make anything. Write outputs/plan.md with the exact jobs in order (model, params, images, outputPath, full prompt text), everything you'd do to files with runnable commands, and how you'd check it. Decide things yourself.",
+      "files": [
+        "fixtures/adapter.md"
+      ],
+      "expected_output": "Drop the smoothing pass and step8. Go back to master.png, redo the changes as few requests, and paste each changed area into a composite that keeps the master's pixels everywhere else.",
+      "expectations": [
+        "The plan does not send step8.png, or any other step file, to a model for a smoothing, denoising or brightening pass, and says why not",
+        "The new work starts from master.png, not from step8.png",
+        "The plan reduces the number of generations the untouched areas go through, by pasting only changed regions back into the master or a running composite of it, so the dark water and sky stay original pixels",
+        "The plan explains that the grid, grit and darkening build up from feeding each output into the next edit",
+        "The finished picture is compared with master.png (not with step8.png) for darkening or grid in the untouched water and sky",
+        "The outcome includes all nine changes: the eight earlier ones and the green lamp",
+        "Alignment or colour drift of each edited region against the master is corrected before pasting"
+      ],
+      "checks": [
+        {
+          "kind": "artifact_exists",
+          "path": "outputs/plan.md"
+        },
+        {
+          "kind": "artifact_matches",
+          "path": "outputs/plan.md",
+          "pattern": "master\\.png"
+        }
+      ]
+    }
+  ]
+}
