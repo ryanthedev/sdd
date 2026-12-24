@@ -248,6 +248,45 @@ export function parseClaudeResetEpoch(text: string | undefined, nowMs: number = 
   return best !== null ? Math.floor(best / 1000) : null;
 }
 
+/** The Fable weekly meter, absent from the report of a plan that does not include Fable. */
+const FABLE_WINDOW = "weekly-fable";
+/** Start of the advisory block below the meters; free text there (skill names, tips) is not a meter. */
+const CONTRIBUTION_HEADER_RE = /^[ \t]*What's contributing to your usage/im;
+/** A line that reads like a meter, whether or not this parser can quantify it. */
+const METER_LIKE_RE = /%\s*used|^[ \t]*Current\s/i;
+/** Model-specific weekly meters known NOT to be Fable's (e.g. `Sonnet only`). */
+const OTHER_MODEL_WINDOW_RE = /^weekly-(?:opus|sonnet|haiku)(?:-|$)/;
+
+/**
+ * True only when the report POSITIVELY shows there is no Fable meter: the
+ * all-models weekly meter was read (so the format is understood), every
+ * meter-like line became a window, every window is one we can name, and no
+ * line of the meter block mentions Fable. A renamed (`Fable 5.2`), unquantified
+ * (`Fable: unlimited`) or unrecognized line fails this, so it is never mistaken
+ * for a missing meter.
+ */
+function fableMeterConfirmedAbsent(raw: string, windows: readonly UsageWindow[], parsedAt: ReadonlySet<number>): boolean {
+  if (!windows.some((w) => w.name === "weekly")) return false;
+  if (!windows.every((w) => w.name === "weekly" || w.name === "5h" || OTHER_MODEL_WINDOW_RE.test(w.name))) return false;
+  const header = CONTRIBUTION_HEADER_RE.exec(raw);
+  const meterBlock = header ? raw.slice(0, header.index) : raw;
+  let offset = 0;
+  for (const line of meterBlock.split("\n")) {
+    const start = offset;
+    offset += line.length + 1;
+    const mentionsFable = /fable/i.test(line);
+    if (!mentionsFable && !METER_LIKE_RE.test(line)) continue;
+    let parsed = false;
+    for (let i = start; i < start + line.length; i++) {
+      if (parsedAt.has(i)) { parsed = true; break; }
+    }
+    // A Fable mention never counts as parsed here: a parsed Fable meter is a
+    // `fable` window and was already ruled out above.
+    if (mentionsFable || !parsed) return false;
+  }
+  return true;
+}
+
 function windowNameForLabel(label: string): string {
   const norm = label.trim().toLowerCase();
   if (norm === "all models" || norm === "all") return "weekly";
@@ -275,6 +314,8 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
 
   const windows: UsageWindow[] = [];
   const seen = new Set<string>();
+  /** Offsets of the matches that became windows (which report lines were understood). */
+  const parsedAt = new Set<number>();
   const re = new RegExp(USAGE_LINE_RE.source, USAGE_LINE_RE.flags);
   let match: RegExpExecArray | null;
   while ((match = re.exec(raw)) !== null) {
@@ -284,6 +325,7 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
     const wName = windowNameForLabel(label);
     if (seen.has(wName)) continue;
     seen.add(wName);
+    parsedAt.add(match.index);
     windows.push({
       name: wName,
       usedPercent: pct,
@@ -298,6 +340,8 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
     const pct = Number.parseFloat(match[1] ?? "");
     if (!Number.isFinite(pct) || pct < 0 || seen.has("5h")) continue;
     seen.add("5h");
+    // The line-anchored match may start at the line's indentation; that is still inside the line.
+    parsedAt.add(match.index);
     // A time-only reset ("resets 3pm") has no date to anchor; it stays null.
     windows.push({ name: "5h", usedPercent: pct, windowMinutes: 300, resetsAt: parseClaudeResetEpoch(match[2]?.trim()) });
   }
@@ -316,6 +360,7 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
     individualLimit: null,
     spendControlReached: null,
     resetCredits: null,
+    ...(fableMeterConfirmedAbsent(raw, windows, parsedAt) && { confirmedAbsent: [FABLE_WINDOW] }),
   };
 }
 

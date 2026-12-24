@@ -800,6 +800,27 @@ function wantsFableModel(model: string | undefined): boolean {
   return typeof model === "string" && model.toLowerCase().includes("fable");
 }
 
+/** Whether a Claude account's plan includes Fable, as far as its usage report shows. */
+export type FableAccess = "included" | "not-included" | "unknown";
+
+const FABLE_WINDOW = "weekly-fable";
+
+/**
+ * The ONE decision on whether a Claude account can run Fable, read from its
+ * usage snapshot. `not-included` needs positive evidence: the general weekly
+ * window is there (the report was understood), the parser asserted the Fable
+ * meter absent (`confirmedAbsent`), and no window is named after Fable at all.
+ * Everything else that lacks the window (a snapshot with no assertion, a
+ * renamed `weekly-fable-*` window, a partial report) is `unknown`, which
+ * callers treat exactly like the pre-existing "no Fable window to judge".
+ */
+export function claudeFableAccess(snapshot: Pick<UsageSnapshot, "windows" | "confirmedAbsent">): FableAccess {
+  if (snapshot.windows.some((w) => w.name === FABLE_WINDOW)) return "included";
+  const understood = snapshot.windows.some((w) => w.name === "weekly");
+  const renamed = snapshot.windows.some((w) => w.name.toLowerCase().includes("fable"));
+  return understood && !renamed && snapshot.confirmedAbsent?.includes(FABLE_WINDOW) === true ? "not-included" : "unknown";
+}
+
 /**
  * The windows an evaluation judges for `model`, each with its hard stop H —
  * the SAME selection and stops the STOP checks use, so the capacity view can
@@ -1024,6 +1045,22 @@ function evaluateHealth(
         reason: "limits unavailable (no weekly window parsed)",
       };
     }
+    const wantsFable = wantsFableModel(opts.model);
+    if (wantsFable && claudeFableAccess(snap) === "not-included") {
+      // An entitlement the plan lacks, not a quota wait: no reset brings it
+      // back, and a Fable run on this account dies asking for usage credits.
+      return {
+        adapter: "claude",
+        tier,
+        healthy: false,
+        tight: false,
+        status: "STOP",
+        headroomPct: 0,
+        used24hPct: null,
+        policyRefusal: true,
+        reason: "this account has no Fable limit on its plan, so Fable is not included (usage report lists no Fable window)",
+      };
+    }
     const used24h = usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly", nowSec, config.pacing.windowSeconds);
     const c = config.pacing.claude;
     const sh = config.pacing.shift;
@@ -1037,7 +1074,6 @@ function evaluateHealth(
       stopReasons.push(`24h rise ${used24h}% > daily burst ${c.dailyBurst}%`);
     }
 
-    const wantsFable = wantsFableModel(opts.model);
     const fableWin = snap.windows.find((w) => w.name === "weekly-fable");
     const fableUsed24h = fableWin
       ? usedInWindow(combinedSamples, obs.poolKey ?? obs.adapter, "weekly-fable", nowSec, config.pacing.windowSeconds)

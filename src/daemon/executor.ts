@@ -474,6 +474,7 @@ export function snapshotToPoolState(
       windowMinutes: snapshot.windows.map((w) => w.windowMinutes),
       ...(bucketIds.some((id) => id !== null) && { bucketIds }),
       ...(slots.some((slot) => slot !== null) && { slots }),
+      ...(snapshot.confirmedAbsent !== undefined && { confirmedAbsent: [...snapshot.confirmedAbsent] }),
     },
     healthy,
     headroomPct,

@@ -164,6 +164,9 @@ export async function warmSnapshot(
       individualLimit: null,
       resetCredits: null,
     };
+    // Carried only when the journal holds a well-formed assertion; anything else stays "not asserted".
+    const absent = pool.gate?.confirmedAbsent;
+    if (Array.isArray(absent) && absent.every((name) => typeof name === "string")) snapshot.confirmedAbsent = [...absent];
     // The snapshot may retain a cleared cooldown or a model-specific window reset.
     return { snapshot, daemonCooldown: state.cooldown };
   } catch {

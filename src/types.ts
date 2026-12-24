@@ -257,6 +257,14 @@ export interface UsageSnapshot {
    */
   spendControlReached: boolean | null;
   /**
+   * Window names the parser CONFIRMED absent from a report it fully understood
+   * (claude: `["weekly-fable"]` when the plan lists no Fable meter). Absent
+   * means "not asserted", never "everything is there": an unread, partly
+   * parsed or renamed report asserts nothing, and a reader must treat a window
+   * that is neither present nor listed here as unknown.
+   */
+  confirmedAbsent?: string[];
+  /**
    * Redeemable quota-reset grants — the thing behind codex's "You have 3 usage
    * limit resets available. Run /usage to use one." Null when the harness has
    * no such concept. This was silently dropped from the payload until

@@ -62,6 +62,8 @@ export interface QuotaPoolState {
     bucketIds?: (string | null)[];
     /** Bucket slot per window, in window order (null = none reported). */
     slots?: ("primary" | "secondary" | null)[];
+    /** Window names the parser confirmed absent (`UsageSnapshot.confirmedAbsent`); absent = not asserted. */
+    confirmedAbsent?: string[];
   };
   adapter: string;
   healthy: boolean;
