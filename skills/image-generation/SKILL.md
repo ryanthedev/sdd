@@ -55,7 +55,7 @@ dispatch(adapter: "image-api", kind: "image", model: "nano-banana-3",
 | `gpt-image-2.6` | `size` "WxH", `quality` (`low`, `medium`, `high`) | 2048x864, high | 655,360 to 8,294,400 pixels, both edges divisible by 16, longest edge 3840, up to 3:1 |
 
 - **Set the shape every time.** The defaults are very wide, so a square or portrait input sent without `aspect` or `size` comes back reshaped.
-- **A param that belongs to another model is refused.**
+- **Up to 10 input pictures**, numbered in the order you send them. A param that belongs to another model is refused.
 - **One job makes one picture, with no retry.** A failed job may still have been billed, so read its summary before sending it again.
 - **There is no seed.** The same prompt gives a different picture each time. Keep every file you might want. To enlarge or refine a picture, send that picture back as an input.
 - If `list_adapters` does not show `image-api`, say so and stop. Do not quietly switch to another image tool.
@@ -81,7 +81,7 @@ Plain sentences under short labels work as well as JSON (official, OpenAI).
 5. **Give counts** for things that tend to multiply: "exactly one lamp, on the left".
 6. **End with what must stay.** "Every object keeps its position, size, outline and overlap. Same camera and crop. Add no other objects, text or border."
 
-**Originals only.** Work with original characters and worlds. Do not put the name of a show, film, game, studio, character or artist in a prompt, and do not ask for a lookalike. If the user asks for one, say you won't copy it, then write a finished original style of your own in its place, ready to send. Do not ask what the show looks like and rebuild it from the answer; that is the same copy without the name.
+**Originals only.** Work with original characters and worlds. Do not put the name of a show, film, game, studio, character or living artist in a prompt, and do not ask for a lookalike. If the user asks for one, say you won't copy it, then write a finished original style of your own in its place, ready to send. Do not ask what the show looks like and rebuild it from the answer; that is the same copy without the name.
 
 ## Check the result
 

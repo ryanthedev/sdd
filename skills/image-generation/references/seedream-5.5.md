@@ -6,7 +6,7 @@ Best price, exact sizes, and the least change outside an edit in our test.
 
 - `size: "WxH"`, any pair with 921,600 to 8,294,400 pixels in total and a shape up to 16:1. The output matched the request exactly (ours).
 - Useful sizes: 1024x1024, 1536x1024, 1920x1080, 2048x864, 3072x1296, 3840x1620, 4096x1728, 3840x2160.
-- Sellers say it stops at about 2K. It returned a true 4096x1728 (ours).
+- Sellers say it stops at about 2K. It returned a 4096x1728 file (ours).
 - The price steps up once, above about 2.6 megapixels.
 
 ## Wording

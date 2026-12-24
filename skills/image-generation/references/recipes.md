@@ -86,7 +86,7 @@ The script handles 8-bit pictures without transparency, and it needs a good part
 
 Feeding each result into the next edit redraws the whole picture every time. Darkening, grit, and on `nano-banana-3` a fine grid build up. A smoothing or brightening pass is one more redraw, and made the grid worse (reported).
 
-1. Drop the damaged files as inputs. Keep them to look at.
+1. Stop sending the damaged files to a model. Keep them on disk.
 2. List the changes that are still wanted, each with the area it touches.
 3. Do changes that affect the whole frame, such as light or weather, first and in one request from the master. That result becomes the new master.
 4. Do each local change on the running `out.png`, cheapest way first:

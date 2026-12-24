@@ -17,7 +17,7 @@ Fix for 2048x864: add 7 px above and below, send that, and cut the border off af
 - Number the inputs, give each a role, and say what not to copy (official).
 - Hex colours are understood (official).
 - It takes edit notes drawn on the picture: "Apply the edits marked in red, then remove the marks." Eight drawn edits all worked in one test; others saw left and right confused, or strokes left in (reported).
-- Up to 10 inputs through the adapter. The maker lists up to 4 character references (official).
+- The maker lists up to 4 character references (official).
 - Its colours are less saturated than the previous version's (reported). If the user wants strong colour, say so.
 
 ## Known faults
