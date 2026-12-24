@@ -26,6 +26,7 @@ import { markerFor, parseImageResult, resolveImageOutputPath } from "../lib/imag
 import { realpathOrNearest, resolveMediaPaths, resolveReadOnly } from "../lib/path-barricade.ts";
 import {
   ERROR_CODES,
+  InvalidParamsError,
   type AdapterModalities,
   type AdapterResult,
   type CostEstimate,
@@ -88,7 +89,7 @@ export const paramSchema: ParamSchema = {
 const SAVED_RE = markerFor(SAVED_MARKER);
 
 function refuse(message: string): never {
-  throw new TypeError(`${name}: ${message}`);
+  throw new InvalidParamsError(`${name}: ${message}`);
 }
 
 /** The checks a dry run shares with a real dispatch. Pure: touches no file. */
@@ -178,7 +179,9 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
  */
 export function parseUsage(stdout: string): UsageRecord | null {
   const usage = parseUsageMarker(stdout, USAGE_MARKER);
-  if (usage || stdout.includes(USAGE_MARKER)) return usage;
+  // A cost in the line is the one the gateway charged, not an estimate.
+  if (usage) return { ...usage, costIsEstimate: usage.costUsd === null };
+  if (stdout.includes(USAGE_MARKER)) return null;
   return {
     model: null, calls: 0, items: null, ok: null, failed: null,
     inputTokens: null, outputTokens: null, costUsd: null, costIsEstimate: true,

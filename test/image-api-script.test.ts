@@ -4,13 +4,17 @@
  * entry has no key and a dead proxy.
  */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildArgs, capabilities, parseResult, parseUsage } from "../src/adapters/image-api.ts";
 import { resolveWorkUnit } from "../src/adapters/types.ts";
 import { JobStore } from "../src/lib/jobs.ts";
+import { readLedger } from "../src/lib/ledger.ts";
+import { guardedStoreOptions } from "../src/lib/spend-guard.ts";
 import type { DispatchOpts } from "../src/types.ts";
 
 setDefaultTimeout(30_000); // several tests start a few child processes each
@@ -58,6 +62,7 @@ function png(width: number, height: number) {
   return bytes;
 }
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+const WEBP = Buffer.from("RIFF\x04\0\0\0WEBPVP8 ", "latin1");
 
 const imagesReply = (bytes: Buffer, cost: unknown = "0.0351") => () => Response.json({
   data: [{ b64_json: bytes.toString("base64") }],
@@ -68,8 +73,8 @@ const chatPicture = (bytes: Buffer) =>
   chatReply({ content: "", images: [{ image_url: { url: `data:image/png;base64,${bytes.toString("base64")}` } }] });
 
 /** Swap the bundled script for the test entry; everything else in argv stays the adapter's own. */
-function redirect(argv: string[], baseUrl: string, timeoutMs: number): string[] {
-  return argv.flatMap((arg) => (arg.endsWith("assets/image-api.ts") ? [ENTRY, baseUrl, String(timeoutMs)] : [arg]));
+function redirect(argv: string[], baseUrl: string, timeoutMs: number, maxReplyBytes = 1_000_000): string[] {
+  return argv.flatMap((arg) => (arg.endsWith("assets/image-api.ts") ? [ENTRY, baseUrl, String(timeoutMs), String(maxReplyBytes)] : [arg]));
 }
 
 function freshDir(): string {
@@ -78,21 +83,21 @@ function freshDir(): string {
   return dir;
 }
 
-async function run(opts: DispatchOpts = {}, { env = { AI_GATEWAY_API_KEY: KEY }, baseUrl = base, timeoutMs = 10_000, dir = freshDir() }: {
-  env?: Record<string, string>; baseUrl?: string; timeoutMs?: number; dir?: string;
+async function run(opts: DispatchOpts = {}, { env = { AI_GATEWAY_API_KEY: KEY }, baseUrl = base, timeoutMs = 10_000, maxReplyBytes, dir = freshDir(), leftovers = 0 }: {
+  env?: Record<string, string>; baseUrl?: string; timeoutMs?: number; maxReplyBytes?: number; dir?: string; leftovers?: number;
 } = {}) {
   seen = [];
   const all: DispatchOpts = { cwd: dir, outputPath: "out.png", ...opts };
   const startedAtMs = Date.now();
-  const child = Bun.spawn(redirect(buildArgs("a cat, unchanged ", all), baseUrl, timeoutMs), {
+  const child = Bun.spawn(redirect(buildArgs("a cat, unchanged ", all), baseUrl, timeoutMs, maxReplyBytes), {
     cwd: dir, env: { PATH: process.env.PATH ?? "", HOME: root, XDG_CONFIG_HOME: join(root, "config"), ...env }, stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
   ]);
   expect(stdout + stderr).not.toContain(KEY);
-  // No temporary file may stay behind.
-  expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  // No temporary file may stay behind, unless it is the only copy of a paid picture.
+  expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toHaveLength(leftovers);
   return {
     dir, out: join(dir, "out.png"), stdout, exitCode, usage: parseUsage(stdout),
     result: parseResult(stdout, stderr, exitCode, { cwd: dir, opts: all, startedAtMs }),
@@ -108,7 +113,7 @@ describe("one picture, one request", () => {
     const job = await run({ model: "seedream-5.5", images: ["in.png", "photo.dat"] }, { dir });
     expect(job.result).toMatchObject({ status: "done", artifacts: [job.out] });
     expect(job.result.summary).toMatch(/seedream-5\.5 2048x864 \(\$0\.0351, \d+\.\ds, generation gen_abc\)/);
-    expect(job.usage).toMatchObject({ model: "seedream-5.5", calls: 1, costUsd: 0.0351 });
+    expect(job.usage).toMatchObject({ model: "seedream-5.5", calls: 1, costUsd: 0.0351, costIsEstimate: false });
     expect(readFileSync(job.out)).toEqual(png(2048, 864));
     expect(seen).toEqual([{
       method: "POST", path: "/v1/images/edits", auth: `Bearer ${KEY}`,
@@ -131,6 +136,31 @@ describe("one picture, one request", () => {
     expect(seen[0]).toMatchObject({ path: "/v1/images/generations" });
     expect(seen[0]?.body).toEqual({
       model: "openai/gpt-image-2.6-sunburst", prompt: "a cat, unchanged ", size: "1024x1024", quality: "low", output_format: "png",
+    });
+  });
+
+  test("gpt with input pictures: /v1/images/edits", async () => {
+    const dir = freshDir();
+    writeFileSync(join(dir, "in.png"), png(10, 10));
+    reply = imagesReply(png(2048, 864), "0.0412");
+    const job = await run({ model: "gpt-image-2.6", images: ["in.png"] }, { dir });
+    expect(job.result.status).toBe("done");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.path).toBe("/v1/images/edits");
+    expect(seen[0]?.body).toEqual({
+      model: "openai/gpt-image-2.6-sunburst", prompt: "a cat, unchanged ", size: "2048x864", quality: "high", output_format: "png",
+      images: [{ image_url: `data:image/png;base64,${png(10, 10).toString("base64")}` }],
+    });
+  });
+
+  test("seedream without input pictures: /v1/images/generations, watermark off", async () => {
+    reply = imagesReply(png(2048, 864));
+    expect((await run({ model: "seedream-5.5" })).result.status).toBe("done");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.path).toBe("/v1/images/generations");
+    expect(seen[0]?.body).toEqual({
+      model: "bytedance/seedream-5.5", prompt: "a cat, unchanged ", size: "2048x864",
+      providerOptions: { bytedance: { watermark: false, outputFormat: "png" } },
     });
   });
 
@@ -201,6 +231,45 @@ describe("a paid picture that is not what was asked for is kept and failed", () 
     expect(readFileSync(join(dir, "out.jpg"))).toEqual(input);
     expect(job.result.artifacts[0]).toMatch(/out-[0-9a-f]{8}\.jpg$/);
   });
+
+  test("WebP and an unreadable PNG keep their bytes under another extension", async () => {
+    const brokenPng = png(2048, 864).subarray(0, 12);
+    for (const [bytes, file, why] of [[WEBP, "out.webp", "the reply is webp"], [brokenPng, "out.bin", "not a readable PNG"]] as const) {
+      reply = imagesReply(bytes);
+      const job = await run({ model: "seedream-5.5" });
+      expect(job.result).toMatchObject({ status: "failed", artifacts: [join(job.dir, file)] });
+      for (const fact of [why, "$0.0351", join(job.dir, file)]) expect(job.result.summary).toContain(fact);
+      expect(readFileSync(join(job.dir, file))).toEqual(bytes);
+      expect(existsSync(job.out)).toBe(false);
+    }
+  });
+
+  test("a name an existence check would call free is still never replaced", async () => {
+    // A dangling link: existsSync() says no, rename() would replace it. Stands in for a file that appears in between.
+    const dir = freshDir();
+    symlinkSync(join(dir, "nowhere"), join(dir, "out.jpg"));
+    reply = imagesReply(JPEG);
+    const job = await run({ model: "seedream-5.5" }, { dir });
+    expect(lstatSync(join(dir, "out.jpg")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(dir, "nowhere"))).toBe(false);
+    expect(job.result.artifacts[0]).toMatch(/out-[0-9a-f]{8}\.jpg$/);
+    expect(readFileSync(job.result.artifacts[0] ?? "")).toEqual(JPEG);
+  });
+
+  test("a failed final rename keeps the picture and says why", async () => {
+    const dir = freshDir();
+    const picture = imagesReply(png(2048, 864));
+    reply = () => {
+      mkdirSync(join(dir, "out.png", "x"), { recursive: true }); // after the script's own checks
+      return picture();
+    };
+    const job = await run({ model: "seedream-5.5" }, { dir, leftovers: 1 });
+    const kept = join(dir, readdirSync(dir).find((f) => f.endsWith(".tmp")) ?? "");
+    expect(job.result).toMatchObject({ status: "failed", artifacts: [kept] });
+    expect(job.result.summary).toMatch(/could not move the picture .*\$0\.0351.*(EISDIR|ENOTEMPTY|EEXIST)/);
+    expect(job.result.summary).toContain(kept);
+    expect(readFileSync(kept)).toEqual(png(2048, 864));
+  });
 });
 
 describe("failures after sending: one request, no retry", () => {
@@ -224,6 +293,33 @@ describe("failures after sending: one request, no retry", () => {
       expect(job.usage).toMatchObject({ calls: 1, costUsd: null });
       expect(seen).toHaveLength(1);
     }
+  });
+
+  test("a key that straddles the 300-character cut does not leak in part", async () => {
+    const text = `${"x".repeat(290)}${KEY} tail`;
+    for (const answer of [chatReply({ content: text }), () => Response.json({ error: { message: text } }, { status: 402 })]) {
+      reply = answer;
+      const job = await run();
+      expect(job.result.summary).toContain("x".repeat(290));
+      expect(job.stdout).not.toContain(KEY.slice(0, 4));
+    }
+  });
+
+  test("an oversized reply: reading stops, may have been billed, generation id named when it was seen", async () => {
+    let pulls = 0;
+    reply = () => new Response(new ReadableStream({
+      async pull(controller) {
+        await Bun.sleep(1);
+        controller.enqueue(new TextEncoder().encode(pulls++ === 0 ? '{"generationId":"gen_big","x":"' : "x".repeat(10_000)));
+        if (pulls > 5_000) controller.close();
+      },
+    }));
+    const job = await run({}, { maxReplyBytes: 50_000 });
+    expect(job.result).toMatchObject({ status: "failed", errorCode: "unknown" });
+    for (const fact of ["larger than 50000 bytes", "may have been billed", "gen_big"]) expect(job.result.summary).toContain(fact);
+    expect(job.usage).toMatchObject({ calls: 1, costUsd: null, costIsEstimate: true });
+    expect(pulls).toBeLessThan(5_000);
+    expect(seen).toHaveLength(1);
   });
 
   test("a redirect is not followed", async () => {
@@ -276,6 +372,35 @@ describe("failures before sending are free", () => {
     expect(seen).toEqual([]);
   });
 
+  test("a key with whitespace or control characters is refused without printing it", async () => {
+    for (const bad of ["vck_one two", "vck_one\ttwo", "vck_one\ntwo", "vck_one\u0001two", "vck_one\u007ftwo"]) {
+      const job = await run({}, { env: { AI_GATEWAY_API_KEY: bad } });
+      expect(job.result).toMatchObject({ status: "failed", errorCode: "auth" });
+      expect(job.result.summary).toContain("AI_GATEWAY_API_KEY is not a usable key");
+      expect(job.stdout).not.toContain("vck_one");
+      expect(job.usage).toMatchObject({ calls: 0 });
+      expect(seen).toEqual([]);
+    }
+  });
+
+  test("input pictures over 30 MB each or 60 MB together are refused", async () => {
+    const dir = freshDir();
+    const sized = (name: string, bytes: number) => {
+      writeFileSync(join(dir, name), png(10, 10));
+      truncateSync(join(dir, name), bytes); // sparse
+      return name;
+    };
+    const big = sized("big.png", 30_000_001);
+    const full = [sized("a.png", 30_000_000), sized("b.png", 30_000_000), sized("c.png", 33)];
+    for (const [images, why] of [[[big], "at most 30 MB"], [full, "at most 60 MB"]] as const) {
+      const job = await run({ images: [...images] }, { dir });
+      expect(job.result).toMatchObject({ status: "failed" });
+      expect(job.result.summary).toContain(why);
+      expect(job.usage).toMatchObject({ calls: 0 });
+      expect(seen).toEqual([]);
+    }
+  });
+
   test("unreadable or non-picture input, output folder, hard-linked output", async () => {
     const dir = freshDir();
     writeFileSync(join(dir, "note.txt"), "hello");
@@ -284,6 +409,7 @@ describe("failures before sending are free", () => {
     mkdirSync(join(dir, "folder.png"));
     const cases: [DispatchOpts, string][] = [
       [{ images: ["gone.png"] }, "cannot read input picture"],
+      [{ images: ["folder.png"] }, "not a regular file"],
       [{ images: ["note.txt"] }, "not a PNG, JPEG or WebP"],
       [{ outputPath: "folder.png" }, "is a folder"],
       [{ images: ["in.png"], outputPath: "same.png" }, "one of the input pictures"],
@@ -341,7 +467,9 @@ describe("through JobStore", () => {
     seen = [];
     const unit = resolveWorkUnit({ name: "image-api", capabilities, envAllowlist: ["AI_GATEWAY_API_KEY"] });
     if ("error" in unit) throw new Error(unit.error);
-    const store = new JobStore({ logDir: join(dir, "logs") });
+    const budgetPath = join(dir, "budget.json");
+    writeFileSync(budgetPath, JSON.stringify({ "image-api": { dailyUsd: 2, monthlyUsd: 20 } }));
+    const store = new JobStore(guardedStoreOptions({ ledgerPath: join(dir, "ledger.jsonl"), budgetPath }, { logDir: join(dir, "logs") }));
     const id = store.dispatch({ ...unit, buildArgs: (p, o) => redirect(unit.buildArgs(p, o), base, 10_000) }, "a cat", {
       cwd: dir, outputPath: "out.png",
     });
@@ -359,12 +487,35 @@ describe("through JobStore", () => {
     expect(readFileSync(job?.logPath ?? "", "utf8")).not.toContain(KEY);
   });
 
+  test("the ledger records the real cost as real, and no text of the model or the gateway", async () => {
+    const secret = "model=leaked stopped=leaked HTTP 400";
+    const cases = [
+      { answer: chatPicture(png(3168, 1344)), usage: { costUsd: 0.0672, costIsEstimate: false }, stored: "3168x1344", full: "3168x1344" },
+      { answer: chatReply({ content: secret }), usage: { costUsd: 0.0672, costIsEstimate: false }, stored: "image-api: failed", full: secret },
+      {
+        answer: () => Response.json({ error: { message: secret } }, { status: 402 }),
+        usage: { costUsd: 0.25, unknownCalls: 1, costIsEstimate: true }, stored: "image-api: failed", full: secret,
+      },
+    ];
+    for (const { answer, usage, stored, full } of cases) {
+      reply = answer;
+      const { store, id, dir } = start();
+      await store.wait([id], 10_000);
+      expect(store.get(id)?.result?.summary).toContain(full);
+      const path = join(dir, "ledger.jsonl");
+      expect(readLedger({ path })).toMatchObject([{ usage, summary: expect.stringContaining(stored) }]);
+      const raw = readFileSync(path, "utf8");
+      expect(raw).not.toContain("leaked");
+      expect(raw).toContain(`"costIsEstimate":${usage.costIsEstimate}`);
+    }
+  });
+
   test("cancelled mid-request: one call of unknown cost, no leftovers", async () => {
     reply = () => new Promise<Response>(() => {});
     const { store, id, dir } = start();
     for (let i = 0; i < 500 && seen.length === 0; i++) await Bun.sleep(20);
     await store.cancel(id);
-    expect(store.get(id)).toMatchObject({ state: "failed", usage: { calls: 1, costUsd: null } });
+    expect(store.get(id)).toMatchObject({ state: "failed", usage: { calls: 1, costUsd: 0.25, unknownCalls: 1, costIsEstimate: true } });
     expect(readdirSync(dir).filter((f) => f.startsWith(".") || f === "out.png")).toEqual([]);
   });
 });

@@ -62,7 +62,7 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
       exitCode: entry.exitCode,
       signal: entry.signal,
       durationMs: entry.durationMs,
-      summary: ledgerSummary(entry.adapter, entry.summary),
+      summary: ledgerSummary(entry.adapter, entry.summary, entry.state),
       usage: entry.usage,
       host: hostname(),
     };
@@ -81,6 +81,8 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
   }
 }
 
+const IMAGE_API = "image-api";
+
 /**
  * Adapters whose result summary can restate request content and is therefore
  * reduced to status tokens. `gemini` is the legacy decide/vision script; the
@@ -88,7 +90,7 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
  * own name.
  */
 export const DECISION_LEDGER_ADAPTERS: ReadonlySet<string> = new Set(["gemini-decisions", "openai-decisions"]);
-export const SANITIZED_SUMMARY_ADAPTERS: ReadonlySet<string> = new Set(["gemini", ...DECISION_LEDGER_ADAPTERS]);
+export const SANITIZED_SUMMARY_ADAPTERS: ReadonlySet<string> = new Set(["gemini", IMAGE_API, ...DECISION_LEDGER_ADAPTERS]);
 
 const SUMMARY_KEEP = new Set([
   "model", "items", "ok", "failed", "skipped", "frames", "dry_run", "calls", "input_tokens", "cached_input_tokens",
@@ -102,11 +104,17 @@ const SAFE_TOKEN_VALUE = /^[A-Za-z0-9._-]{1,64}$/;
  * from an adapter in SANITIZED_SUMMARY_ADAPTERS can restate request content
  * (`answers=`, `first_error=` quote the model's output and the API's error
  * text), so only its status tokens (counts, cost, `stopped=`, a failed-id
- * COUNT) are kept. Idempotent: sanitizing a stored summary returns it unchanged.
+ * COUNT) are kept. A failed `image-api` summary quotes free model or gateway
+ * text, which can itself look like tokens, so none of it is kept; a done one is
+ * the script's own facts and stays (without `state`, it counts as failed).
+ * Idempotent: sanitizing a stored summary returns it unchanged.
  */
-export function ledgerSummary(adapter: string, summary: unknown): string {
+export function ledgerSummary(adapter: string, summary: unknown, state: LedgerEntry["state"] = "failed"): string {
   if (typeof summary !== "string") return "";
   if (!SANITIZED_SUMMARY_ADAPTERS.has(adapter)) return summary.slice(0, SUMMARY_MAX);
+  if (adapter === IMAGE_API) {
+    return state === "done" ? summary.slice(0, SUMMARY_MAX) : `${IMAGE_API}: failed (the reason is only in the job result)`;
+  }
   const legacy = adapter === "gemini";
   const prefix = legacy ? (/^gemini(?: vision)?:/.exec(summary)?.[0] ?? "gemini:") : `${adapter}:`;
   const code = /exited with code (-?\d+)/.exec(summary)?.[1];
@@ -235,7 +243,7 @@ function coerceEntry(o: unknown): LedgerEntry | null {
       outputTokens: n(x.outputTokens),
       costUsd: n(x.costUsd),
       ...((n(x.unknownCalls) ?? 0) > 0 ? { unknownCalls: n(x.unknownCalls)! } : {}),
-      costIsEstimate: true,
+      costIsEstimate: x.costIsEstimate !== false,
     };
   }
   return {

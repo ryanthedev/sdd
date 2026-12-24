@@ -11,7 +11,7 @@ import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
-import type { DispatchOpts } from "../types.ts";
+import { InvalidParamsError, type DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
@@ -581,7 +581,7 @@ export function createDispatchTool(
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
-        const code = e instanceof BudgetRefused ? e.code : e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
+        const code = e instanceof BudgetRefused || e instanceof InvalidParamsError ? e.code : e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
         return err(`dispatch failed: ${friendlyMessage(e)}`, { code });
       }
     },

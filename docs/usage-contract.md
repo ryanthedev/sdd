@@ -21,7 +21,7 @@ interface UsageRecord {
   outputTokens: number | null;
   costUsd: number | null;      // list price x tokens; null = unknown, NEVER rendered as $0
   unknownCalls?: number;       // calls priced at the flat $0.25 fail-closed charge (already inside costUsd); each such job counts as unknownCostJobs
-  costIsEstimate: true;        // it is an estimate from list price, not a bill
+  costIsEstimate: boolean;     // false only when costUsd is the amount the provider reported (image-api); otherwise true
 }
 ```
 
@@ -183,8 +183,10 @@ Decision batches retain their separate concurrency rules above.
 The bundled script prints `SDD_IMAGE_API_USAGE:{json}` lines and the last one counts:
 
 - `calls: 0` when nothing was sent (missing key, bad input, connection refused). Free.
-- `calls: 1` with the cost the gateway reported. `costIsEstimate` stays `true` because the record type fixes it.
+- `calls: 1` with the cost the gateway reported. `costIsEstimate` is `false`, because this is the charged amount.
 - `calls: 1` with `costUsd: null` when a request was sent and no cost came back: a dropped connection, a timeout, a cancelled job, or any HTTP error, including 401 and 402. The settlement rule above then charges the greater of the estimate and $0.25, so a refused request can count more than it cost.
+
+A failed job's ledger `summary` is a fixed text: the real one can quote the model or the gateway, and stays in the job result only. A done summary holds the model, size, cost, seconds, generation id and path.
 
 The budget block is `image-api`. It has no built-in default, so without one every job is refused.
 

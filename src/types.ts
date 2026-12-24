@@ -29,6 +29,14 @@ export const ERROR_CODES = [
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
+/**
+ * The caller asked for something the adapter cannot do. An `estimateCost` that
+ * throws this still refuses the job, but as `invalid_params`, not as a budget problem.
+ */
+export class InvalidParamsError extends TypeError {
+  readonly code = "invalid_params";
+}
+
 export interface AdapterResult {
   status: "done" | "failed";
   summary: string;
@@ -327,6 +335,6 @@ export interface UsageRecord {
   costUsd: number | null;
   /** Calls priced at the flat fail-closed charge (already inside `costUsd`); absent/0 = none. */
   unknownCalls?: number;
-  /** Always true: list price x tokens, an estimate and not a bill. */
-  costIsEstimate: true;
+  /** False only when `costUsd` is the amount the provider itself reported; otherwise an estimate or unknown. */
+  costIsEstimate: boolean;
 }

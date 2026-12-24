@@ -31,7 +31,7 @@ import { readAdapterLimits } from "../lib/limits.ts";
 import { agyModelPinsEffort, type ProfileTarget, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import { runGate } from "../tools/gate.ts";
 import { findAdapter, listAdapters, type Runtime } from "../tools/runtime.ts";
-import type { DispatchOpts, UsageSnapshot } from "../types.ts";
+import { InvalidParamsError, type DispatchOpts, type UsageSnapshot } from "../types.ts";
 import type {
   AdapterSummary,
   CooldownRecord,
@@ -302,7 +302,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         }
         jobId = rt.jobStore.dispatch(unit, input.prompt, dispatchOpts);
       } catch (e) {
-        throw new DaemonExecutorError(e instanceof BudgetRefused ? e.code : "dispatch_failed", e instanceof Error ? e.message : String(e));
+        throw new DaemonExecutorError(e instanceof BudgetRefused || e instanceof InvalidParamsError ? e.code : "dispatch_failed", e instanceof Error ? e.message : String(e));
       }
 
       // `wait` clamps each call to the store's max timeout; loop until terminal.

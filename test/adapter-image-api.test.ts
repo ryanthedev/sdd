@@ -1,6 +1,6 @@
 /** image-api adapter: the pure half (argv, parameter rules, estimates, parsing) and its place in routing. */
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as imageApi from "../src/adapters/image-api.ts";
@@ -194,8 +194,8 @@ describe("parseUsage", () => {
     const start = line({ model: "seedream-5.5", calls: 0, costUsd: null });
     const sent = line({ model: "seedream-5.5", calls: 1, costUsd: null });
     expect(parseUsage(start)).toMatchObject({ calls: 0 });
-    expect(parseUsage(start + sent)).toMatchObject({ model: "seedream-5.5", calls: 1, costUsd: null });
-    expect(parseUsage(start + sent + line({ model: "seedream-5.5", calls: 1, costUsd: 0.0351 }))).toMatchObject({ calls: 1, costUsd: 0.0351 });
+    expect(parseUsage(start + sent)).toMatchObject({ model: "seedream-5.5", calls: 1, costUsd: null, costIsEstimate: true });
+    expect(parseUsage(start + sent + line({ model: "seedream-5.5", calls: 1, costUsd: 0.0351 }))).toMatchObject({ calls: 1, costUsd: 0.0351, costIsEstimate: false });
   });
   test("no line means nothing was sent; an unreadable line stays unknown", () => {
     expect(parseUsage("")).toMatchObject({ calls: 0, costUsd: null });
@@ -203,7 +203,19 @@ describe("parseUsage", () => {
   });
 });
 
-describe("dispatch dry run", () => {
+describe("dispatch", () => {
+  // No key and no user config, so a refusal that ever broke could still not buy a picture.
+  const saved = { key: process.env.AI_GATEWAY_API_KEY, xdg: process.env.XDG_CONFIG_HOME };
+  beforeAll(() => {
+    delete process.env.AI_GATEWAY_API_KEY;
+    process.env.XDG_CONFIG_HOME = join(dir, "no-config");
+  });
+  afterAll(() => {
+    if (saved.key !== undefined) process.env.AI_GATEWAY_API_KEY = saved.key;
+    if (saved.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved.xdg;
+  });
+
   const dry = async (budget: object, extra: object = {}) => {
     mkdirSync(join(dir, "state"), { recursive: true });
     const budgetPath = join(dir, "budget.json");
@@ -216,7 +228,7 @@ describe("dispatch dry run", () => {
       adapter: "image-api", prompt: "a cat", cwd: dir, outputPath: out, dryRun: true, ...extra,
     });
     expect(rt.jobStore.list()).toEqual([]);
-    return result.structuredContent;
+    return { ...result.structuredContent, content: result.content };
   };
 
   test("prices the job against the image-api budget block", async () => {
@@ -228,6 +240,25 @@ describe("dispatch dry run", () => {
     const result = await dry({});
     expect(result).toMatchObject({ budget: { allowed: false } });
     expect(JSON.stringify(result)).toContain("budget not configured");
+  });
+  test("a real dispatch is refused without a budget block: no job, no ledger line", async () => {
+    const result = await dry({}, { dryRun: false });
+    expect(result).toMatchObject({ code: "budget_refused" });
+    expect(JSON.stringify(result)).toContain("budget not configured");
+    expect(existsSync(join(dir, "state", "ledger.jsonl"))).toBe(false);
+  });
+  test("a wrong parameter or model is reported as such, not as a budget problem, and never runs", async () => {
+    const budget = { "image-api": { dailyUsd: 2, monthlyUsd: 20 } };
+    for (const [extra, why] of [
+      [{ params: { size: "1024x1024" } }, "does not apply to nano-banana-3"], [{ model: "dall-e" }, "unknown model"],
+    ] as const) {
+      for (const dryRun of [true, false]) {
+        const result = await dry(budget, { ...extra, dryRun });
+        expect(result).toMatchObject({ code: "invalid_params" });
+        expect(JSON.stringify(result)).toContain(why);
+        expect(JSON.stringify(result)).not.toContain("budget");
+      }
+    }
   });
   test("auto routing takes it only with allowMetered, even when a profile lists it", async () => {
     writeFileSync(join(dir, "router.json"), JSON.stringify({ profiles: { pics: { targets: ["image-api"] } } }));

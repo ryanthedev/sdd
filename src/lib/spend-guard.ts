@@ -1,6 +1,6 @@
 import type { WorkUnit } from "../adapters/types.ts";
 import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
-import type { DispatchOpts, UsageRecord } from "../types.ts";
+import { InvalidParamsError, type DispatchOpts, type UsageRecord } from "../types.ts";
 import type { BillingTier } from "./credit-policy.ts";
 import { MAX_JOB_TIMEOUT_MS, type JobStoreOptions } from "./jobs.ts";
 import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD } from "./ledger.ts";
@@ -64,6 +64,8 @@ function checkSpend(
       };
     });
   } catch (error) {
+    // Still a refusal: throwing starts no job. Only the name of the problem differs.
+    if (error instanceof InvalidParamsError) throw error;
     return { estimateUsd, budget: {
       provider, allowed: false, limits: null, spend: null, capUsd: 0,
       reason: `${provider} budget unavailable: ${String(error)}`,

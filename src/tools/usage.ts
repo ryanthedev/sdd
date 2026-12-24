@@ -319,7 +319,7 @@ function recentRows(rt: Runtime, adapter: string | undefined, n: number, account
     durationMs: e.durationMs,
     costUsd: e.usage?.costUsd ?? null,
     // Re-sanitize on read: rows written before the privacy cap may hold answers/error text.
-    summary: ledgerSummary(e.adapter, e.summary),
+    summary: ledgerSummary(e.adapter, e.summary, e.state),
   }));
   if (rows.length === 0) {
     return ok(`no ledger rows${adapter ? ` for ${adapter}` : ""}.`, { rows });

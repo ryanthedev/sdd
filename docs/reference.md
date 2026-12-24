@@ -279,7 +279,7 @@ dispatch({ "adapter": "image-api", "model": "seedream-5.5", "prompt": "Extend th
 | `seedream-5.5` | `bytedance/seedream-5.5` | `size` (default `2048x864`): 921600 to 8294400 pixels, ratio 1:16 to 16:1 |
 | `gpt-image-2.6` | `openai/gpt-image-2.6-sunburst` | `size` (default `2048x864`): edges multiples of 16, longest edge at most 3840, ratio at most 3:1, 655360 to 8294400 pixels; `quality` `low`\|`medium`\|`high` (default `high`) |
 
-The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is required and ends in `.png`. `images[]` takes up to 10 pictures. The prompt reaches the image model unchanged, so `outputSchema` is refused. `readOnly` and `isolation` are refused too.
+The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is required and ends in `.png`. `images[]` takes up to 10 pictures, at most 30 MB each and 60 MB together. The prompt reaches the image model unchanged, so `outputSchema` is refused. `readOnly` and `isolation` are refused too.
 
 **Estimated prices.** These come from calls measured on 2026-12-24 and are rounded up. They are estimates for the budget check, not a price list. Preview one with `dryRun: true`.
 
@@ -291,13 +291,13 @@ The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is
 
 **What a job does**
 
-- It sends exactly one request: no retry, no redirect, no other model. It waits up to 10 minutes for the reply.
+- It sends exactly one request: no retry, no redirect, no other model. It waits up to 10 minutes for the reply and reads at most 200 MB of it.
 - `done` means a PNG is at `outputPath`. The summary gives the model, real size, real cost and seconds.
 - A paid picture is kept even when the job fails. If it has the wrong size (`nano-banana-3`: more than 2% off the aspect), the job is `failed`, and the summary and `artifacts` name the saved file. A JPEG or WebP reply also fails and is saved beside `outputPath` under its own extension.
-- If the connection fails after sending, the summary says the request may have been billed.
+- If the connection fails after sending, or the reply is too large, the summary says the request may have been billed.
 - Auto routing never picks it: no built-in profile lists it, and its billing tier is `metered`. If you add it to a profile, auto routing also needs `allowMetered: true`.
 
-To compare models, start one dispatch per model side by side, each with its own `outputPath`.
+To compare models, start one dispatch per model side by side, each with its own `outputPath`. The [`image-generation`](../skills/image-generation/SKILL.md) skill covers choosing a model and writing the prompt.
 
 ## Decision providers (`decide`)
 

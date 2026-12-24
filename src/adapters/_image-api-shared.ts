@@ -4,6 +4,8 @@
  * the price estimate and the names of the lines the script prints. No I/O, so
  * the dispatch refusal, the dry-run estimate and the script always agree.
  */
+import { InvalidParamsError } from "../types.ts";
+
 export const IMAGE_API = "image-api";
 export const KEY_NAME = "AI_GATEWAY_API_KEY";
 export const MAX_INPUT_IMAGES = 10;
@@ -48,7 +50,7 @@ export type ImageSettings =
   | { model: "gpt-image-2.6"; size: Size; quality: Quality };
 
 function refuse(message: string): never {
-  throw new TypeError(`${IMAGE_API}: ${message}`);
+  throw new InvalidParamsError(`${IMAGE_API}: ${message}`);
 }
 
 export function sizeText({ width, height }: Size): string {
@@ -93,7 +95,7 @@ function resolveSize(model: "seedream-5.5" | "gpt-image-2.6", raw: unknown): Siz
   return { width, height };
 }
 
-/** Validate `model` + `params` and fill in the defaults. Throws a TypeError naming the problem. */
+/** Validate `model` + `params` and fill in the defaults. Throws an InvalidParamsError naming the problem. */
 export function resolveSettings(rawModel: unknown, params: Readonly<Record<string, unknown>> = {}): ImageSettings {
   const model = resolveModel(rawModel);
   const allowed = MODEL_PARAMS[model];

@@ -154,7 +154,7 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 | Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
-| Make or edit a picture by API key (metered) | `image-api` + `outputPath`; for an ensemble run one dispatch per model side by side. Models and prompting: [`references/image-models.md`](references/image-models.md) |
+| Make or edit a picture by API key (metered) | `image-api` + `outputPath`; for an ensemble run one dispatch per model side by side. Models and prompting: the [`image-generation`](../image-generation/SKILL.md) skill |
 | Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
 | Rank, filter, dedupe, or classify many items (text, JSON, images, audio, video, PDFs) with probabilities | `decide` (in-process; `gemini-decision-2` or `gpt-6-luna`), or the `sdd:decision-judge` subagent; see [Typed decisions](#typed-decisions-decide) |
