@@ -1,6 +1,6 @@
 # Harness roster — capabilities & auth
 
-A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all eleven, and reports a `kinds` list for any harness that does more than one thing.
+A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all twelve, and reports a `kinds` list for any harness that does more than one thing.
 
 The load-bearing distinction: **a harness that shows up in `list_adapters` with `binaryPresent: true` is INSTALLED, not necessarily USABLE.** `binaryPresent` is a `Bun.which` PATH check and nothing more — it cannot see whether the CLI is logged in, has an active subscription, or has an API key in the environment. The honest way to tell whether a harness will actually run is `check_adapter(name)`, which runs a real minimal probe through the dispatch path and reports what happened. See [Auth is not presence](#auth-is-not-presence) below.
 
@@ -27,6 +27,7 @@ By default every agent harness runs permissively (so it can act headlessly witho
 | `agy` + `kind:"image"` | Nano Banana image generation (built into agy), `agy --print` | `agy` | Text prompt → exactly one PNG saved to an explicit absolute path | agy's own login flow (same as `agy`) |
 | `codex` + `kind:"image"` | codex's `imagegen` system skill → built-in `image_gen` tool, `codex exec` | `codex` | Text prompt → exactly one PNG saved to an explicit absolute path | codex's own login flow (same as `codex`) |
 | `grok` + `kind:"image"` | grok's `imagine` skill → built-in `image_gen`/`image_edit`, `grok -p` | `grok` | Text prompt → exactly one PNG saved to an explicit absolute path | same env key as `grok` |
+| `image-api` | Vercel AI Gateway, via the bundled `assets/image-api.ts` | `bun` (name ≠ binary) | Text prompt, plus up to 10 `images[]` → exactly one PNG at `outputPath`; `model` `nano-banana-3`, `seedream-5.5` or `gpt-image-2.6`. Metered; parameters and prices in [`docs/reference.md`](../../../docs/reference.md#pictures-by-api-key-image-api) | `AI_GATEWAY_API_KEY` in the environment or `~/.config/sdd/.env`, and an `image-api` budget block |
 | `agy` + `kind:"vision"` | agy's vision model (default `gemini-4-carbon-high`), `agy --print --sandbox` | `agy` | Transcript + keyframes (`addDir`, read-only) → one fused-understanding JSON at `outputPath` | agy's own login flow (same as `agy`) |
 
 ### Video pipeline
@@ -70,6 +71,7 @@ They differ along two axes:
 | `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own file reads, including under `readOnly` |
 | `agy` `image` / `vision`, `grok` | none | Refused with `unsupported_modality` |
+| `image-api` | `image` | Up to 10 PNG, JPEG or WebP pictures |
 | `whisper`, `shazam` | `audio` | Exactly one file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | Exactly one file, used in place of the prompt-as-path |
 
@@ -96,6 +98,7 @@ One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without
 `binaryPresent` answers exactly one question: is the CLI binary on `PATH`? It says nothing about whether a dispatch will succeed, because every harness has a second gate that PATH can't see:
 
 - **Env-key adapters** (`grok`, `kimi`, `qwen`, `mistral`) fail at spawn time if their key (`XAI_API_KEY`/`GROK_API_KEY`/`GROK_DEPLOYMENT_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY`) is unset in the environment the server inherited, and report the missing key by name in their `failed` summary.
+- **`image-api`** needs `AI_GATEWAY_API_KEY` too, and a missing key fails the job before anything is sent, so it costs nothing.
 - **Login-flow harnesses** (`codex`, `agy` — including their `image`/`vision` kinds, which share the same binary and account) fail if the underlying CLI isn't logged in or the subscription/quota is inactive.
 - **The video-pipeline adapters** (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) have no auth gate at all — but they are also not managed by `bun install`, so their gate is the preflight check (`bun run src/lib/preflight.ts`), not `check_adapter`.
 
@@ -106,7 +109,7 @@ None of this is visible to `list_adapters`. The honest verification is **`check_
 | `ok` | Binary present **and** the live probe completed — the harness ran and is authenticated. The reliable signal. |
 | `failed` | Binary present but the probe failed; `detail` carries the CLI's own error text (typically an auth / subscription / quota message, tailed from the job log where stderr lands). |
 | `timeout` | Probe still running at the timeout — inconclusive (slow model, network, or a hang); the probe job is cancelled. Retry with a larger `timeoutMs`. |
-| `present_unverified` | Binary present but the adapter opts out of automatic probing (`probeable: false`): `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` — a probe would hit the network or run a slow transcode, and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` their `buildArgs` demand. Dispatch a real job to confirm. Every agent harness is probeable. |
+| `present_unverified` | Binary present but the adapter opts out of automatic probing (`probeable: false`): `image-api` (a probe would buy a picture), `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` — a probe would hit the network or run a slow transcode, and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` their `buildArgs` demand. Dispatch a real job to confirm. Every agent harness is probeable. |
 | `missing` | Binary not on `PATH` — not installed. |
 
 `check_adapter(adapter, timeoutMs?, cwd?)` defaults to a 60s probe timeout (clamped to the JobStore wait cap). Before you rely on a harness you have **not** already exercised this session, check it.
@@ -121,6 +124,7 @@ A job's terminal state is decided by exit code **and** the adapter's `parseResul
 | `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: stopped with no verdict: it auto-denied a tool needing the "<permission>" permission`, `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), and `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
 | `agy` `kind:"image"` | `AGY_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. A marker with no file on disk → `failed`. |
 | `codex` `kind:"image"` | `CODEX_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. Same shared contract (`src/lib/image-contract.ts`), same on-disk proof. |
+| `image-api` | `IMAGE_SAVED: <absolute path>` plus a `SDD_IMAGE_API_RESULT:` line, the PNG on disk, and the requested size (`nano-banana-3`: the requested aspect within 2%). A paid picture that misses this is `failed` but kept, and named in `artifacts`. |
 | `agy` `kind:"vision"` | `AGY_VISION_SAVED: <absolute path>` **and** the JSON must exist on disk. Same last-match rule; a marker with no file → `failed`. |
 | `yt-dlp` | An absolute `.wav` path on yt-dlp's own `--print after_move:filepath` line (plus a labelled `SDD_VIDEO_PATH:` line for the retained video), and the file must exist on disk. No path line → `failed` even on exit 0. |
 | `whisper` | An `output_dir` scraped from mlx-whisper's `Args: {...}` line, with **both** `transcript.srt` and `transcript.txt` present on disk. Missing either → `failed`. |

@@ -178,6 +178,16 @@ For missing usage or a null billed cost, settlement records the greater of the e
 $0.25, with `unknownCalls` marking the estimate. Explicit zero calls with null cost remain free.
 Decision batches retain their separate concurrency rules above.
 
+### `image-api`
+
+The bundled script prints `SDD_IMAGE_API_USAGE:{json}` lines and the last one counts:
+
+- `calls: 0` when nothing was sent (missing key, bad input, connection refused). Free.
+- `calls: 1` with the cost the gateway reported. `costIsEstimate` stays `true` because the record type fixes it.
+- `calls: 1` with `costUsd: null` when a request was sent and no cost came back: a dropped connection, a timeout, a cancelled job, or any HTTP error, including 401 and 402. The settlement rule above then charges the greater of the estimate and $0.25, so a refused request can count more than it cost.
+
+The budget block is `image-api`. It has no built-in default, so without one every job is refused.
+
 ## 5. Governor state.json addition
 
 ```jsonc

@@ -154,6 +154,7 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 | Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
+| Make or edit a picture by API key (metered) | `image-api` + `outputPath`; for an ensemble run one dispatch per model side by side. Models and prompting: [`references/image-models.md`](references/image-models.md) |
 | Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
 | Rank, filter, dedupe, or classify many items (text, JSON, images, audio, video, PDFs) with probabilities | `decide` (in-process; `gemini-decision-2` or `gpt-6-luna`), or the `sdd:decision-judge` subagent; see [Typed decisions](#typed-decisions-decide) |
@@ -225,7 +226,7 @@ Call `list_adapters` before dispatching to confirm the adapter's underlying CLI 
 - `ok` — installed **and** authenticated; the reliable green light.
 - `failed` — installed but the probe failed; `detail` carries the CLI's own auth/quota/subscription error text.
 - `timeout` — inconclusive (slow model, network, or hang); the probe job is cancelled — retry with a larger `timeoutMs`.
-- `present_unverified` — the adapter opts out of automatic probing (`probeable: false`): `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`, because a probe would bill a real generation, hit the network, or run a slow transcode — and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` they require. Confirm these by dispatching a real job. Every agent harness is probeable and gets the real liveness+auth probe.
+- `present_unverified` — the adapter opts out of automatic probing (`probeable: false`): `image-api`, `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`, because a probe would bill a real generation, hit the network, or run a slow transcode — and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` they require. Confirm these by dispatching a real job. Every agent harness is probeable and gets the real liveness+auth probe.
 - `missing` — binary not on `PATH`; not installed.
 
 Full per-harness capability + auth table: [`references/harnesses.md`](references/harnesses.md).

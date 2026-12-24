@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 17 MCP tools, 11 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
+Detailed reference for `sdd`'s 17 MCP tools, 12 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
 
 ## Why not a shell one-liner?
 
@@ -199,9 +199,9 @@ The file is strict JSON; the comments below are annotations only. Every key is o
 
 Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, which beats the built-in. A `profiles` entry without a usable `targets` list overrides only `description`, `readOnly`, and `kind` of an existing profile. Legacy `routeOrder` keeps each named adapter's built-in target defaults, adds bare targets for adapters the profile lacks, and never touches `fast`, `deep`, `vision`, or `image`. A config with only `routeOrder` routes exactly as before profiles existed.
 
-## The 11 adapters
+## The 12 adapters
 
-One adapter maps to one underlying CLI. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` and `grok` have `default`/`image`).
+One adapter maps to one underlying CLI. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` and `grok` have `default`/`image`; `image-api` has only `image`).
 
 | Group | Adapter | What it runs |
 |---|---|---|
@@ -210,6 +210,7 @@ One adapter maps to one underlying CLI. Tools that do more than one job expose e
 | | `agy` | Review / implement. Supports `model` (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`), `effort` (`low..max`), `readOnly` (reads files by exact path only (agy reports no listing or search tool); no shell, writes, MCP or URL fetches; plan files may still land under `~/.gemini/antigravity-cli/brain/`, unverified under the deny list), and `addDir` |
 | | `grok`, `kimi`, `qwen`, `mistral` | Second opinions from xAI (`grok-4.7`/`4.6`), Moonshot, Alibaba, and Mistral (`readOnly` on `grok`/`mistral`; `model` on `grok`/`kimi`) |
 | Image and vision | `agy` / `codex` / `grok` (`kind: "image"`) | Text-to-PNG generation written to a verified `outputPath` (PNG magic-byte checked) |
+| | `image-api` | Make or edit one PNG by API key through Vercel AI Gateway (`nano-banana-3`, `seedream-5.5`, `gpt-image-2.6`). Metered; see [Pictures by API key](#pictures-by-api-key-image-api) |
 | | `agy` (`kind: "vision"`) | Fuse a video transcript and keyframes into one structured understanding JSON (default `gemini-4-carbon-high`) |
 | Video pipeline | `yt-dlp`, `whisper`, `ffmpeg-frames` | Fetch video, transcribe locally with `mlx-whisper`, extract scene-cut keyframes |
 | | `shazam` | Acoustic-fingerprint song identification (requires `uv`) |
@@ -227,6 +228,7 @@ Modalities are checked against the **resolved kind's capability**, not the harne
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | `images[]`, `audio[]`, `video[]` |
 | `agy#image`, `agy#vision` | none | refused: neither kind reads attachments |
 | `grok` (both kinds) | none | refused: neither kind forwards attachments |
+| `image-api#image` (its default) | `image` | `images[]`, up to 10 PNG, JPEG or WebP pictures to edit or combine |
 | `whisper`, `shazam` | `audio` | exactly one `audio[]` file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | exactly one `video[]` file, used in place of the prompt-as-path |
 
@@ -246,9 +248,56 @@ Spending prepaid plan quota that resets tonight is a very different choice from 
 | `codex` | OpenAI/ChatGPT login | Prepaid plan quota; `usage` shows remaining % and reset time |
 | `agy` | `agy` login | Account-backed; `usage` shows remaining % per Gemini and third-party window (`agy usage`). Fails fast with `QUOTA_EXHAUSTED` (`scope=third-party` or `scope=individual`) plus `resets_in`; move Claude work to `claude` until reset |
 | `grok`, `kimi`, `qwen`, `mistral` | `XAI_API_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY` | Metered per token; fan out deliberately |
+| `image-api` | `AI_GATEWAY_API_KEY` | Metered per picture; needs an `image-api` budget block |
 | `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` | None | Free and local (`shazam` auto-provisions via `uv` on first run) |
 
 Per-CLI flags, capabilities, and gotchas live in [`skills/subagent-driven-development/references/harnesses.md`](../skills/subagent-driven-development/references/harnesses.md), while orchestration rules and recipes live in [`skills/subagent-driven-development/SKILL.md`](../skills/subagent-driven-development/SKILL.md).
+
+## Pictures by API key (`image-api`)
+
+`image-api` makes or edits one picture per job through [Vercel AI Gateway](https://vercel.com/docs/ai-gateway). Every job spends money. The image kinds of `agy`, `codex` and `grok` are separate and unchanged.
+
+```jsonc
+dispatch({ "adapter": "image-api", "model": "seedream-5.5", "prompt": "Extend the beach to the right",
+           "images": ["beach.png"], "outputPath": "/abs/wide.png", "params": { "size": "2048x864" } })
+```
+
+**Setup**
+
+1. Put `AI_GATEWAY_API_KEY` in the environment, or as a line in `~/.config/sdd/.env` (`$XDG_CONFIG_HOME/sdd/.env` when set). That file must be your own regular file, not writable by group or others.
+2. Add a budget block to `~/.config/sdd/budget.json`. There is no built-in default: without the block every job is refused.
+
+```json
+{ "image-api": { "dailyUsd": 2, "monthlyUsd": 20 } }
+```
+
+**Models and parameters.** `params` takes only the parameters of the chosen model. Any other one is refused.
+
+| `model` | Gateway id | `params` |
+|---|---|---|
+| `nano-banana-3` (default) | `google/gemini-nano-banana-3` | `aspect` such as `"16:9"` (default `21:9`), `resolution` `1K`\|`2K`\|`4K` (default `2K`) |
+| `seedream-5.5` | `bytedance/seedream-5.5` | `size` (default `2048x864`): 921600 to 8294400 pixels, ratio 1:16 to 16:1 |
+| `gpt-image-2.6` | `openai/gpt-image-2.6-sunburst` | `size` (default `2048x864`): edges multiples of 16, longest edge at most 3840, ratio at most 3:1, 655360 to 8294400 pixels; `quality` `low`\|`medium`\|`high` (default `high`) |
+
+The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is required and ends in `.png`. `images[]` takes up to 10 pictures. The prompt reaches the image model unchanged, so `outputSchema` is refused. `readOnly` and `isolation` are refused too.
+
+**Estimated prices.** These come from calls measured on 2026-12-24 and are rounded up. They are estimates for the budget check, not a price list. Preview one with `dryRun: true`.
+
+| Model | Estimate per picture |
+|---|---|
+| `nano-banana-3` | 1K $0.06, 2K $0.09, 4K $0.16 |
+| `seedream-5.5` | $0.02 up to 2601123 pixels, $0.035 up to 4624220, $0.06 above; plus $0.01 per input picture |
+| `gpt-image-2.6` | $0.03 up to 1.8 megapixels, $0.07 above; plus $0.015 per input picture |
+
+**What a job does**
+
+- It sends exactly one request: no retry, no redirect, no other model. It waits up to 10 minutes for the reply.
+- `done` means a PNG is at `outputPath`. The summary gives the model, real size, real cost and seconds.
+- A paid picture is kept even when the job fails. If it has the wrong size (`nano-banana-3`: more than 2% off the aspect), the job is `failed`, and the summary and `artifacts` name the saved file. A JPEG or WebP reply also fails and is saved beside `outputPath` under its own extension.
+- If the connection fails after sending, the summary says the request may have been billed.
+- Auto routing never picks it: no built-in profile lists it, and its billing tier is `metered`. If you add it to a profile, auto routing also needs `allowMetered: true`.
+
+To compare models, start one dispatch per model side by side, each with its own `outputPath`.
 
 ## Decision providers (`decide`)
 

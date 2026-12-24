@@ -223,6 +223,7 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
     kimi: "metered",
     qwen: "metered",
     mistral: "metered",
+    "image-api": "metered",
     "yt-dlp": "local",
     whisper: "local",
     "ffmpeg-frames": "local",
