@@ -3,10 +3,12 @@ auto_push = true
 agent_timeout_ms = 600000
 
 [oracle]
-# Checks run on the build Mac (SSH alias `mini`) in a checkout it keeps.
+# Checks run on the build Mac (SSH alias `mini`) in a checkout it keeps, or here when its line is full.
 host = "mini"
 workspace = "persistent"
-verify = "bun install --frozen-lockfile && bun run typecheck && bun test"
+overflow = "local"
+host_setup = "bun install --frozen-lockfile"
+verify = "bun run typecheck && bun test"
 tier = "T0"
 
 [worktree]
