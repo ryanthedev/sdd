@@ -89,10 +89,10 @@ Feeding each result into the next edit redraws the whole picture every time. Dar
 1. Drop the damaged files as inputs. Keep them to look at.
 2. List the changes that are still wanted, each with the area it touches.
 3. Do changes that affect the whole frame, such as light or weather, first and in one request from the master. That result becomes the new master.
-4. Do each local change by section 3, on the running `out.png`. Every area is then redrawn once at most, unless two changes overlap; ask for those two in one request.
+4. Do each local change on the running `out.png`, cheapest way first:
+   - **If you kept the file from the step where the change first appeared**, paste that area across: run `edit_guard.py` with that step file as the model output. It costs nothing and keeps the version the user already accepted. Early steps carry little damage (untested).
+   - **If that area looks damaged, or the file is gone**, ask for the change again by section 3. Ask for overlapping changes in one request.
 5. Compare the end result with the master, not with the last damaged step. Outside all the masks the difference must be 0.
-
-If a change exists only in the damaged version and must be kept exactly, paste that area across with the script instead of asking for it again. It brings its local damage with it.
 
 If the original is gone, start from the earliest step you have.
 
