@@ -1,5 +1,8 @@
 /**
- * grok adapter — xAI Grok Build CLI. Verified against `grok --help`
+ * grok adapter. The `default` kind (text) runs the xAI Grok Build CLI; the media
+ * kinds call xAI's media API directly and live in `_grok-media.ts`.
+ *
+ * The CLI kind was verified against `grok --help`
  * (Grok 0.2.93): the non-interactive one-shot form is `grok -p/--single
  * "<prompt>"`, with the answer on stdout in the default (text) output format.
  * Auth: XAI_API_KEY in the environment, the only key that logs the CLI in
@@ -14,25 +17,19 @@
  * `-m <model>`. Omitting it keeps the CLI's default model
  * (grok-4.20-*-non-reasoning today). Available ids come from `grok models`.
  */
-import type { AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
-import {
-  appendSavePath,
-  injectImageContract,
-  markerFor,
-  parseImageResult,
-  resolveImageOutputPath,
-} from "../lib/image-contract.ts";
+import { image } from "./_grok-media.ts";
 
 export const name = "grok";
 export const supportsReadOnly = true;
 export const readOnlyNote = "temp dirs and the grok home folder stay writable";
 
-function buildGrokArgv(prompt: string, opts: DispatchOpts, allowReadOnly: boolean): string[] {
-  const readOnly = resolveReadOnly(name, opts, allowReadOnly);
+export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
+  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element (a flag
   // placed after the prompt is absorbed as prompt text).
@@ -50,10 +47,6 @@ function buildGrokArgv(prompt: string, opts: DispatchOpts, allowReadOnly: boolea
   if (addDir !== undefined) argv.push("--add-dir", addDir);
   argv.push("-p", prompt);
   return argv;
-}
-
-export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  return buildGrokArgv(prompt, opts, true);
 }
 
 /**
@@ -75,26 +68,8 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
 }
 
 /**
- * Image generation — grok's second kind.
- *
- * VERIFIED, not assumed (2026-07-21, grok 0.2.93). grok ships an `imagine`
- * SKILL (`~/.grok/skills/imagine/SKILL.md`, loaded in this repo per
- * `grok inspect`) documenting two compiled built-in tools, `image_gen` and
- * `image_edit`. Like codex's `imagegen`, none of that is visible to
- * `grok --help` — skills and built-in tools are not the flag surface.
- *
- * The open question when this was first surveyed was WHERE grok writes images,
- * since no path literal exists in the binary. Measured end-to-end, that turned
- * out not to matter: told an absolute destination in the prompt, headless
- * `grok --always-approve -p` wrote a real 1024x1024 PNG to exactly that path
- * and echoed the marker line back. The shared image contract names the path
- * and then stats the file, so a harness default location is irrelevant.
- */
-const IMAGE_MARKER = "GROK_IMAGE_SAVED";
-const IMAGE_MARKER_RE = markerFor(IMAGE_MARKER);
-
-/**
- * Live model-catalog probe via `grok models`. Verified against grok 1.0.77.
+ * Live model-catalog probe via `grok models`. Verified against grok 1.0.77. It
+ * also lists the `grok-imagine-*` models, which only the media kinds take.
  */
 export const readModels: ModelsProbe = {
   transport: "cli-stdout",
@@ -118,21 +93,9 @@ export function parseModels(raw: unknown): ModelInfo[] {
   return out;
 }
 
-function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
-  const outPath = resolveImageOutputPath(name, opts);
-  // Reuse the shared argv assembly; readOnly is rejected because image
-  // generation must write the PNG.
-  return buildGrokArgv(appendSavePath(prompt, outPath), opts, false);
-}
-
 export const capabilities: Record<string, Capability> = {
   [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
-  image: {
-    buildArgs: buildImageArgs,
-    injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
-    parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>
-      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode, stderr, ctx),
-  },
+  image,
 };
 
 /** Review / second opinion is what `grok` means with no `kind`. */
@@ -140,12 +103,11 @@ export const defaultKind = DEFAULT_KIND;
 
 export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
 
-/*
- * NO `modalities` export, deliberately: neither kind forwards `opts.images`
- * (grok 1.0.77 `--help` has no image/attach flag), so advertising image input
- * would let list_adapters and routing promise media grok never receives.
- * Declare it on a capability only once a kind actually attaches the files.
- */
+/** Union over the kinds. The text kind declares none: the CLI has no flag to attach a file. */
+export const modalities: AdapterModalities = { image: true };
+
+/** A priced kind turns automatic probing off for the whole harness (`discover.ts`); said here so the file does not mislead. */
+export const probeable = false;
 
 const _check: MultiAdapterModule = {
   name,
@@ -156,5 +118,7 @@ const _check: MultiAdapterModule = {
   envAllowlist,
   readModels,
   parseModels,
+  modalities,
+  probeable,
 };
 void _check;

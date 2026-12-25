@@ -138,9 +138,14 @@ describe("per-capability modalities on the real adapters", () => {
     expect(unitModalities("codex", "image")).toEqual({ image: true });
   });
 
-  test("grok: no kind forwards images, so no capability declares them", () => {
+  test("grok: the media kinds declare what they send; the text kind declares nothing", () => {
     expect(unitModalities("grok")).toBeUndefined();
-    expect(unitModalities("grok", "image")).toBeUndefined();
+    expect(unitModalities("grok", "image")).toEqual({ image: true });
+  });
+
+  test("kimi and mistral take no attachments", () => {
+    expect(unitModalities("kimi")).toBeUndefined();
+    expect(unitModalities("mistral")).toBeUndefined();
   });
 
   test("flat adapters: the module declaration lands on their single capability", () => {

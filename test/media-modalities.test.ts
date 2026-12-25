@@ -1,7 +1,7 @@
 /**
  * Media modality declarations on the shipped adapters: whisper and shazam
- * (audio), ffmpeg-frames (video), and grok (NONE — it once advertised image,
- * but no grok kind forwards opts.images, so the claim was false and removed). Checks both the raw module export
+ * (audio), ffmpeg-frames (video), and grok (the union of its media kinds; its text
+ * kind takes none). Checks both the raw module export
  * and what discovery threads onto the `Adapter` from the real adapters dir.
  */
 import { expect, test } from "bun:test";
@@ -19,6 +19,7 @@ const ADAPTERS_DIR = join(import.meta.dir, "..", "src", "adapters");
 const EXPECTED: ReadonlyArray<{ name: string; exported: AdapterModalities | undefined; want: AdapterModalities }> = [
   { name: "whisper", exported: whisper.modalities, want: { audio: true } },
   { name: "shazam", exported: shazam.modalities, want: { audio: true } },
+  { name: "grok", exported: grok.modalities, want: { image: true } },
   { name: "ffmpeg-frames", exported: ffmpegFrames.modalities, want: { video: true } },
 ];
 
@@ -47,9 +48,8 @@ test("discovery: modality declarations do not leak onto other media adapters", (
   expect(byName.get("yt-dlp")?.modalities).toBeUndefined();
 });
 
-test("grok declares no input modalities: no kind forwards attachments", () => {
-  expect("modalities" in grok).toBe(false);
-  expect(discovered().get("grok")?.modalities).toBeUndefined();
+test("kimi and mistral declare no input modalities", () => {
+  for (const name of ["kimi", "mistral"]) expect(discovered().get(name)?.modalities).toBeUndefined();
 });
 
 test("discovery: grok keeps its kinds", () => {

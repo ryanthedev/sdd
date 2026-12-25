@@ -567,11 +567,14 @@ describe("modality checks follow the RESOLVED capability, not the harness", () =
     expect(argv[argv.indexOf("-i") + 1]).toBe(join(f.dir, "shot.png"));
   });
 
-  test("grok + images[] is refused: no grok kind forwards images", async () => {
+  test("kimi + images[] is refused, and so is grok's text kind; grok's image kind is named instead", async () => {
     const f = realSetup();
-    const r = await createDispatchTool(f.rt).handler({ adapter: "grok", prompt: "p", cwd: f.dir, images: ["shot.png"] });
-    expect(payload(r).code).toBe("unsupported_modality");
-    expect(payload(r).supporting).not.toContain("grok");
+    for (const adapter of ["kimi", "grok"]) {
+      const r = await createDispatchTool(f.rt).handler({ adapter, prompt: "p", cwd: f.dir, images: ["shot.png"] });
+      expect(payload(r).code).toBe("unsupported_modality");
+      expect(payload(r).supporting).not.toContain(adapter);
+      expect(payload(r).supporting).toContain("grok#image");
+    }
   });
 });
 

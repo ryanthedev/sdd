@@ -227,7 +227,8 @@ Modalities are checked against the **resolved kind's capability**, not the harne
 | `codex` (`default` and `image`) | `image` | `images[]` (attached with `-i`; a path containing a comma is refused) |
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | `images[]`, `audio[]`, `video[]` |
 | `agy#image`, `agy#vision` | none | refused: neither kind reads attachments |
-| `grok` (both kinds) | none | refused: neither kind forwards attachments |
+| `grok` (`default`) | none | refused: the CLI cannot attach a file |
+| `grok#image` | `image` | `images[]`, up to 5 PNG, JPEG or WebP pictures to edit or combine |
 | `image-api#image` (its default) | `image` | `images[]`, up to 10 PNG, JPEG or WebP pictures to edit or combine |
 | `whisper`, `shazam` | `audio` | exactly one `audio[]` file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | exactly one `video[]` file, used in place of the prompt-as-path |
