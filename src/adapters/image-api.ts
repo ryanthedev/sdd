@@ -18,22 +18,15 @@
  * a `calls: 0` usage line first and `calls: 1` with an unknown cost right before
  * it sends, so a killed job is still charged and one that never sent is free.
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { isJsonObject } from "../lib/json-schema.ts";
-import { markerFor, parseImageResult, resolveImageOutputPath } from "../lib/image-contract.ts";
-import { realpathOrNearest, resolveMediaPaths, resolveReadOnly } from "../lib/path-barricade.ts";
+import { markerFor, resolveImageOutputPath } from "../lib/image-contract.ts";
+import { resolveMediaPaths } from "../lib/path-barricade.ts";
 import {
-  ERROR_CODES,
   InvalidParamsError,
   type AdapterModalities,
-  type AdapterResult,
   type CostEstimate,
   type DispatchOpts,
   type ModelInfo,
   type ParamSchema,
-  type UsageRecord,
 } from "../types.ts";
 import {
   DEFAULT_MODEL,
@@ -52,8 +45,8 @@ import {
   USAGE_MARKER,
   type ImageSettings,
 } from "./_image-api-shared.ts";
-import type { Capability, MultiAdapterModule, RunContext } from "./types.ts";
-import { parseUsageMarker } from "./_usage-marker.ts";
+import { paidResultParser, paidUsageParser, refuseAgentOpts, refuseOverwritingInput, scriptArgv } from "./_paid-media.ts";
+import type { Capability, MultiAdapterModule } from "./types.ts";
 
 export const name = IMAGE_API;
 export const binary = "bun";
@@ -94,13 +87,7 @@ function refuse(message: string): never {
 
 /** The checks a dry run shares with a real dispatch. Pure: touches no file. */
 function resolveRequest(opts: DispatchOpts): { settings: ImageSettings; inputImages: number } {
-  resolveReadOnly(name, opts, false);
-  if (opts.outputSchema !== undefined) {
-    refuse("outputSchema is not supported: it would change the prompt, and a picture cannot answer it");
-  }
-  if (opts.isolation !== undefined) {
-    refuse("isolation is not supported: the paid picture would be deleted with the temporary worktree");
-  }
+  refuseAgentOpts(name, "picture", opts);
   const images: unknown = opts.images ?? [];
   if (!Array.isArray(images)) return refuse("images must be an array of paths");
   if (images.length > MAX_INPUT_IMAGES) refuse(`at most ${MAX_INPUT_IMAGES} input pictures, got ${images.length}`);
@@ -117,10 +104,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const { settings } = resolveRequest(opts);
   const outPath = resolveImageOutputPath(name, opts);
   const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
-  const realOut = realpathOrNearest(outPath);
-  if (images.some((image) => realpathOrNearest(image) === realOut)) {
-    refuse(`outputPath is one of the input pictures and would overwrite it: ${outPath}`);
-  }
+  refuseOverwritingInput(name, outPath, images, "pictures");
 
   const flags = ["--model", settings.model];
   if (settings.model === "nano-banana-3") flags.push("--aspect", settings.aspect, "--resolution", settings.resolution);
@@ -129,16 +113,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   flags.push("--out", outPath);
   for (const image of images) flags.push("--image", image);
 
-  return [
-    "bun",
-    `--config=${assetPath("empty-bunfig.toml")}`,
-    "--no-env-file",
-    "run",
-    assetPath("image-api.ts"),
-    ...flags,
-    "--", // the prompt may start with "-"
-    prompt,
-  ];
+  return scriptArgv("image-api.ts", flags, prompt);
 }
 
 /** Identity: the prompt goes to the image model exactly as the caller wrote it. */
@@ -146,69 +121,9 @@ export function injectContract(prompt: string): string {
   return prompt;
 }
 
-export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
-  const report = lastReport(stdout);
-  if (exitCode !== 0 && typeof report?.message === "string") {
-    const saved = report.path;
-    return {
-      status: "failed",
-      summary: `${name}: ${report.message}`,
-      artifacts: typeof saved === "string" && existsSync(saved) ? [saved] : [],
-      raw: stdout,
-      // Always set, so text from the image model can never be read as a quota wall.
-      errorCode: ERROR_CODES.find((code) => code === report.errorCode) ?? "unknown",
-    };
-  }
-  const result = parseImageResult(name, SAVED_RE, stdout, exitCode, stderr, ctx);
-  if (result.status !== "done") return result;
-  if (typeof report?.message !== "string") {
-    return {
-      ...result,
-      status: "failed",
-      summary: `${name}: missing ${RESULT_MARKER} marker in output (silent-misparse backstop)`,
-      errorCode: "contract_missing",
-    };
-  }
-  return { ...result, summary: `${name}: ${report.message}` };
-}
+export const parseResult = paidResultParser({ name, savedMarker: SAVED_RE, resultMarker: RESULT_MARKER, extensions: [".png"] });
 
-/**
- * The script writes a usage line synchronously before it sends anything, so
- * output without one means nothing was sent. A line that is there but cannot be
- * read stays null, which the budget charges as an unknown cost.
- */
-export function parseUsage(stdout: string): UsageRecord | null {
-  const usage = parseUsageMarker(stdout, USAGE_MARKER);
-  // A cost in the line is the one the gateway charged, not an estimate.
-  if (usage) return { ...usage, costIsEstimate: usage.costUsd === null };
-  if (stdout.includes(USAGE_MARKER)) return null;
-  return {
-    model: null, calls: 0, items: null, ok: null, failed: null,
-    inputTokens: null, outputTokens: null, costUsd: null, costIsEstimate: true,
-  };
-}
-
-function lastReport(stdout: string): Record<string, unknown> | undefined {
-  const prefix = `${RESULT_MARKER}:`;
-  const line = stdout.split("\n").findLast((candidate) => candidate.startsWith(prefix));
-  if (line === undefined) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(line.slice(prefix.length));
-    return isJsonObject(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** A file bundled in `assets/`: under $CLAUDE_PLUGIN_ROOT, else relative to this module. */
-function assetPath(file: string): string {
-  const root = process.env.CLAUDE_PLUGIN_ROOT;
-  if (root) {
-    const candidate = join(root, "assets", file);
-    if (existsSync(candidate)) return candidate;
-  }
-  return fileURLToPath(new URL(`../../assets/${file}`, import.meta.url));
-}
+export const parseUsage = paidUsageParser(USAGE_MARKER);
 
 const image: Capability = { paramSchema, estimateCost, buildArgs, injectContract, parseResult, parseUsage, modalities };
 export const capabilities: Record<string, Capability> = { image };

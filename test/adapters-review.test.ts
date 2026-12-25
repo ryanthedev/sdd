@@ -155,6 +155,8 @@ test("grok still ignores effort — it does not validate the value, so a passthr
 test("grok supports readOnly, addDir, and parseModels; image kind rejects readOnly", () => {
   expect(grok.buildArgs("review", { readOnly: true, addDir: "/abs/d" })).toEqual([
     "grok",
+    "--sandbox",
+    "read-only",
     "--permission-mode",
     "plan",
     "--add-dir",
@@ -163,6 +165,9 @@ test("grok supports readOnly, addDir, and parseModels; image kind rejects readOn
     "review",
   ]);
   expect(() => grok.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", readOnly: true })).toThrow(TypeError);
+  expect(discoverAdapters(join(import.meta.dir, "../src/adapters")).find((a) => a.name === "grok")?.readOnlyNote).toBe(
+    "temp dirs and the grok home folder stay writable",
+  );
 
   const sample = [
     "You are using XAI_API_KEY.",

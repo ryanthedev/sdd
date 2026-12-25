@@ -1000,12 +1000,21 @@ export class JobStore {
     const { job, adapter } = tracked;
     const stdout = tracked.stdout.toString();
     const stderr = tracked.stderr.toString();
+    /** What a job we ended leaves for recovery, as a suffix for its summary. */
+    const note = (): string => {
+      try {
+        const text = adapter.terminatedNote?.(stdout);
+        return text ? `; ${text}` : "";
+      } catch {
+        return "";
+      }
+    };
 
     if (tracked.timedOut) {
       job.state = "failed";
       job.result = {
         status: "failed",
-        summary: `timed out after ${tracked.timeoutMs}ms`,
+        summary: `timed out after ${tracked.timeoutMs}ms${note()}`,
         artifacts: [],
         raw: stdout,
         errorCode: "timeout",
@@ -1017,7 +1026,7 @@ export class JobStore {
       job.state = "failed";
       job.result = {
         status: "failed",
-        summary: `terminated by signal ${signal}`,
+        summary: `terminated by signal ${signal}${note()}`,
         artifacts: [],
         raw: stdout,
         errorCode: "cancelled",
@@ -1034,7 +1043,7 @@ export class JobStore {
       job.state = "failed";
       job.result = {
         status: "failed",
-        summary: `cancelled (exit code ${exitCode})`,
+        summary: `cancelled (exit code ${exitCode})${note()}`,
         artifacts: [],
         raw: stdout,
         errorCode: "cancelled",

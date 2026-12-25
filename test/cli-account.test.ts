@@ -78,6 +78,18 @@ test("private env files, login guidance and secret-free status", async () => {
   expect(status.out).not.toContain("SECRET");
 });
 
+test("the grok env file names XAI_API_KEY, the only key that logs grok in", async () => {
+  const { dir, run } = fixture();
+  expect((await run("add", "grok", "paid", "--activate")).code).toBe(0);
+  const file = join(dir, "accounts/grok/paid/.env");
+  expect(readFileSync(file, "utf8")).toContain("\nXAI_API_KEY=\n");
+  expect((await run("login", "grok", "paid")).out).toContain("Set XAI_API_KEY in");
+  writeFileSync(file, "GROK_API_KEY=SECRET");
+  expect((await run("status", "grok", "paid", "--json")).out).toContain('"authenticated": false');
+  writeFileSync(file, "XAI_API_KEY=SECRET");
+  expect((await run("status", "grok", "paid", "--json")).out).toContain('"authenticated": true');
+});
+
 test("purge refuses external and symlinked homes without removing config", async () => {
   const { dir, run, config } = fixture();
   expect((await run("add", "codex", "external", "--dir", join(dir, "external-home"))).code).toBe(0);

@@ -133,6 +133,14 @@ export interface Capability {
   parseUsage?(stdout: string, stderr: string): UsageRecord | null;
 
   /**
+   * OPTIONAL pure note for a job that was timed out, cancelled or killed, where
+   * `parseResult` never runs: what the caller needs to recover work already paid
+   * for, such as a provider's request id. JobStore appends it to the summary; it
+   * never changes the status. Undefined = nothing to recover; a throw counts as that.
+   */
+  terminatedNote?(stdout: string): string | undefined;
+
+  /**
    * OPTIONAL input media this capability actually consumes (`opts.images` /
    * `audio` / `video`). Absent flag = unsupported. Declared per capability, not
    * just per harness, because kinds of one harness differ: agy's default kind

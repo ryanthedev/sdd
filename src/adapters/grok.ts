@@ -2,7 +2,7 @@
  * grok adapter — xAI Grok Build CLI. Verified against `grok --help`
  * (Grok 0.2.93): the non-interactive one-shot form is `grok -p/--single
  * "<prompt>"`, with the answer on stdout in the default (text) output format.
- * Auth: XAI_API_KEY (or GROK_API_KEY / GROK_DEPLOYMENT_KEY) in the environment
+ * Auth: XAI_API_KEY in the environment, the only key that logs the CLI in
  * (never handled here — the JobStore passes process.env through).
  *
  * Always emits `--always-approve` so the agent can act headlessly, which means
@@ -29,13 +29,17 @@ import {
 
 export const name = "grok";
 export const supportsReadOnly = true;
+export const readOnlyNote = "temp dirs and the grok home folder stay writable";
 
 function buildGrokArgv(prompt: string, opts: DispatchOpts, allowReadOnly: boolean): string[] {
   const readOnly = resolveReadOnly(name, opts, allowReadOnly);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element (a flag
   // placed after the prompt is absorbed as prompt text).
-  const argv = readOnly ? ["grok", "--permission-mode", "plan"] : ["grok", "--always-approve"];
+  // Plan mode alone does not stop a shell write (measured: `touch` succeeded); the sandbox does.
+  const argv = readOnly
+    ? ["grok", "--sandbox", "read-only", "--permission-mode", "plan"]
+    : ["grok", "--always-approve"];
   const { model } = opts;
   if (model !== undefined) {
     if (typeof model !== "string" || model.length === 0) {
@@ -148,6 +152,7 @@ const _check: MultiAdapterModule = {
   capabilities,
   defaultKind,
   supportsReadOnly,
+  readOnlyNote,
   envAllowlist,
   readModels,
   parseModels,

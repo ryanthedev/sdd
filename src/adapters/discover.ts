@@ -94,6 +94,7 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     if (typeof mod.injectContract !== "function") missing.push("injectContract");
     if (typeof mod.parseResult !== "function") missing.push("parseResult");
     if (mod.parseUsage !== undefined && typeof mod.parseUsage !== "function") missing.push("parseUsage");
+    if (mod.terminatedNote !== undefined && typeof mod.terminatedNote !== "function") missing.push("terminatedNote");
   }
 
   // A declared default that names a capability the adapter doesn't have would
@@ -197,6 +198,7 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
         injectContract: mod.injectContract as Capability["injectContract"],
         parseResult: mod.parseResult as Capability["parseResult"],
         ...(typeof mod.parseUsage === "function" ? { parseUsage: mod.parseUsage as Capability["parseUsage"] } : {}),
+        ...(typeof mod.terminatedNote === "function" ? { terminatedNote: mod.terminatedNote as Capability["terminatedNote"] } : {}),
         // A flat adapter's one capability IS the harness, so the module-level
         // declaration describes exactly what that capability consumes.
         ...(modalities ? { modalities } : {}),
@@ -238,6 +240,7 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
     if (typeof cap.injectContract !== "function") return null;
     if (typeof cap.parseResult !== "function") return null;
     if (cap.parseUsage !== undefined && typeof cap.parseUsage !== "function") return null;
+    if (cap.terminatedNote !== undefined && typeof cap.terminatedNote !== "function") return null;
     const capModalities = cap.modalities === undefined ? undefined : toModalities(cap.modalities);
     if (capModalities === null) return null;
     const metadata = capabilityMetadata(cap);
@@ -248,6 +251,7 @@ function toCapabilities(value: unknown): Record<string, Capability> | null {
       injectContract: cap.injectContract as Capability["injectContract"],
       parseResult: cap.parseResult as Capability["parseResult"],
       ...(typeof cap.parseUsage === "function" ? { parseUsage: cap.parseUsage as Capability["parseUsage"] } : {}),
+      ...(typeof cap.terminatedNote === "function" ? { terminatedNote: cap.terminatedNote as Capability["terminatedNote"] } : {}),
       ...(capModalities !== undefined ? { modalities: capModalities } : {}),
     };
   }

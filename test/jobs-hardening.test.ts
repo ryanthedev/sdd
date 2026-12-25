@@ -129,6 +129,24 @@ test("exit + pipe-drain grace prevents a pipe-holding descendant from hanging ca
   expect(store.get(id)!.result!.raw).toContain("DONE");
 });
 
+test("a timed-out or cancelled job keeps the adapter's recovery note in its summary; a throwing one changes nothing", async () => {
+  const store = newStore();
+  const hang = (terminatedNote: WorkUnit["terminatedNote"]): WorkUnit => ({
+    ...stubAdapter({ buildArgs: () => [BUN, "-e", "console.log('ID:42'); setInterval(() => {}, 1000)"] }),
+    terminatedNote,
+  });
+  const note = (stdout: string) => (stdout.includes("ID:42") ? "request 42" : undefined);
+  const timed = store.dispatch(hang(note), "hang", { timeoutMs: 1000 });
+  const throwing = store.dispatch(hang(() => { throw new Error("bad note"); }), "hang", { timeoutMs: 200 });
+  const cancelled = store.dispatch(hang(note), "hang");
+  for (let i = 0; i < 100 && !readFileSync(store.get(cancelled)!.logPath, { encoding: "utf8", flag: "a+" }).includes("ID:42"); i++) await Bun.sleep(20);
+  await store.cancel(cancelled);
+  await store.wait([timed, throwing], 5000);
+  expect(store.get(timed)!.result).toMatchObject({ errorCode: "timeout", summary: "timed out after 1000ms; request 42" });
+  expect(store.get(throwing)!.result!.summary).toBe("timed out after 200ms");
+  expect(store.get(cancelled)!.result!.summary).toMatch(/^terminated by signal SIG\w+; request 42$/);
+});
+
 test("oversized timeoutMs is clamped instead of overflowing setTimeout to 1ms", async () => {
   const store = newStore();
   const adapter = stubAdapter({

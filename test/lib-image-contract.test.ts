@@ -15,8 +15,11 @@ import {
   appendSavePath,
   injectImageContract,
   markerFor,
+  isMp4,
   parseImageResult,
+  parseSavedFileResult,
   resolveImageOutputPath,
+  resolveSavedFilePath,
 } from "../src/lib/image-contract.ts";
 
 const tmpDirs: string[] = [];
@@ -105,4 +108,28 @@ test("a relative outputPath that escapes the cwd via .. is rejected before argv"
 test("an ABSOLUTE outputPath passes through — that is the caller naming a target, not a traversal", () => {
   const dir = freshDir();
   expect(resolveImageOutputPath("h", { outputPath: "/tmp/elsewhere.png", cwd: dir })).toBe("/tmp/elsewhere.png");
+});
+
+test("other output types: the content must match the extension, and only accepted extensions pass", () => {
+  const dir = freshDir();
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+  const box = (brand: string) => Buffer.from(`\0\0\0\x18ftyp${brand}`, "latin1");
+  const cases = [
+    ["a.jpg", jpeg, "done"], ["a.JPEG", jpeg, "done"], ["b.jpg", png, "failed"], ["b.png", jpeg, "failed"],
+    ["a.mp4", box("isom"), "done"], ["b.mp4", box("qt  "), "failed"], ["c.mp4", box("heic"), "failed"], ["d.mp4", jpeg, "failed"],
+  ] as const;
+  const all = [".png", ".jpg", ".jpeg", ".mp4"] as const;
+  for (const [file, bytes, status] of cases) {
+    const path = join(dir, file);
+    writeFileSync(path, bytes);
+    const ctx = { cwd: dir, opts: { outputPath: path }, startedAtMs: Date.now() };
+    expect([file, parseSavedFileResult("h", RE(), all, `${MARKER}: ${path}`, 0, "", ctx).status]).toEqual([file, status]);
+  }
+  expect(isMp4(Buffer.from("ftyp"))).toBe(false);
+  expect(resolveSavedFilePath("h", { outputPath: "/x/clip.MP4" }, [".mp4"])).toBe("/x/clip.MP4");
+  expect(() => resolveSavedFilePath("h", { outputPath: "/x/clip.mov" }, [".mp4"])).toThrow(/must end with \.mp4/);
+  // The PNG-only contract of agy, codex and image-api is unchanged.
+  const jpg = join(dir, "a.jpg");
+  expect(parseImageResult("h", RE(), `${MARKER}: ${jpg}`, 0).summary).toContain("not a valid PNG");
 });

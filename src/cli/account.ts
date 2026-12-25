@@ -71,6 +71,8 @@ function keyName(adapter: string) {
   if (adapter === "claude") return "ANTHROPIC_API_KEY";
   if (adapter === "codex") return "OPENAI_API_KEY";
   if (adapter.startsWith("gemini")) return "GEMINI_API_KEY";
+  // The grok CLI ignores GROK_API_KEY ("You are not authenticated"), and the media API takes this one too.
+  if (adapter === "grok") return "XAI_API_KEY";
   return adapter.toUpperCase().replace(/[^A-Z0-9]/g, "_") + "_API_KEY";
 }
 

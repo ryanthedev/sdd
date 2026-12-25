@@ -249,6 +249,18 @@ test("the 24h window is ts > now-24h exactly, and a future timestamp counts nowh
   expect(s.month.jobs).toBeLessThanOrEqual(2);
 });
 
+test("ledgerSummary: a failed grok image or video drops the provider's text; grok's text kind is stored as is", () => {
+  const text = "grok: HTTP 400: secret";
+  for (const kind of ["image", "video"]) {
+    const stored = ledgerSummary("grok", text, "failed", kind);
+    expect(stored).toBe("grok: failed (the reason is only in the job result)");
+    expect(ledgerSummary("grok", stored, "failed", kind)).toBe(stored);
+    expect(ledgerSummary("grok", "grok: saved to /p", "done", kind)).toBe("grok: saved to /p");
+  }
+  expect(ledgerSummary("grok", text, "failed", "default")).toBe(text);
+  expect(ledgerSummary("codex", text, "failed", "image")).toBe(text);
+});
+
 test("ledgerSummary: every adapter capped at 160; gemini keeps only status tokens", () => {
   expect(ledgerSummary("codex", "y".repeat(500))).toHaveLength(160);
   const done =

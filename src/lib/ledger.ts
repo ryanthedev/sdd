@@ -62,7 +62,7 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
       exitCode: entry.exitCode,
       signal: entry.signal,
       durationMs: entry.durationMs,
-      summary: ledgerSummary(entry.adapter, entry.summary, entry.state),
+      summary: ledgerSummary(entry.adapter, entry.summary, entry.state, entry.kind),
       usage: entry.usage,
       host: hostname(),
     };
@@ -82,6 +82,10 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
 }
 
 const IMAGE_API = "image-api";
+
+/** Bundled scripts that quote the provider's free text when they fail. grok's text kind is an ordinary harness. */
+const quotesProvider = (adapter: string, kind: string | undefined): boolean =>
+  adapter === IMAGE_API || (adapter === "grok" && (kind === "image" || kind === "video"));
 
 /**
  * Adapters whose result summary can restate request content and is therefore
@@ -104,17 +108,19 @@ const SAFE_TOKEN_VALUE = /^[A-Za-z0-9._-]{1,64}$/;
  * from an adapter in SANITIZED_SUMMARY_ADAPTERS can restate request content
  * (`answers=`, `first_error=` quote the model's output and the API's error
  * text), so only its status tokens (counts, cost, `stopped=`, a failed-id
- * COUNT) are kept. A failed `image-api` summary quotes free model or gateway
+ * COUNT) are kept. A failed `image-api`, grok `image` or grok `video` summary quotes free provider
  * text, which can itself look like tokens, so none of it is kept; a done one is
  * the script's own facts and stays (without `state`, it counts as failed).
  * Idempotent: sanitizing a stored summary returns it unchanged.
  */
-export function ledgerSummary(adapter: string, summary: unknown, state: LedgerEntry["state"] = "failed"): string {
+export function ledgerSummary(
+  adapter: string, summary: unknown, state: LedgerEntry["state"] = "failed", kind?: string,
+): string {
   if (typeof summary !== "string") return "";
-  if (!SANITIZED_SUMMARY_ADAPTERS.has(adapter)) return summary.slice(0, SUMMARY_MAX);
-  if (adapter === IMAGE_API) {
-    return state === "done" ? summary.slice(0, SUMMARY_MAX) : `${IMAGE_API}: failed (the reason is only in the job result)`;
+  if (quotesProvider(adapter, kind)) {
+    return state === "done" ? summary.slice(0, SUMMARY_MAX) : `${adapter}: failed (the reason is only in the job result)`;
   }
+  if (!SANITIZED_SUMMARY_ADAPTERS.has(adapter)) return summary.slice(0, SUMMARY_MAX);
   const legacy = adapter === "gemini";
   const prefix = legacy ? (/^gemini(?: vision)?:/.exec(summary)?.[0] ?? "gemini:") : `${adapter}:`;
   const code = /exited with code (-?\d+)/.exec(summary)?.[1];

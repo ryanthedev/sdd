@@ -2,16 +2,18 @@
  * The shared image-generation contract — the harness-agnostic half of "make me
  * a PNG at this exact path".
  *
- * WHY THIS IS SHARED. Three harnesses on this machine can generate images
- * (agy via a built-in agent capability, codex via its `imagegen` system skill,
- * grok via `image_gen`), and none of them takes an output-path FLAG. Every one
+ * WHY THIS IS SHARED. Two agent harnesses on this machine can generate images
+ * (agy via a built-in agent capability, codex via its `imagegen` system skill),
+ * and neither takes an output-path FLAG. Each
  * is driven the same way: put the absolute destination in the prompt, demand a
  * marker line back, then verify the file is actually on disk. That last step is
  * the whole point — it is what makes "the harness said it worked" and "a PNG
  * exists" the same claim.
  *
  * Where each harness DOES differ is argv (sandbox flags, one-shot flag) and
- * where the marker sits in its output. So this module owns the contract text,
+ * where the marker sits in its output. The bundled API scripts (`image-api`,
+ * grok's `image` and `video`) reuse only the marker and the file checks, through
+ * `parseSavedFileResult`. So this module owns the contract text,
  * the marker, the path barricade, and the on-disk verification; each harness
  * keeps its own `buildArgs`.
  *
@@ -26,8 +28,30 @@ import type { RunContext } from "../adapters/types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 import { realpathOrNearest, resolveContainedPath } from "./path-barricade.ts";
 
-/** PNG 4-byte signature prefix (`\x89PNG`). */
-const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47] as const;
+/** Bytes a content check needs. */
+const HEAD_BYTES = 12;
+
+/** ISO base media brands that use an `ftyp` box but are not an MP4 clip: QuickTime, HEIF/AVIF pictures, M4A sound. */
+const NOT_MP4_BRANDS = new Set(["qt  ", "heic", "heix", "hevc", "heim", "heis", "mif1", "msf1", "avif", "avis", "M4A ", "M4B "]);
+
+/** True when `head` (the first 12 bytes or more) starts an MP4 file. */
+export function isMp4(head: Buffer): boolean {
+  return head.length >= HEAD_BYTES && head.toString("latin1", 4, 8) === "ftyp" && !NOT_MP4_BRANDS.has(head.toString("latin1", 8, 12));
+}
+
+const startsWith = (...magic: number[]) => (head: Buffer): boolean =>
+  head.length >= magic.length && magic.every((byte, i) => head[i] === byte);
+const JPEG = { label: "JPEG", matches: startsWith(0xff, 0xd8, 0xff) };
+
+/** What a saved file must contain, by its extension. */
+const FILE_TYPES = {
+  ".png": { label: "PNG", matches: startsWith(0x89, 0x50, 0x4e, 0x47) },
+  ".jpg": JPEG,
+  ".jpeg": JPEG,
+  ".mp4": { label: "MP4", matches: isMp4 },
+} as const;
+export type SavedExtension = keyof typeof FILE_TYPES;
+const PNG_ONLY = [".png"] as const satisfies readonly SavedExtension[];
 
 /**
  * Build the marker regex for a harness. `g` so every occurrence can be
@@ -87,6 +111,19 @@ export function parseImageResult(
   stderr = "",
   ctx?: RunContext,
 ): AdapterResult {
+  return parseSavedFileResult(harness, markerRe, PNG_ONLY, stdout, exitCode, stderr, ctx);
+}
+
+/** `parseImageResult` for any output type: `extensions` are the ones the capability accepts. */
+export function parseSavedFileResult(
+  harness: string,
+  markerRe: RegExp,
+  extensions: readonly SavedExtension[],
+  stdout: string,
+  exitCode: number,
+  stderr = "",
+  ctx?: RunContext,
+): AdapterResult {
   if (exitCode !== 0) {
     const tail = stderrTail(stderr);
     const detail = tail ? `: ${tail}` : "";
@@ -108,7 +145,7 @@ export function parseImageResult(
   }
   const savedPath = match.trim().replace(/^[`*_]+|[`*_]+$/g, "");
   if (ctx?.opts.outputPath) {
-    const expected = realpathOrNearest(resolveImageOutputPath(harness, ctx.opts));
+    const expected = realpathOrNearest(resolveSavedFilePath(harness, ctx.opts, extensions));
     const actual = realpathOrNearest(savedPath);
     if (actual !== expected) {
       return {
@@ -138,10 +175,12 @@ export function parseImageResult(
       raw: stdout,
     };
   }
-  if (!st.isFile() || st.size < PNG_MAGIC.length || !hasPngMagic(savedPath)) {
+  // A path without an accepted extension is held to the first one.
+  const type = FILE_TYPES[extensions.find((extension) => savedPath.toLowerCase().endsWith(extension)) ?? extensions[0] ?? ".png"];
+  if (!st.isFile() || !type.matches(readHead(savedPath))) {
     return {
       status: "failed",
-      summary: `${harness}: reported output file is not a valid PNG: ${savedPath}`,
+      summary: `${harness}: reported output file is not a valid ${type.label}: ${savedPath}`,
       artifacts: [],
       raw: stdout,
     };
@@ -154,19 +193,18 @@ export function parseImageResult(
       raw: stdout,
     };
   }
-  return { status: "done", summary: `${harness}: saved PNG to ${savedPath}`, artifacts: [savedPath], raw: stdout };
+  return { status: "done", summary: `${harness}: saved ${type.label} to ${savedPath}`, artifacts: [savedPath], raw: stdout };
 }
 
-function hasPngMagic(filePath: string): boolean {
+/** The file's first bytes; empty when it cannot be read. */
+function readHead(filePath: string): Buffer {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, "r");
-    const buf = Buffer.alloc(PNG_MAGIC.length);
-    const n = readSync(fd, buf, 0, PNG_MAGIC.length, 0);
-    if (n < PNG_MAGIC.length) return false;
-    return PNG_MAGIC.every((byte, i) => buf[i] === byte);
+    const buf = Buffer.alloc(HEAD_BYTES);
+    return buf.subarray(0, readSync(fd, buf, 0, HEAD_BYTES, 0));
   } catch {
-    return false;
+    return Buffer.alloc(0);
   } finally {
     if (fd !== undefined) {
       try {
@@ -218,12 +256,18 @@ function lastMatch(re: RegExp, text: string): string | undefined {
  * explicit target (not a traversal) and passes through unchanged.
  */
 export function resolveImageOutputPath(harness: string, opts: DispatchOpts): string {
+  return resolveSavedFilePath(harness, opts, PNG_ONLY);
+}
+
+/** `resolveImageOutputPath` for any accepted output `extensions`. */
+export function resolveSavedFilePath(harness: string, opts: DispatchOpts, extensions: readonly SavedExtension[]): string {
+  const accepted = extensions.join(" or ");
   const raw = opts.outputPath;
   if (typeof raw !== "string" || raw.length === 0) {
-    throw new TypeError(`${harness}: opts.outputPath must be a non-empty string (an absolute or relative .png path)`);
+    throw new TypeError(`${harness}: opts.outputPath must be a non-empty string (an absolute or relative ${accepted} path)`);
   }
-  if (!raw.toLowerCase().endsWith(".png")) {
-    throw new TypeError(`${harness}: opts.outputPath must end with .png, got: ${raw}`);
+  if (!extensions.some((extension) => raw.toLowerCase().endsWith(extension))) {
+    throw new TypeError(`${harness}: opts.outputPath must end with ${accepted}, got: ${raw}`);
   }
   return resolveContainedPath(harness, raw, opts.cwd, "opts.outputPath");
 }
