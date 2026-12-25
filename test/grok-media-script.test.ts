@@ -5,8 +5,10 @@
  */
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { XAI } from "../assets/grok-media.ts";
 import * as grok from "../src/adapters/grok.ts";
 import { resolveWorkUnit, type WorkUnit } from "../src/adapters/types.ts";
 import { JobStore } from "../src/lib/jobs.ts";
@@ -63,7 +65,7 @@ const picture = (bytes: Buffer, ticks: unknown = 400_000_000): Handler => () =>
 
 /** Swap the bundled script for the test entry; everything else in argv stays the adapter's own. */
 function redirect(argv: string[], overrides: Partial<Overrides> = {}): string[] {
-  const target: Overrides = { baseUrl: base, timeoutMs: 10_000, maxReplyBytes: 1_000_000, ...overrides };
+  const target: Overrides = { baseUrl: base, timeoutMs: 10_000, maxReplyBytes: 1_000_000, pollMs: 20, clipProtocol: "http:", ...overrides };
   return argv.flatMap((arg) => (arg.endsWith("assets/grok-media.ts") ? [ENTRY, JSON.stringify(target)] : [arg]));
 }
 
@@ -80,12 +82,12 @@ function unitOf(kind: string): WorkUnit {
   return unit;
 }
 
-async function run(kind: "image", opts: DispatchOpts = {}, { env = { XAI_API_KEY: KEY }, dir = freshDir(), ...overrides }: {
+async function run(kind: "image" | "video", opts: DispatchOpts = {}, { env = { XAI_API_KEY: KEY }, dir = freshDir(), ...overrides }: {
   env?: Record<string, string>; dir?: string;
 } & Partial<Overrides> = {}) {
   seen = [];
   const unit = unitOf(kind);
-  const all: DispatchOpts = { cwd: dir, outputPath: "out.jpg", ...opts };
+  const all: DispatchOpts = { cwd: dir, outputPath: kind === "image" ? "out.jpg" : "out.mp4", ...opts };
   const startedAtMs = Date.now();
   const argv = redirect(unit.buildArgs(PROMPT, all), overrides);
   expect(argv.join(" ")).not.toContain(KEY);
@@ -192,6 +194,209 @@ describe("image", () => {
   });
 });
 
+const ID = "a1b2-req_7";
+const LATER = `GET https://api.x.ai/v1/videos/${ID}`;
+
+const box = (type: string, body: Buffer) => {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length + 8);
+  head.write(type, 4, "latin1");
+  return Buffer.concat([head, body]);
+};
+/** An MP4 of this length as far as any reader of its headers can tell. */
+function mp4(seconds: number, version = 0) {
+  const mvhd = Buffer.alloc(100);
+  mvhd[0] = version;
+  mvhd.writeUInt32BE(1000, version === 1 ? 20 : 12);
+  if (version === 1) mvhd.writeBigUInt64BE(BigInt(seconds * 1000), 24);
+  else mvhd.writeUInt32BE(seconds * 1000, 16);
+  return Buffer.concat([box("ftyp", Buffer.from("isom\0\0\0\0")), box("free", Buffer.alloc(4)), box("moov", box("mvhd", mvhd))]);
+}
+const CLIP = mp4(6);
+const pending = () => Response.json({ status: "pending", progress: 40 }, { status: 202 });
+const finished = (video: object = {}, ticks = 900_000_000) => () => Response.json({
+  status: "done", video: { url: `${base}/clip.mp4`, duration: 6, respect_moderation: true, ...video },
+  model: "grok-imagine-video-1.5", usage: { cost_in_usd_ticks: ticks }, progress: 100,
+});
+/** xAI for one clip: the states in order (the last one repeats), then the file. */
+function xai(states: (() => Response | Promise<Response>)[] = [pending, finished()], file: () => Response = () => new Response(CLIP)): Handler {
+  let next = 0;
+  return ({ method, path }) => {
+    if (method === "POST") return Response.json({ request_id: ID });
+    if (path === "/clip.mp4") return file();
+    const state = states[Math.min(next++, states.length - 1)];
+    return state ? state() : new Response("unset", { status: 500 });
+  };
+}
+
+describe("video", () => {
+  test("text: one POST, polled until done, downloaded without the key", async () => {
+    handler = xai([pending, pending, finished()]);
+    const job = await run("video", { params: { aspect_ratio: "21:9" } });
+    expect(job.result).toMatchObject({ status: "done", artifacts: [job.out] });
+    expect(job.result.summary).toMatch(
+      /^grok: grok-imagine-video-1\.5 text, 6s, 720p \(\$0\.09, \d+\.\ds, request a1b2-req_7\) saved to .*out\.mp4$/,
+    );
+    expect(job.usage).toMatchObject({ model: "grok-imagine-video-1.5", calls: 1, costUsd: 0.09, costIsEstimate: false });
+    expect(readFileSync(job.out)).toEqual(CLIP);
+    expect(readdirSync(job.dir)).toEqual(["out.mp4"]);
+    const auth = `Bearer ${KEY}`;
+    const poll = { method: "GET", path: `/v1/videos/${ID}`, auth, body: undefined };
+    expect(seen).toEqual([
+      {
+        method: "POST", path: "/v1/videos/generations", auth,
+        body: { model: "grok-imagine-video-1.5", prompt: PROMPT, duration: 6, resolution: "720p", aspect_ratio: "21:9" },
+      },
+      poll, poll, poll,
+      { method: "GET", path: "/clip.mp4", auth: null, body: undefined },
+    ]);
+  });
+
+  test("every other mode sends its own request", async () => {
+    const short = mp4(4, 1);
+    const files = { "a.png": PNG, "b.jpg": JPEG, "clip.dat": short };
+    const png = { url: dataUri("image/png", PNG) };
+    const jpg = { url: dataUri("image/jpeg", JPEG) };
+    const video = { url: dataUri("video/mp4", short) };
+    const made = { model: "grok-imagine-video-1.5", prompt: PROMPT, duration: 6, resolution: "720p" };
+    const classic = { model: "grok-imagine-video", prompt: PROMPT };
+    const cases: [DispatchOpts, string, object][] = [
+      [{ images: ["a.png"], params: { duration: 15, resolution: "1080p" } }, "generations", { ...made, duration: 15, resolution: "1080p", image: png }],
+      [{ images: ["a.png", "b.jpg"], params: { mode: "frames" } }, "generations", { ...made, image: png, last_frame: jpg }],
+      [{ images: ["a.png", "a.png"], params: { mode: "frames" } }, "generations", { ...made, image: png, last_frame: png }],
+      [
+        { images: ["a.png", "b.jpg"], params: { mode: "reference", voices: ["eve", "rex"], aspect_ratio: "9:16" } }, "generations",
+        { ...made, aspect_ratio: "9:16", reference_images: [png, jpg], reference_audios: [{ voice_id: "eve" }, { voice_id: "rex" }] },
+      ],
+      [{ images: ["a.png"], params: { mode: "reference" } }, "generations", { ...made, reference_images: [png] }],
+      [{ video: ["clip.dat"], params: { mode: "edit" } }, "edits", { ...classic, video }],
+      [{ video: ["clip.dat"], params: { mode: "extend", duration: 3 } }, "extensions", { ...classic, duration: 3, video }],
+    ];
+    for (const [opts, path, body] of cases) {
+      handler = xai();
+      const job = await run("video", opts, { dir: freshDir(files) });
+      expect(job.result.status).toBe("done");
+      expect(posts()).toMatchObject([{ path: `/v1/videos/${path}` }]);
+      expect(posts()[0]?.body).toEqual(body);
+    }
+  });
+
+  test("looking again survives 429 and 5xx; so does the download; the POST is never repeated", async () => {
+    let downloads = 0;
+    handler = xai(
+      [() => new Response("slow down", { status: 429 }), () => new Response("", { status: 503 }), pending, finished()],
+      () => (++downloads < 3 ? new Response("", { status: 502 }) : new Response(CLIP)),
+    );
+    const job = await run("video");
+    expect(job.result.status).toBe("done");
+    expect(downloads).toBe(3);
+    expect(readFileSync(job.out)).toEqual(CLIP);
+    expect(posts()).toHaveLength(1);
+  });
+
+  test("a connection dropped while waiting is not the end of a paid clip", async () => {
+    let requests = 0;
+    const json = (value: object) => {
+      const body = JSON.stringify(value);
+      return `HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+    };
+    const flaky = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        requests++;
+        if (requests === 2) socket.destroy(); // no answer at all
+        else if (requests === 3) socket.end('HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{"status":'); // cut off
+        else socket.end(requests === 1 ? json({ request_id: ID }) : json({ status: "done", video: { url: `${base}/clip.mp4`, duration: 6 } }));
+      });
+    });
+    await new Promise<void>((resolve) => flaky.listen(0, "127.0.0.1", resolve));
+    const address = flaky.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    handler = xai();
+    const job = await run("video", {}, { baseUrl: `http://127.0.0.1:${address.port}` });
+    flaky.close();
+    expect(job.result.status).toBe("done");
+    expect(requests).toBe(4);
+  });
+
+  test("failures after sending name the request and the cost when xAI reports one", async () => {
+    const failed = () => Response.json({ status: "failed", error: { code: "invalid_argument", message: `bad ${KEY}` } });
+    const cases: [Handler, string, string, number | null][] = [
+      [xai([failed]), "unknown", 'status "failed": invalid_argument: bad [REDACTED]', null],
+      [xai([() => Response.json({ status: "expired" })]), "unknown", 'status "expired"', null],
+      [xai([() => Response.json({})]), "unknown", "status missing", null],
+      [xai([() => Response.json({ error: "gone" }, { status: 404 })]), "unknown", "HTTP 404", null],
+      [xai([finished({ url: "", respect_moderation: false })]), "unknown", "moderation blocked the clip", 0.09],
+      [xai([finished({ url: undefined })]), "unknown", "no link to the clip", 0.09],
+      [xai([finished({ url: "https://127.0.0.1/x.mp4" })]), "transient", "its link is not an http:// address", 0.09],
+      [xai([finished()], () => new Response("", { status: 404 })), "transient", "could not be downloaded: HTTP 404", 0.09],
+      [xai([finished()], () => new Response(null, { status: 302, headers: { location: `${base}/x` } })), "transient", "HTTP 302", 0.09],
+      [xai([finished()], () => new Response(Buffer.alloc(5000))), "transient", "larger than 4000 bytes", 0.09],
+    ];
+    for (const [answer, errorCode, why, costUsd] of cases) {
+      handler = answer;
+      const job = await run("video", {}, { maxClipBytes: 4000 });
+      expect([why, job.result]).toMatchObject([why, { status: "failed", errorCode, artifacts: [] }]);
+      for (const fact of [why, ID]) expect(job.result.summary).toContain(fact);
+      if (errorCode === "transient") expect(job.result.summary).toContain(LATER);
+      expect(job.usage).toMatchObject({ calls: 1, costUsd });
+      expect(readdirSync(job.dir)).toEqual([]);
+      expect(posts()).toHaveLength(1);
+    }
+  });
+
+  test("the real target only downloads over https", () => {
+    expect(XAI).toMatchObject({ baseUrl: "https://api.x.ai", clipProtocol: "https:", timeoutMs: 900_000 });
+  });
+
+  test("a clip that never gets ready stops at the limit and says how to get it", async () => {
+    handler = xai([pending, () => new Response("", { status: 503 })]);
+    const job = await run("video", {}, { timeoutMs: 400 });
+    expect(job.result).toMatchObject({ status: "failed", errorCode: "timeout" });
+    for (const fact of ["not ready in time, last problem: HTTP 503", LATER, "cost unknown"]) expect(job.result.summary).toContain(fact);
+    expect(job.usage).toMatchObject({ calls: 1, costUsd: null });
+  });
+
+  test("a download that is not an MP4 is kept under another name", async () => {
+    handler = xai([finished()], () => new Response("<html>sorry</html>"));
+    const job = await run("video");
+    const kept = join(job.dir, "out.bin");
+    expect(job.result).toMatchObject({ status: "failed", artifacts: [kept] });
+    expect(job.result.summary).toContain("not an MP4");
+    expect(existsSync(job.out)).toBe(false);
+  });
+
+  test("a refused or unusable POST reply: one request, may have been billed", async () => {
+    for (const [answer, why] of [
+      [() => Response.json({ error: "no" }, { status: 400 }), "HTTP 400"],
+      [() => Response.json({}), "no usable request_id"],
+      [() => Response.json({ request_id: "../../x" }), "no usable request_id"],
+    ] as const) {
+      handler = answer;
+      const job = await run("video");
+      expect(job.result.summary).toContain(why);
+      expect(job.usage).toMatchObject({ calls: 1, costUsd: null });
+      expect(seen).toHaveLength(1);
+    }
+  });
+
+  test("an unusable source clip is refused before sending", async () => {
+    const dir = freshDir({ "short.mp4": mp4(1), "long.mp4": mp4(9), "nine.mp4": mp4(16, 1), "note.mp4": "hello", "near.mp4": mp4(1.95) });
+    const cases = [
+      ["short.mp4", "extend", "1.0 s long, mode extend takes 2 to 15 s"], ["nine.mp4", "extend", "16.0 s long"],
+      ["long.mp4", "edit", "mode edit takes up to 8.7 s"], ["note.mp4", "edit", "not an MP4"], ["gone.mp4", "edit", "cannot use input video"],
+    ] as const;
+    for (const [file, mode, why] of cases) {
+      const job = await run("video", { video: [file], params: { mode } }, { dir });
+      expect(job.result.summary).toContain(why);
+      expect(job.usage).toMatchObject({ calls: 0 });
+      expect(seen).toEqual([]);
+    }
+    handler = xai();
+    expect((await run("video", { video: ["near.mp4"], params: { mode: "extend" } }, { dir })).result.status).toBe("done");
+  });
+});
+
 describe("failures before sending are free", () => {
   test("missing or unusable key", async () => {
     for (const [env, why] of [[{}, "XAI_API_KEY is not set"], [{ GROK_API_KEY: KEY }, "~/.config/sdd/.env"], [{ XAI_API_KEY: "a b" }, "not a usable key"]] as const) {
@@ -288,6 +493,22 @@ describe("through JobStore", () => {
       expect(readLedger({ path: ledger })).toMatchObject([{ adapter: "grok", kind: "image", usage, summary: expect.stringContaining(stored) }]);
       expect(readFileSync(ledger, "utf8")).not.toContain("leaked");
       expect(readFileSync(job?.logPath ?? "", "utf8")).not.toContain(KEY);
+    }
+  });
+
+  test("video: a job that is cancelled or times out while waiting names the request it paid for", async () => {
+    handler = xai([pending]);
+    for (const end of ["cancel", "timeout"]) {
+      const { store, id, dir, ledger } = start("video", { outputPath: "out.mp4", ...(end === "timeout" ? { timeoutMs: 1500 } : {}) });
+      for (let i = 0; i < 500 && seen.length < 2; i++) await Bun.sleep(10);
+      if (end === "cancel") await store.cancel(id);
+      else await store.wait([id], 10_000);
+      const job = store.get(id);
+      expect(job).toMatchObject({ state: "failed", usage: { calls: 1, unknownCalls: 1, costUsd: 0.84, costIsEstimate: true } });
+      expect(job?.result?.summary).toContain(`request ${ID}: the paid clip can be fetched later with ${LATER}`);
+      expect(readLedger({ path: ledger })).toMatchObject([{ kind: "video", summary: "grok: failed (the reason is only in the job result)" }]);
+      expect(readdirSync(dir).filter((f) => f.startsWith(".") || f === "out.mp4")).toEqual([]);
+      expect(posts()).toHaveLength(1);
     }
   });
 });

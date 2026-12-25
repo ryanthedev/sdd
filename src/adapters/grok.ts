@@ -22,7 +22,7 @@ import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
-import { image } from "./_grok-media.ts";
+import { image, video } from "./_grok-media.ts";
 
 export const name = "grok";
 export const supportsReadOnly = true;
@@ -96,6 +96,7 @@ export function parseModels(raw: unknown): ModelInfo[] {
 export const capabilities: Record<string, Capability> = {
   [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
   image,
+  video,
 };
 
 /** Review / second opinion is what `grok` means with no `kind`. */
@@ -104,7 +105,7 @@ export const defaultKind = DEFAULT_KIND;
 export const envAllowlist: readonly string[] = ["XAI_*", "GROK_*"];
 
 /** Union over the kinds. The text kind declares none: the CLI has no flag to attach a file. */
-export const modalities: AdapterModalities = { image: true };
+export const modalities: AdapterModalities = { image: true, video: true };
 
 /** A priced kind turns automatic probing off for the whole harness (`discover.ts`); said here so the file does not mislead. */
 export const probeable = false;

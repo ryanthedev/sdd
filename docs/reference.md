@@ -229,6 +229,7 @@ Modalities are checked against the **resolved kind's capability**, not the harne
 | `agy#image`, `agy#vision` | none | refused: neither kind reads attachments |
 | `grok` (`default`) | none | refused: the CLI cannot attach a file |
 | `grok#image` | `image` | `images[]`, up to 5 PNG, JPEG or WebP pictures to edit or combine |
+| `grok#video` | `image`, `video` | `images[]` (frames or references, up to 14) or one `video[]` clip to edit or extend |
 | `image-api#image` (its default) | `image` | `images[]`, up to 10 PNG, JPEG or WebP pictures to edit or combine |
 | `whisper`, `shazam` | `audio` | exactly one `audio[]` file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | exactly one `video[]` file, used in place of the prompt-as-path |

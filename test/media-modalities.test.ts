@@ -19,7 +19,7 @@ const ADAPTERS_DIR = join(import.meta.dir, "..", "src", "adapters");
 const EXPECTED: ReadonlyArray<{ name: string; exported: AdapterModalities | undefined; want: AdapterModalities }> = [
   { name: "whisper", exported: whisper.modalities, want: { audio: true } },
   { name: "shazam", exported: shazam.modalities, want: { audio: true } },
-  { name: "grok", exported: grok.modalities, want: { image: true } },
+  { name: "grok", exported: grok.modalities, want: { image: true, video: true } },
   { name: "ffmpeg-frames", exported: ffmpegFrames.modalities, want: { video: true } },
 ];
 
@@ -54,5 +54,5 @@ test("kimi and mistral declare no input modalities", () => {
 
 test("discovery: grok keeps its kinds", () => {
   const adapter = discovered().get("grok");
-  expect(Object.keys(adapter?.capabilities ?? {}).sort()).toEqual(["default", "image"]);
+  expect(Object.keys(adapter?.capabilities ?? {}).sort()).toEqual(["default", "image", "video"]);
 });

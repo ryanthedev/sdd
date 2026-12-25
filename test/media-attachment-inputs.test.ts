@@ -141,6 +141,7 @@ describe("per-capability modalities on the real adapters", () => {
   test("grok: the media kinds declare what they send; the text kind declares nothing", () => {
     expect(unitModalities("grok")).toBeUndefined();
     expect(unitModalities("grok", "image")).toEqual({ image: true });
+    expect(unitModalities("grok", "video")).toEqual({ image: true, video: true });
   });
 
   test("kimi and mistral take no attachments", () => {

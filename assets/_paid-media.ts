@@ -139,8 +139,8 @@ export class PaidJob {
     return shortText(value, this.key);
   }
 
-  claim(out: string, inputs: string[]): string {
-    this.#temp = claimTemp(out, inputs);
+  claim(out: string, inputs: string[], nouns = "pictures"): string {
+    this.#temp = claimTemp(out, inputs, nouns);
     return this.#temp;
   }
 
@@ -318,14 +318,14 @@ export function httpErrorCode(status: number): ErrorCode {
 // ── Files ───────────────────────────────────────────────────────────────────
 
 /** Refuse an unusable output before paying, then claim a temporary file beside it. */
-function claimTemp(out: string, images: string[]): string {
+function claimTemp(out: string, inputs: string[], nouns: string): string {
   const existing = statSync(out, { throwIfNoEntry: false });
   if (existing?.isDirectory()) throw new Failure(`the output path is a folder: ${out}`);
-  for (const image of images) {
+  for (const path of inputs) {
     // Same file under another name: a hard link, or other letter case on macOS.
-    const input = statSync(image);
+    const input = statSync(path);
     if (existing && input.dev === existing.dev && input.ino === existing.ino) {
-      throw new Failure(`the output path is one of the input pictures: ${out}`);
+      throw new Failure(`the output path is one of the input ${nouns}: ${out}`);
     }
   }
   const temp = join(dirname(out), `.${basename(out)}.${randomUUID()}.tmp`);

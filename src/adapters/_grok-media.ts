@@ -1,5 +1,5 @@
 /**
- * grok's media kinds: one picture per job through xAI's media API, paid by
+ * grok's media kinds: one picture or one clip per job through xAI's media API, paid by
  * `XAI_API_KEY`. The grok CLI is not involved: it lost the image marker
  * and refuses video for API-key users.
  *
@@ -11,14 +11,16 @@ import { markerFor, resolveSavedFilePath, type SavedExtension } from "../lib/ima
 import { resolveMediaPaths } from "../lib/path-barricade.ts";
 import { InvalidParamsError, type DispatchOpts, type ParamSchema } from "../types.ts";
 import {
-  estimateImageUsd, GROK, IMAGE_ASPECTS, IMAGE_QUALITIES, IMAGE_RESOLUTIONS, IMAGE_SAVED_MARKER, resolveImageSettings,
-  RESULT_MARKER, USAGE_MARKER, type GrokImageSettings,
+  estimateImageUsd, estimateVideoUsd, GROK, IMAGE_ASPECTS, IMAGE_QUALITIES, IMAGE_RESOLUTIONS, IMAGE_SAVED_MARKER,
+  recoveryHint, REQUEST_ID, REQUEST_MARKER, resolveImageSettings, resolveVideoSettings, RESULT_MARKER, USAGE_MARKER,
+  VIDEO_ASPECTS, VIDEO_MODES, VIDEO_RESOLUTIONS, VIDEO_SAVED_MARKER, type GrokImageSettings, type GrokVideoSettings,
 } from "./_grok-media-shared.ts";
 import { paidResultParser, paidUsageParser, refuseAgentOpts, refuseOverwritingInput, scriptArgv } from "./_paid-media.ts";
 import type { Capability } from "./types.ts";
 
 const SCRIPT = "grok-media.ts";
 const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg"] as const satisfies readonly SavedExtension[];
+const VIDEO_EXTENSIONS = [".mp4"] as const satisfies readonly SavedExtension[];
 
 /** How many paths the caller attached. Pure: touches no file. */
 function countOf(raw: unknown, key: string): number {
@@ -81,4 +83,69 @@ export const image: Capability = {
     name: GROK, savedMarker: markerFor(IMAGE_SAVED_MARKER), resultMarker: RESULT_MARKER, extensions: IMAGE_EXTENSIONS,
   }),
   parseUsage: paidUsageParser(USAGE_MARKER),
+};
+
+// ── video ───────────────────────────────────────────────────────────────────
+
+function resolveVideo(opts: DispatchOpts): { settings: GrokVideoSettings; inputs: number } {
+  refuseAgentOpts(GROK, "clip", opts);
+  const inputs = countOf(opts.images, "images");
+  return { settings: resolveVideoSettings(opts.model, opts.params ?? {}, inputs, countOf(opts.video, "video")), inputs };
+}
+
+const videoParams: ParamSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    mode: {
+      type: "string",
+      enum: [...VIDEO_MODES],
+      description:
+        "text (default without media); animate (default with one image: its first frame); frames (two images: first and last frame); " +
+        "reference (1 to 14 images of a style, character or product, named <IMAGE_0>, <IMAGE_1> in the prompt); " +
+        "edit (one video, up to 8.7 s); extend (one video, 2 to 15 s).",
+    },
+    duration: { type: "integer", description: "Whole seconds, default 6: 1 to 15, extend 2 to 10 (the added part). Not for edit." },
+    resolution: { type: "string", enum: [...VIDEO_RESOLUTIONS], description: "Default 720p. Not for edit and extend." },
+    aspect_ratio: { type: "string", enum: [...VIDEO_ASPECTS], description: "text and reference only." },
+    voices: {
+      type: "array", items: { type: "string" },
+      description: 'reference on grok-imagine-video-1.5 only: 1 to 3 preset voice ids such as "eve", named <AUDIO_0> in the prompt.',
+    },
+  },
+};
+
+export const video: Capability = {
+  paramSchema: videoParams,
+  modalities: { image: true, video: true },
+  estimateCost(_prompt, opts) {
+    const { settings, inputs } = resolveVideo(opts);
+    return { costUsd: estimateVideoUsd(settings, inputs) };
+  },
+  buildArgs(prompt, opts) {
+    requirePrompt(prompt);
+    const { settings } = resolveVideo(opts);
+    const out = resolveSavedFilePath(GROK, opts, VIDEO_EXTENSIONS);
+    const images = resolveMediaPaths(GROK, opts.images, opts.cwd, "images") ?? [];
+    const clips = resolveMediaPaths(GROK, opts.video, opts.cwd, "video") ?? [];
+    refuseOverwritingInput(GROK, out, [...images, ...clips], "files");
+    const { mode, model, duration, resolution, aspectRatio, voices } = settings;
+    return scriptArgv(SCRIPT, [
+      "--kind", "video",
+      ...flagsOf({ mode, model, duration, resolution, aspect_ratio: aspectRatio, out }),
+      ...voices.flatMap((voice) => ["--voice", voice]),
+      ...images.flatMap((path) => ["--image", path]),
+      ...clips.flatMap((path) => ["--video", path]),
+    ], prompt);
+  },
+  injectContract: (prompt) => prompt,
+  parseResult: paidResultParser({
+    name: GROK, savedMarker: markerFor(VIDEO_SAVED_MARKER), resultMarker: RESULT_MARKER, extensions: VIDEO_EXTENSIONS,
+  }),
+  parseUsage: paidUsageParser(USAGE_MARKER),
+  terminatedNote(stdout) {
+    const prefix = `${REQUEST_MARKER}:`;
+    const id = stdout.split("\n").findLast((line) => line.startsWith(prefix))?.slice(prefix.length);
+    return id !== undefined && REQUEST_ID.test(id) ? `request ${id}: ${recoveryHint(id)}` : undefined;
+  },
 };
