@@ -1,6 +1,10 @@
 # Floor repository policy for sdd
 auto_push = true
 
+[needs]
+# The checks may also run on a rented Linux server. A pass there never merges: the Mac repeats the check at accept.
+os = ["macos", "linux"]
+
 [oracle]
 # Checks run on the build Mac (SSH alias `mini`) in a checkout it keeps, or here when its line is full.
 host = "mini"
