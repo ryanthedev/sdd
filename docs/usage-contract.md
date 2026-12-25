@@ -21,7 +21,7 @@ interface UsageRecord {
   outputTokens: number | null;
   costUsd: number | null;      // list price x tokens; null = unknown, NEVER rendered as $0
   unknownCalls?: number;       // calls priced at the flat $0.25 fail-closed charge (already inside costUsd); each such job counts as unknownCostJobs
-  costIsEstimate: boolean;     // false only when costUsd is the amount the provider reported (image-api); otherwise true
+  costIsEstimate: boolean;     // false only when costUsd is the amount the provider reported (image-api, grok image and video); otherwise true
 }
 ```
 
@@ -189,6 +189,16 @@ The bundled script prints `SDD_IMAGE_API_USAGE:{json}` lines and the last one co
 A failed job's ledger `summary` is a fixed text: the real one can quote the model or the gateway, and stays in the job result only. A done summary holds the model, size, cost, seconds, generation id and path.
 
 The budget block is `image-api`. It has no built-in default, so without one every job is refused.
+
+### `grok` pictures and clips
+
+The kinds `image` and `video` follow the `image-api` rules above with `SDD_GROK_USAGE:{json}` lines. The cost is `usage.cost_in_usd_ticks` from xAI's reply (10,000,000,000 ticks are 1 USD), so `costIsEstimate` is `false`.
+
+- A clip's cost arrives with its final state. A job that ends earlier (cancelled, timed out, or failed at xAI without a cost) has `costUsd: null` and is charged the greater of the estimate and $0.25.
+- Asking for a clip's state and downloading it are not billed and do not count as `calls`.
+- A failed job's ledger `summary` is the same kind of fixed text. The request id stays in the job result.
+
+The budget block is `grok`, with no built-in default. It belongs to the whole adapter: once it exists, text jobs (`default` kind) are admitted against it too. They have no estimator and report no usage, so they are refused unless the block sets `allowUnpricedModels: true`, and then each is charged $0.25.
 
 ## 5. Governor state.json addition
 

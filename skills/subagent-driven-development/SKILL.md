@@ -50,7 +50,7 @@ Don't oversell it as "async that Bash can't do" — that claim doesn't survive s
 
 `dispatch` returns a `jobId` immediately; it never blocks, and it **never refuses a job for concurrency reasons**. Every dispatch runs, right now, in parallel with everything else already running. There is no write-write guard, no read-during-write interlock, no mode: the server does not model which jobs read the tree and which write it. **You do.**
 
-By default every agent harness runs permissively (so it can edit the tree you hand it). For reviews and read-only analysis, pass `readOnly: true` on `dispatch` — `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list), `grok` (`--permission-mode plan`), and `mistral` (`--agent plan`) enforce read-only natively (agy readOnly reads files by exact path only, so name the files or paste the diff into the prompt); `kimi` and `qwen` reject `readOnly: true` loudly rather than silently running permissively.
+By default every agent harness runs permissively (so it can edit the tree you hand it). For reviews and read-only analysis, pass `readOnly: true` on `dispatch` — `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list), `grok` (`--sandbox read-only --permission-mode plan`), and `mistral` (`--agent plan`) enforce read-only natively (agy readOnly reads files by exact path only, so name the files or paste the diff into the prompt); `kimi` and `qwen` reject `readOnly: true` loudly rather than silently running permissively.
 
 What follows is orchestration discipline you must apply yourself — advice, not a guarantee:
 
@@ -125,7 +125,7 @@ What follows is orchestration discipline you must apply yourself — advice, not
 - Output contract: the last line of output must be exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsing takes the **last** matching line, not the first — a harness that echoes the instruction back before its real verdict would otherwise fool a first-match parse.
 
 ### image generation — `kind: "image"` on agy or codex
-These rules are for the CLI harnesses. For pictures by API key (`image-api`), use the [`image-generation`](../image-generation/SKILL.md) skill instead: it covers choosing the model, prompting, sizes and checks.
+These rules are for the CLI harnesses. For pictures by API key (`image-api`, `grok`), use the [`image-generation`](../image-generation/SKILL.md) skill instead: it covers choosing the model, prompting, sizes and checks.
 
 - Always pass an absolute `outputPath` (or one that resolves inside the job cwd) ending in `.png`. A bare relative filename risks the harness searching broadly for a match instead of writing where you meant.
 - The PNG lands at an explicit external artifact path, not inside the source tree — so it doesn't collide with a job working in the tree.
@@ -153,8 +153,9 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 | Multi-step run that sleeps, waits out a quota wall, or waits for a human | `workflow(action:"start", steps)` on the sdd daemon — see [§7](#7-durable-sessions-and-workflows-the-sdd-daemon) |
 | Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
-| Generate an image | `agy`, `codex`, or `grok` with `kind: "image"` + `outputPath` |
+| Generate an image | `agy` or `codex` with `kind: "image"` + `outputPath` |
 | Make or edit a picture by API key (metered) | `image-api` + `outputPath`; for an ensemble run one dispatch per model side by side. Models and prompting: the [`image-generation`](../image-generation/SKILL.md) skill |
+| Make a video clip, animate a picture, or edit or extend a clip (metered) | `grok` with `kind: "video"` + an `.mp4` `outputPath`; see [recipe 7](references/recipes.md#7-make-a-clip-with-grok). `kind: "image"` makes pictures the same way |
 | Fuse a transcript + keyframes into one understanding JSON | `agy` with `kind: "vision"` (default `gemini-4-carbon-high`) |
 | Ingest a video from a URL | the `video-ingest` skill (`yt-dlp` → `whisper` ∥ `ffmpeg-frames` → agy `kind:"vision"`) |
 | Rank, filter, dedupe, or classify many items (text, JSON, images, audio, video, PDFs) with probabilities | `decide` (in-process; `gemini-decision-2` or `gpt-6-luna`), or the `sdd:decision-judge` subagent; see [Typed decisions](#typed-decisions-decide) |
@@ -191,7 +192,7 @@ Rules that keep routing honest:
 | Understand a clip | `dispatch(adapter:"auto", profile:"video", prompt, video:["demo.mp4"])`; agy default kind |
 | Transcribe locally | `dispatch(adapter:"auto", profile:"transcribe", prompt:"transcribe", audio:["call.m4a"], outputDir)`; whisper, one file per job |
 
-- **Modalities are checked per kind.** agy's `default` kind reads all three; `agy#image`, `agy#vision`, and grok read none. Routing skips a target that can't read the media; naming one explicitly fails with `unsupported_modality`, and its `supporting` list says where to send it instead.
+- **Modalities are checked per kind.** agy's `default` kind reads all three; `agy#image`, `agy#vision`, and grok's `default` kind read none; `grok#image` and `grok#video` read what they turn into a new picture or clip, so they are no help for understanding media. Routing skips a target that can't read the media; naming one explicitly fails with `unsupported_modality`, and its `supporting` list says where to send it instead.
 - **Media is never silently dropped.** Don't retry an `unsupported_modality` refusal on the same adapter without the media; pick one from `supporting`.
 
 Weights, profiles, and `routingMode` live in `~/.config/sdd/router.json`; schema and CLI flags (`sdd profiles`, `--profile`, `--exclude`, `--panel`, `--commit`) are in [`docs/reference.md`](../../docs/reference.md#task-profiles-and-weighted-routing).
@@ -226,7 +227,7 @@ Call `list_adapters` before dispatching to confirm the adapter's underlying CLI 
 - `ok` — installed **and** authenticated; the reliable green light.
 - `failed` — installed but the probe failed; `detail` carries the CLI's own auth/quota/subscription error text.
 - `timeout` — inconclusive (slow model, network, or hang); the probe job is cancelled — retry with a larger `timeoutMs`.
-- `present_unverified` — the adapter opts out of automatic probing (`probeable: false`): `image-api`, `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`, because a probe would bill a real generation, hit the network, or run a slow transcode — and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` they require. Confirm these by dispatching a real job. Every agent harness is probeable and gets the real liveness+auth probe.
+- `present_unverified` — the adapter opts out of automatic probing (`probeable: false`): `image-api`, `grok`, `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`, because a probe would bill a real generation, hit the network, or run a slow transcode — and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` they require. Confirm these by dispatching a real job. Every other agent harness is probeable and gets the real liveness+auth probe.
 - `missing` — binary not on `PATH`; not installed.
 
 Full per-harness capability + auth table: [`references/harnesses.md`](references/harnesses.md).

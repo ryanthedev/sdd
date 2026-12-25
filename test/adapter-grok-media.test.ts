@@ -248,6 +248,12 @@ describe("dispatch", () => {
     }
   });
 
+  test("a grok budget block also covers text jobs: refused unless it allows unpriced ones", async () => {
+    expect(await dispatch({}, {})).toMatchObject({ dryRun: true, kind: "default", budget: null });
+    expect(await dispatch(budget, {})).toMatchObject({ estimateUsd: null, budget: { allowed: false } });
+    expect(await dispatch({ grok: { ...budget.grok, allowUnpricedModels: true } }, {})).toMatchObject({ budget: { allowed: true } });
+  });
+
   test("a wrong model or parameter is an invalid_params refusal", async () => {
     for (const extra of [{ model: "grok-4.5" }, { params: { quality: "high" } }, { params: { seed: 1 } }]) {
       expect(await dispatch(budget, { ...picture, ...extra, dryRun: false })).toMatchObject({ code: "invalid_params" });

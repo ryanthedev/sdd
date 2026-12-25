@@ -109,7 +109,24 @@ Worth it when the look is open, the user asks to compare, or two models have fai
 
 Send one job per model in one turn, with the same scene, at a cheap size: `nano-banana-3` at 1K, `seedream-5.5` at or under 2.6 megapixels, `gpt-image-2.6` at `quality: "low"`. Show all of them, labelled by model and price. The user picks. Then enlarge the pick: send it back as image 1 with the enlarging prompt on the nano-banana-3 page, not with its original prompt.
 
-## Not possible through this adapter yet
+## Pictures from grok
+
+xAI's `grok-imagine-image-2.0` is reached through another adapter. Nobody here has compared its pictures with the three above, so this skill has no advice on when to pick it. Use it when the user asks for it.
+
+```
+dispatch(adapter: "grok", kind: "image", prompt: "...", images: ["/abs/in.png"],
+         params: { aspect_ratio: "16:9", resolution: "2k", quality: "medium" },
+         outputPath: "/abs/out.jpg", dryRun: true)
+```
+
+- **Sizes:** `resolution` `1k` (default), `1.5k` or `2k`, and `aspect_ratio` from a fixed list (`1:1`, `16:9`, `21:9`, `9:16` and others). No exact pixel sizes. `quality` is `low`, `medium` or `auto`.
+- **Inputs:** up to 5 pictures, which the prompt can name `<IMAGE_0>`, `<IMAGE_1>`.
+- **Output:** JPEG. A `.png` path gets a converted copy.
+- **Estimated price:** $0.04 to $0.06 at `low`, $0.06 to $0.08 at `medium`, plus $0.01 per input picture. It needs `XAI_API_KEY` and a `grok` budget block.
+
+All parameters: [`docs/reference.md`](../../docs/reference.md#pictures-and-clips-from-xai-grok).
+
+## Not possible through `image-api` yet
 
 - **Sending a mask to the model.** Use the script above.
 - **Transparent backgrounds.** A drawn checkerboard is not transparency.

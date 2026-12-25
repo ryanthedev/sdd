@@ -83,7 +83,7 @@ sdd account remove <adapter> <name> [--purge] [--json]
 | Tool | What it does |
 |---|---|
 | `accounts` | List metadata with `action: "list"` and optional `adapter`, or switch defaults with `action: "use"`, `adapter` and `account`. Each entry is allowlisted to `kind`, `planTier`, `capacity`, `priority`, `explicitOnly`, `reservePct`: never labels, emails, paths or credentials |
-| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok declares none): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok reads media on `image` and `video`, not on `default`): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |
@@ -201,7 +201,7 @@ Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, whic
 
 ## The 12 adapters
 
-One adapter maps to one underlying CLI. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` and `grok` have `default`/`image`; `image-api` has only `image`).
+One adapter maps to one underlying CLI. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` has `default`/`image`; `grok` has `default`/`image`/`video`; `image-api` has only `image`).
 
 | Group | Adapter | What it runs |
 |---|---|---|
@@ -209,8 +209,9 @@ One adapter maps to one underlying CLI. Tools that do more than one job expose e
 | | `codex` | Review or implementation (`gpt-6.3-astra` default) with per-call `model`, `effort` (`low..persistent`), `serviceTier`, `readOnly`, and `addDir` |
 | | `agy` | Review / implement. Supports `model` (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`), `effort` (`low..max`), `readOnly` (reads files by exact path only (agy reports no listing or search tool); no shell, writes, MCP or URL fetches; plan files may still land under `~/.gemini/antigravity-cli/brain/`, unverified under the deny list), and `addDir` |
 | | `grok`, `kimi`, `qwen`, `mistral` | Second opinions from xAI (`grok-4.7`/`4.6`), Moonshot, Alibaba, and Mistral (`readOnly` on `grok`/`mistral`; `model` on `grok`/`kimi`) |
-| Image and vision | `agy` / `codex` / `grok` (`kind: "image"`) | Text-to-PNG generation written to a verified `outputPath` (PNG magic-byte checked) |
+| Image and vision | `agy` / `codex` (`kind: "image"`) | Text-to-PNG generation written to a verified `outputPath` (PNG magic-byte checked) |
 | | `image-api` | Make or edit one PNG by API key through Vercel AI Gateway (`nano-banana-3`, `seedream-5.5`, `gpt-image-2.6`). Metered; see [Pictures by API key](#pictures-by-api-key-image-api) |
+| | `grok` (`kind: "image"`, `kind: "video"`) | Make or edit one picture or one MP4 clip through xAI's media API, not the grok CLI. Metered; see [Pictures and clips from xAI](#pictures-and-clips-from-xai-grok) |
 | | `agy` (`kind: "vision"`) | Fuse a video transcript and keyframes into one structured understanding JSON (default `gemini-4-carbon-high`) |
 | Video pipeline | `yt-dlp`, `whisper`, `ffmpeg-frames` | Fetch video, transcribe locally with `mlx-whisper`, extract scene-cut keyframes |
 | | `shazam` | Acoustic-fingerprint song identification (requires `uv`) |
@@ -250,6 +251,7 @@ Spending prepaid plan quota that resets tonight is a very different choice from 
 | `codex` | OpenAI/ChatGPT login | Prepaid plan quota; `usage` shows remaining % and reset time |
 | `agy` | `agy` login | Account-backed; `usage` shows remaining % per Gemini and third-party window (`agy usage`). Fails fast with `QUOTA_EXHAUSTED` (`scope=third-party` or `scope=individual`) plus `resets_in`; move Claude work to `claude` until reset |
 | `grok`, `kimi`, `qwen`, `mistral` | `XAI_API_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY` | Metered per token; fan out deliberately |
+| `grok#image`, `grok#video` | `XAI_API_KEY` | Metered per picture or per second; needs a `grok` budget block |
 | `image-api` | `AI_GATEWAY_API_KEY` | Metered per picture; needs an `image-api` budget block |
 | `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` | None | Free and local (`shazam` auto-provisions via `uv` on first run) |
 
@@ -257,7 +259,7 @@ Per-CLI flags, capabilities, and gotchas live in [`skills/subagent-driven-develo
 
 ## Pictures by API key (`image-api`)
 
-`image-api` makes or edits one picture per job through [Vercel AI Gateway](https://vercel.com/docs/ai-gateway). Every job spends money. The image kinds of `agy`, `codex` and `grok` are separate and unchanged.
+`image-api` makes or edits one picture per job through [Vercel AI Gateway](https://vercel.com/docs/ai-gateway). Every job spends money. The image kinds of `agy`, `codex` and `grok` are separate.
 
 ```jsonc
 dispatch({ "adapter": "image-api", "model": "seedream-5.5", "prompt": "Extend the beach to the right",
@@ -300,6 +302,77 @@ The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is
 - Auto routing never picks it: no built-in profile lists it, and its billing tier is `metered`. If you add it to a profile, auto routing also needs `allowMetered: true`.
 
 To compare models, start one dispatch per model side by side, each with its own `outputPath`. The [`image-generation`](../skills/image-generation/SKILL.md) skill covers choosing a model and writing the prompt.
+
+## Pictures and clips from xAI (`grok`)
+
+`grok#image` makes or edits one picture and `grok#video` makes, edits or extends one MP4 clip through [xAI's media API](https://docs.x.ai). Every job spends money. The grok CLI is not used: only the `default` kind (text) runs it.
+
+```jsonc
+dispatch({ "adapter": "grok", "kind": "video", "prompt": "The camera drifts slowly to the right",
+           "images": ["first-frame.png"], "outputPath": "/abs/clip.mp4", "params": { "duration": 6, "resolution": "720p" } })
+```
+
+**Setup**
+
+1. Put `XAI_API_KEY` in the environment, or as a line in `~/.config/sdd/.env` (same file rules as for `image-api`). It is the only key xAI takes, for the CLI as well.
+2. Add a `grok` budget block to `~/.config/sdd/budget.json`. There is no built-in default: without the block every picture and clip is refused.
+
+```json
+{ "grok": { "dailyUsd": 5, "monthlyUsd": 40, "allowUnpricedModels": true } }
+```
+
+The block covers the whole adapter, so once it exists **text jobs on grok count against it too**. They report no cost: they are refused unless the block has `"allowUnpricedModels": true`, and then each one counts as $0.25.
+
+**Pictures (`kind: "image"`)**
+
+| `model` | `params` |
+|---|---|
+| `grok-imagine-image-2.0` (default) | `aspect_ratio`, `resolution` `1k`\|`1.5k`\|`2k` (default `1k`), `quality` `low`\|`medium`\|`auto` (default `auto`; xAI refuses `high`) |
+| `grok-imagine-image` | `aspect_ratio`, `resolution` |
+
+- `aspect_ratio`: `1:1` `3:4` `4:3` `9:16` `16:9` `2:3` `3:2` `9:19.5` `19.5:9` `9:20` `20:9` `1:2` `2:1` `21:9` `5:2` `auto`. Left out, xAI chooses.
+- `images[]` takes up to 5 PNG, JPEG or WebP pictures to edit or combine, at most 30 MB each and 60 MB together. The prompt can name them `<IMAGE_0>`, `<IMAGE_1>`.
+- xAI returns JPEG. With an `outputPath` ending in `.jpg` or `.jpeg` the bytes are saved as they are. With `.png` they are converted, which needs a bun with `Bun.Image`; without it the job is refused before anything is sent. If converting fails, the original is kept beside `outputPath` and named in the result.
+
+**Clips (`kind: "video"`).** `params.mode` chooses the request. `outputPath` ends in `.mp4`. Clips include a soundtrack.
+
+| `mode` | Input | Models | Other `params` |
+|---|---|---|---|
+| `text` (default without media) | none | all three | `duration`, `resolution`, `aspect_ratio` |
+| `animate` (default with one image) | one image, the first frame | all three | `duration`, `resolution` |
+| `frames` | two images: first and last frame. The same path twice makes a loop | `grok-imagine-video-1.5` | `duration`, `resolution` |
+| `reference` | images of a style, character or product, named `<IMAGE_0>` and so on in the prompt | `grok-imagine-video-1.5` (up to 14 images, 15 s), `grok-imagine-video` (up to 7 images, 10 s) | `duration`, `resolution` up to `720p`, `aspect_ratio`, `voices` |
+| `edit` | one `video[]` clip, up to 8.7 s | `grok-imagine-video` | none |
+| `extend` | one `video[]` clip, 2 to 15 s | `grok-imagine-video` | `duration`: the added part, 2 to 10 s |
+
+- Models: `grok-imagine-video-1.5` (default), `grok-imagine-video-1.5-lite` (cheap), `grok-imagine-video` (the default for `edit` and `extend`).
+- `duration` is a whole number of seconds from 1 to 15, default 6. `resolution` is `480p`, `720p` (default) or `1080p`; `grok-imagine-video` goes up to `720p`.
+- `aspect_ratio`: `1:1` `16:9` `9:16` `4:3` `3:4` `3:2` `2:3` `21:9` `5:2`. `animate` and `frames` refuse it, because the first frame sets the shape.
+- `voices` (`grok-imagine-video-1.5` only): 1 to 3 preset voice ids such as `"eve"`, named `<AUDIO_0>` in the prompt.
+- Two or more images without a `mode` are refused, and so is every combination the table does not list. Nothing is ignored.
+- A source clip must be an MP4 of at most 100 MB.
+
+**Estimated prices**, for the budget check only. Preview one with `dryRun: true`. The result and the ledger hold the amount xAI reports.
+
+| Model or mode | Estimate |
+|---|---|
+| `grok-imagine-image-2.0`, `low` (and `auto` without input pictures) | 1k $0.04, 1.5k $0.05, 2k $0.06; plus $0.01 per input picture |
+| `grok-imagine-image-2.0`, `medium` (and `auto` when editing) | 1k $0.06, 1.5k $0.07, 2k $0.08; plus $0.01 per input picture |
+| `grok-imagine-image` | $0.02; plus $0.01 per input picture |
+| `grok-imagine-video-1.5` | per second: 480p $0.08, 720p $0.14, 1080p $0.25; plus $0.01 per input picture |
+| `grok-imagine-video-1.5-lite` | per second: 480p $0.02; the real 720p and 1080p prices are not known, so the 1.5 ones are used; plus $0.01 per input picture |
+| `grok-imagine-video` | per second: 480p $0.05, 720p $0.07; plus $0.01 per input picture |
+| `edit` | $0.70: $0.08 per second for the longest source, since the length is not known when pricing |
+| `extend` | $0.08 per added second plus $0.15 |
+
+**What a job does**
+
+- It sends exactly one paid request and never repeats it. The prompt goes unchanged, so `outputSchema` is refused, and `readOnly` and `isolation` are refused too.
+- For a clip it then asks xAI for the state every few seconds and downloads the file when it is ready. Both are free and are retried. The whole job has about 15 minutes; `timeoutMs` can make that shorter.
+- As soon as xAI accepts a clip, its request id is in the result, also when the job is cancelled or times out. Fetch a paid clip later with `GET https://api.x.ai/v1/videos/<request id>` and the same key; the reply holds a temporary link.
+- `done` means a real file of the promised type is at `outputPath`. The summary gives the model, what was asked for, the cost, the seconds the job took and the path; for a clip also its length and request id.
+- Auto routing never picks it: no built-in profile lists grok. The `video` profile is about understanding a clip, not making one.
+- Because grok has priced kinds, `check_adapter` does not probe it and reports `present_unverified`.
 
 ## Decision providers (`decide`)
 

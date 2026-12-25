@@ -1,6 +1,6 @@
 # Recipes: running sdd at full strength
 
-Six recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
+Seven recipes that combine the sdd tools into bigger moves. Each one stays honest about trade-offs and failure modes.
 
 ## Contents
 
@@ -12,6 +12,7 @@ Six recipes that combine the sdd tools into bigger moves. Each one stays honest 
 | [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work, a quota wall worth waiting out, or a human approval gate | `session` / `workflow` on the Restate-backed sdd daemon |
 | [5. Typed decisions over a batch](#5-typed-decisions-over-a-batch) | Many items to rank, filter, dedupe, or classify | One `decide` batch, dry-run first, ranked by probability |
 | [6. Wake, don't block](#6-wake-dont-block) | Jobs that run for minutes, or a fan-out you shouldn't sit on | Background `sdd wait --json <ids>` (or `GET /v1/events`), end the turn, wake on exit |
+| [7. Make a clip with grok](#7-make-a-clip-with-grok) | A short video from a prompt, from pictures, or from another clip | One paid `grok#video` job, priced first with `dryRun` |
 
 ## 1. Quota-first routing
 
@@ -53,7 +54,7 @@ dispatch(adapter:"auto", profile:"video", prompt, video:["bug-repro.mp4"])      
 dispatch(adapter:"auto", profile:"transcribe", prompt:"transcribe", audio:["standup.m4a"], outputDir)  # whisper, local and free
 ```
 
-   - **A refusal tells you where to go.** Naming an adapter or kind that can't read the media (`grok`, `agy#image`, `agy#vision`, or `codex` with `audio`) fails with `unsupported_modality`. Its `supporting` list names the capabilities that can (`adapter` or `adapter#kind`), so re-dispatch there; the media is never silently dropped. `whisper`, `shazam`, and `ffmpeg-frames` take exactly one file per job.
+   - **A refusal tells you where to go.** Naming an adapter or kind that can't read the media (`grok`'s text kind, `agy#image`, `agy#vision`, or `codex` with `audio`) fails with `unsupported_modality`. Its `supporting` list names the capabilities that can (`adapter` or `adapter#kind`), so re-dispatch there; the media is never silently dropped. `whisper`, `shazam`, and `ffmpeg-frames` take exactly one file per job.
 
    - **Spread load with weights.** To keep one plan from carrying everything, set weights in `~/.config/sdd/router.json`, for example `"weights": {"codex": 2, "claude": 1}` or a per-target `"weight"` inside `profiles.<name>.targets`. Among equally healthy targets, the router then picks the one furthest below its weighted share of recent committed dispatches. The order is deterministic, with no random draw, so the same history gives the same pick.
    - **Turn a target off without deleting it:** weight `0` (for example `"weights": {"agy:gemini-helium-low": 0}`).
@@ -241,3 +242,29 @@ Gotchas:
 Run `sdd account add codex work` and `sdd account login codex work` locally.
 Check `sdd account status codex work --refresh`, then pass `account: "work"`
 to dispatch. Use `sdd account use codex work` only to change the shared default.
+
+## 7. Make a clip with grok
+
+`grok` with `kind: "video"` makes one MP4 clip with sound per job through xAI's media API. It costs real money per second, so price it first. It needs `XAI_API_KEY` and a `grok` budget block.
+
+```
+dispatch(adapter:"grok", kind:"video", prompt:"The boat turns slowly toward the camera",
+         images:["/abs/boat.png"], params:{ duration: 6, resolution: "480p" },
+         outputPath:"/abs/boat.mp4", dryRun:true)      # read estimateUsd and budget.allowed, then send without dryRun
+```
+
+| You have | Send |
+|---|---|
+| Only an idea | the prompt (`mode: "text"`) |
+| A first frame | one image (`animate`) |
+| A first and a last frame | two images, `mode: "frames"`; the same path twice makes a loop |
+| Pictures of a character, product or style | up to 14 images, `mode: "reference"`; name them `<IMAGE_0>`, `<IMAGE_1>` in the prompt |
+| A clip to change | `video: [clip]`, `mode: "edit"` (up to 8.7 s) |
+| A clip that is too short | `video: [clip]`, `mode: "extend"`, `duration` 2 to 10 for the added part |
+
+- **Try the idea cheaply first.** `model: "grok-imagine-video-1.5-lite"` at 480p is estimated at $0.02 per second, against $0.14 for the default model at 720p.
+- **Don't send a job again just because it failed or timed out.** The clip may be made and paid for. If the summary names a request id, get the clip with `GET https://api.x.ai/v1/videos/<request id>` first.
+- **Text jobs on grok share the budget block.** With a `grok` block they are refused unless it sets `allowUnpricedModels: true`, and then count $0.25 each.
+- **The `video` task profile is something else.** It routes a clip to a model that can watch it.
+
+All modes, limits and prices: [`docs/reference.md`](../../../docs/reference.md#pictures-and-clips-from-xai-grok).

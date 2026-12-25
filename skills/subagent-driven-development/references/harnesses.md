@@ -6,7 +6,7 @@ The load-bearing distinction: **a harness that shows up in `list_adapters` with 
 
 ## Capability table
 
-By default every agent harness runs permissively (so it can act headlessly without blocking on TTY prompts). Pass `readOnly: true` on `dispatch` to run in native non-writing mode where supported: `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list; reads files by exact path only, so name the files or paste the diff or command output into the prompt; see the agy gotcha in SKILL.md), `grok` (`--permission-mode plan`), and `mistral` (`--agent plan`). `kimi` (whose CLI refuses `--plan` alongside `-p`) and `qwen` reject `readOnly: true` loudly rather than silently running permissively. Whether two writable jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
+By default every agent harness runs permissively (so it can act headlessly without blocking on TTY prompts). Pass `readOnly: true` on `dispatch` to run in native non-writing mode where supported: `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list; reads files by exact path only, so name the files or paste the diff or command output into the prompt; see the agy gotcha in SKILL.md), `grok` (`--sandbox read-only --permission-mode plan`; plan mode alone lets shell writes through, and temp dirs and the grok home folder stay writable), and `mistral` (`--agent plan`). `kimi` (whose CLI refuses `--plan` alongside `-p`) and `qwen` reject `readOnly: true` loudly rather than silently running permissively. Whether two writable jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
 
 ### Agent harnesses
 
@@ -14,7 +14,7 @@ By default every agent harness runs permissively (so it can act headlessly witho
 |---|---|---|---|---|
 | `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), `readOnly:true` (`--permission-mode plan`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
 | `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); runs `--sandbox workspace-write` (or `--sandbox read-only` with `readOnly:true`); supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
-| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; supports `model` (live via `list_models`), `readOnly:true` (`--permission-mode plan`), and `addDir` | `XAI_API_KEY` (or `GROK_API_KEY` / `GROK_DEPLOYMENT_KEY`) env var |
+| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; supports `model` (live via `list_models`), `readOnly:true` (`--sandbox read-only --permission-mode plan`), and `addDir` | `XAI_API_KEY` env var |
 | `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; supports `model` (`-m`) and `addDir`; rejects `readOnly:true` (CLI refuses `--plan` with `-p`) | `MOONSHOT_API_KEY` env var |
 | `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; rejects `readOnly:true` | `DASHSCOPE_API_KEY` env var |
 | `mistral` | Mistral Vibe, `vibe -p` | `vibe` (name ≠ binary) | Review / second opinion; supports `readOnly:true` (`--agent plan`) and `addDir` | `MISTRAL_API_KEY` env var |
@@ -26,7 +26,8 @@ By default every agent harness runs permissively (so it can act headlessly witho
 |---|---|---|---|---|
 | `agy` + `kind:"image"` | Nano Banana image generation (built into agy), `agy --print` | `agy` | Text prompt → exactly one PNG saved to an explicit absolute path | agy's own login flow (same as `agy`) |
 | `codex` + `kind:"image"` | codex's `imagegen` system skill → built-in `image_gen` tool, `codex exec` | `codex` | Text prompt → exactly one PNG saved to an explicit absolute path | codex's own login flow (same as `codex`) |
-| `grok` + `kind:"image"` | grok's `imagine` skill → built-in `image_gen`/`image_edit`, `grok -p` | `grok` | Text prompt → exactly one PNG saved to an explicit absolute path | same env key as `grok` |
+| `grok` + `kind:"image"` | xAI's media API, via the bundled `assets/grok-media.ts` (no grok CLI) | `bun` | Text prompt, plus up to 5 `images[]` → exactly one `.jpg` or `.png` at `outputPath`. Metered; parameters and prices in [`docs/reference.md`](../../../docs/reference.md#pictures-and-clips-from-xai-grok) | `XAI_API_KEY` in the environment or `~/.config/sdd/.env`, and a `grok` budget block |
+| `grok` + `kind:"video"` | same script | `bun` | Text prompt, plus `images[]` or one `video[]` clip → exactly one `.mp4` with sound at `outputPath`; `params.mode` `text`, `animate`, `frames`, `reference`, `edit` or `extend` | same as `grok` `kind:"image"` |
 | `image-api` | Vercel AI Gateway, via the bundled `assets/image-api.ts` | `bun` (name ≠ binary) | Text prompt, plus up to 10 `images[]` → exactly one PNG at `outputPath`; `model` `nano-banana-3`, `seedream-5.5` or `gpt-image-2.6`. Metered; parameters and prices in [`docs/reference.md`](../../../docs/reference.md#pictures-by-api-key-image-api) | `AI_GATEWAY_API_KEY` in the environment or `~/.config/sdd/.env`, and an `image-api` budget block |
 | `agy` + `kind:"vision"` | agy's vision model (default `gemini-4-carbon-high`), `agy --print --sandbox` | `agy` | Transcript + keyframes (`addDir`, read-only) → one fused-understanding JSON at `outputPath` | agy's own login flow (same as `agy`) |
 
@@ -70,7 +71,9 @@ They differ along two axes:
 | `claude` | `image`, `pdf` | `images[]` are listed in the prompt and their parent dirs added with `--add-dir` |
 | `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own file reads, including under `readOnly` |
-| `agy` `image` / `vision`, `grok` | none | Refused with `unsupported_modality` |
+| `agy` `image` / `vision`, `grok` (`default`) | none | Refused with `unsupported_modality` |
+| `grok` `image` | `image` | Up to 5 PNG, JPEG or WebP pictures |
+| `grok` `video` | `image`, `video` | Images as frames or references, or one MP4 to edit or extend |
 | `image-api` | `image` | Up to 10 PNG, JPEG or WebP pictures |
 | `whisper`, `shazam` | `audio` | Exactly one file, used in place of the prompt-as-path |
 | `ffmpeg-frames` | `video` | Exactly one file, used in place of the prompt-as-path |
@@ -97,8 +100,8 @@ One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without
 
 `binaryPresent` answers exactly one question: is the CLI binary on `PATH`? It says nothing about whether a dispatch will succeed, because every harness has a second gate that PATH can't see:
 
-- **Env-key adapters** (`grok`, `kimi`, `qwen`, `mistral`) fail at spawn time if their key (`XAI_API_KEY`/`GROK_API_KEY`/`GROK_DEPLOYMENT_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY`) is unset in the environment the server inherited, and report the missing key by name in their `failed` summary.
-- **`image-api`** needs `AI_GATEWAY_API_KEY` too, and a missing key fails the job before anything is sent, so it costs nothing.
+- **Env-key adapters** (`grok`, `kimi`, `qwen`, `mistral`) fail at spawn time if their key (`XAI_API_KEY`, `MOONSHOT_API_KEY`, `DASHSCOPE_API_KEY`, `MISTRAL_API_KEY`) is unset in the environment the server inherited, and report the missing key by name in their `failed` summary.
+- **`image-api`** needs `AI_GATEWAY_API_KEY`, and `grok`'s `image` and `video` kinds need `XAI_API_KEY`. A missing key fails the job before anything is sent, so it costs nothing.
 - **Login-flow harnesses** (`codex`, `agy` — including their `image`/`vision` kinds, which share the same binary and account) fail if the underlying CLI isn't logged in or the subscription/quota is inactive.
 - **The video-pipeline adapters** (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) have no auth gate at all — but they are also not managed by `bun install`, so their gate is the preflight check (`bun run src/lib/preflight.ts`), not `check_adapter`.
 
@@ -109,7 +112,7 @@ None of this is visible to `list_adapters`. The honest verification is **`check_
 | `ok` | Binary present **and** the live probe completed — the harness ran and is authenticated. The reliable signal. |
 | `failed` | Binary present but the probe failed; `detail` carries the CLI's own error text (typically an auth / subscription / quota message, tailed from the job log where stderr lands). |
 | `timeout` | Probe still running at the timeout — inconclusive (slow model, network, or a hang); the probe job is cancelled. Retry with a larger `timeoutMs`. |
-| `present_unverified` | Binary present but the adapter opts out of automatic probing (`probeable: false`): `image-api` (a probe would buy a picture), `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` — a probe would hit the network or run a slow transcode, and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` their `buildArgs` demand. Dispatch a real job to confirm. Every agent harness is probeable. |
+| `present_unverified` | Binary present but the adapter opts out of automatic probing (`probeable: false`): `image-api` and `grok` (they have kinds that cost money per job; grok's text kind is not probed either), `yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam` — a probe would hit the network or run a slow transcode, and a generic health-check prompt can't supply the `outputPath`/`outputDir`/`addDir` their `buildArgs` demand. Dispatch a real job to confirm. Every other agent harness is probeable. |
 | `missing` | Binary not on `PATH` — not installed. |
 
 `check_adapter(adapter, timeoutMs?, cwd?)` defaults to a 60s probe timeout (clamped to the JobStore wait cap). Before you rely on a harness you have **not** already exercised this session, check it.
@@ -125,6 +128,7 @@ A job's terminal state is decided by exit code **and** the adapter's `parseResul
 | `agy` `kind:"image"` | `AGY_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. A marker with no file on disk → `failed`. |
 | `codex` `kind:"image"` | `CODEX_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. Same shared contract (`src/lib/image-contract.ts`), same on-disk proof. |
 | `image-api` | `IMAGE_SAVED: <absolute path>` plus a `SDD_IMAGE_API_RESULT:` line, the PNG on disk, and the requested size (`nano-banana-3`: the requested aspect within 2%). A paid picture that misses this is `failed` but kept, and named in `artifacts`. |
+| `grok` `kind:"image"` / `kind:"video"` | `IMAGE_SAVED:` or `VIDEO_SAVED: <absolute path>` plus a `SDD_GROK_RESULT:` line, and a fresh file on disk whose content matches its extension. A paid file of another type is `failed` but kept, and named in `artifacts`. |
 | `agy` `kind:"vision"` | `AGY_VISION_SAVED: <absolute path>` **and** the JSON must exist on disk. Same last-match rule; a marker with no file → `failed`. |
 | `yt-dlp` | An absolute `.wav` path on yt-dlp's own `--print after_move:filepath` line (plus a labelled `SDD_VIDEO_PATH:` line for the retained video), and the file must exist on disk. No path line → `failed` even on exit 0. |
 | `whisper` | An `output_dir` scraped from mlx-whisper's `Args: {...}` line, with **both** `transcript.srt` and `transcript.txt` present on disk. Missing either → `failed`. |
