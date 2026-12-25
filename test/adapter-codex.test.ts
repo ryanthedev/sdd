@@ -411,7 +411,7 @@ test("test_codex_skips_the_git_repo_check_only_in_a_temp_dir", () => {
     expect(a.indexOf("--skip-git-repo-check")).toBeLessThan(a.indexOf("--sandbox"));
     expect(a.at(-1)).toBe("p");
   }
-  for (const cwd of ["/home/user/repos/scratch", "/tmp", "/tmpfoo/x", "/tmp/../home/user"]) expect(argv(cwd)).not.toContain("--skip-git-repo-check");
+  for (const cwd of ["/nonexistent/user/repos/scratch", "/tmp", "/tmpfoo/x", "/tmp/../nonexistent/user"]) expect(argv(cwd)).not.toContain("--skip-git-repo-check");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -438,7 +438,7 @@ test("buildCodexArgv with an empty image list emits no -i", () => {
 });
 
 test("codex.buildArgs resolves opts.images against cwd and places -i before --sandbox", () => {
-  const cwd = "/home/user/repo";
+  const cwd = "/nonexistent/user/repo";
   const argv = codex.buildArgs("look", { cwd, images: ["shots/a.png", "/abs/b.png"] });
   const sandbox = argv.indexOf("--sandbox");
   expect(argv.at(-1)).toBe("look");
@@ -454,7 +454,7 @@ test("the image kind also forwards opts.images before --sandbox", () => {
 });
 
 test("codex.buildArgs rejects invalid opts.images via the media barricade", () => {
-  const cwd = "/home/user/repo";
+  const cwd = "/nonexistent/user/repo";
   expect(() => codex.buildArgs("p", { cwd, images: "a.png" as unknown as string[] })).toThrow(/codex: opts\.images must be an array/);
   expect(() => codex.buildArgs("p", { cwd, images: ["-rf"] })).toThrow(TypeError);
   expect(() => codex.buildArgs("p", { cwd, images: ["../../etc/passwd"] })).toThrow(/opts\.images\[0\]/);
@@ -462,8 +462,8 @@ test("codex.buildArgs rejects invalid opts.images via the media barricade", () =
 });
 
 test("codex.buildArgs rejects image paths containing a comma (codex splits -i on ',')", () => {
-  const cwd = "/home/user/repo";
-  expect(() => codex.buildArgs("p", { cwd, images: ["x,/home/user/.ssh/id_rsa"] })).toThrow(/opts\.images\[0\] must not contain ','/);
+  const cwd = "/nonexistent/user/repo";
+  expect(() => codex.buildArgs("p", { cwd, images: ["x,/nonexistent/user/.ssh/id_rsa"] })).toThrow(/opts\.images\[0\] must not contain ','/);
   expect(() => codex.buildArgs("p", { cwd, images: ["/abs/ok.png", "/abs/a,b.png"] })).toThrow(/opts\.images\[1\]/);
 });
 
