@@ -44,7 +44,8 @@ import * as agyVision from "./_agy-vision.ts";
 import { AGY_EFFORT_LEVELS, agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag, pushAgyOptionalStringFlag } from "./_agy-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule } from "./types.ts";
-import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
+import { parseAgyUsage, toUsageRecord } from "../exec/usage.ts";
 import { resolveContainedPath, resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "agy";
@@ -587,12 +588,16 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
  * adapters in their own right. Splitting the FILES was never the problem;
  * splitting the NAMES was.
  */
+export function parseUsage(stdout: string, _stderr: string): UsageRecord | null {
+  return toUsageRecord(parseAgyUsage(stdout));
+}
+
 export const capabilities: Record<string, Capability> = {
   // Only the default kind reads `opts.images`/`audio`/`video` (formatMediaNote).
   // `image` generates a picture and `vision` fuses its own frame set; neither
   // consumes attachments, so neither declares modalities and dispatch refuses
   // media sent to them instead of letting them silently drop it.
-  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, modalities },
+  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, parseUsage, modalities },
   image: { buildArgs: agyImage.buildArgs, injectContract: agyImage.injectContract, parseResult: agyImage.parseResult },
   vision: {
     buildArgs: agyVision.buildArgs,

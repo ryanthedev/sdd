@@ -27,8 +27,9 @@
  *   the 5h `Current session` meter into UsageSnapshot.
  */
 import { dirname, resolve } from "node:path";
-import type { AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
 import type { FlatAdapterModule, LimitsProbe } from "./types.ts";
+import { parseClaudeUsage, toUsageRecord } from "../exec/usage.ts";
 import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
@@ -147,6 +148,10 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
     }
   }
   return parseReviewResult(name, stdout, exitCode, stderr);
+}
+
+export function parseUsage(stdout: string, _stderr: string): UsageRecord | null {
+  return toUsageRecord(parseClaudeUsage(stdout));
 }
 
 export const readLimits: LimitsProbe = {
@@ -389,5 +394,6 @@ const _check: FlatAdapterModule = {
   buildArgs,
   injectContract,
   parseResult,
+  parseUsage,
 };
 void _check;

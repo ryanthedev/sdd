@@ -22,7 +22,8 @@
  * same silent-misparse guard Phase 2 established for JobStore, applied here to
  * codex's own output contract.
  */
-import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo, UsageSnapshot, UsageWindow } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
+import { parseCodexUsage, toUsageRecord } from "../exec/usage.ts";
 import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import { buildCodexArgv, type CodexArgvConfig } from "./_codex-shared.ts";
@@ -643,8 +644,12 @@ function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
   return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts, false));
 }
 
+export function parseUsage(stdout: string, _stderr: string): UsageRecord | null {
+  return toUsageRecord(parseCodexUsage(stdout));
+}
+
 export const capabilities: Record<string, Capability> = {
-  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, modalities: { image: true } },
+  [DEFAULT_KIND]: { buildArgs, injectContract, parseResult, parseUsage, modalities: { image: true } },
   // The image kind shares toArgvConfig, so input images still attach via `-i`.
   image: {
     modalities: { image: true },
@@ -652,6 +657,7 @@ export const capabilities: Record<string, Capability> = {
     injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
     parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>
       parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode, stderr, ctx),
+    parseUsage,
   },
 };
 
