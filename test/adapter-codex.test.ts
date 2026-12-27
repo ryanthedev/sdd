@@ -21,11 +21,11 @@ test("codex adapter exports the Adapter port shape", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 // buildArgs: argv array, the one hardcoded sandbox, never a shell string.
 // ─────────────────────────────────────────────────────────────────────────────
-test("buildArgs emits the workspace-write sandbox and returns a plain argv array", () => {
+test("buildArgs emits --json and the workspace-write sandbox and returns a plain argv array", () => {
   const argv = codex.buildArgs("review this diff", {});
   expect(Array.isArray(argv)).toBe(true);
   expect(argv.every((a) => typeof a === "string")).toBe(true);
-  expect(argv).toEqual(["codex", "exec", "--sandbox", "workspace-write", "review this diff"]);
+  expect(argv).toEqual(["codex", "exec", "--json", "--sandbox", "workspace-write", "review this diff"]);
 });
 
 test("buildArgs emits workspace-write unconditionally, whatever the opts", () => {
@@ -55,8 +55,8 @@ test("buildArgs passes a shell-metacharacter prompt through as one literal argv 
 // ─────────────────────────────────────────────────────────────────────────────
 test("test_DW_1_1_buildCodexArgv_no_cfg_matches_codex_default_argv", () => {
   expect(buildCodexArgv("p")).toEqual(["codex", "exec", "--sandbox", "workspace-write", "p"]);
-  // Regression guard: the shared builder and the adapter's no-cfg path agree.
-  expect(buildCodexArgv("p")).toEqual(codex.buildArgs("p", {}));
+  // Regression guard: the shared builder with json:true and the adapter's default path agree.
+  expect(buildCodexArgv("p", { json: true })).toEqual(codex.buildArgs("p", {}));
 });
 
 test("test_DW_1_2_model_flag_precedes_sandbox_prompt_last", () => {
@@ -139,6 +139,7 @@ test("test_DW_1_3_codex_buildArgs_emits_model_and_effort_flags", () => {
     "o3",
     "-c",
     "model_reasoning_effort=high",
+    "--json",
     "--sandbox",
     "workspace-write",
     "p",
@@ -146,7 +147,7 @@ test("test_DW_1_3_codex_buildArgs_emits_model_and_effort_flags", () => {
 });
 
 test("test_DW_1_4_no_params_argv_is_workspace_write", () => {
-  expect(codex.buildArgs("p", {})).toEqual(["codex", "exec", "--sandbox", "workspace-write", "p"]);
+  expect(codex.buildArgs("p", {})).toEqual(["codex", "exec", "--json", "--sandbox", "workspace-write", "p"]);
 });
 
 test("test_DW_1_6_shell_metachar_model_stays_single_literal_argv_element", () => {
@@ -160,7 +161,7 @@ test("test_DW_1_6_shell_metachar_model_stays_single_literal_argv_element", () =>
 
 test("codex.buildArgs with effort only emits -c but no -m", () => {
   const argv = codex.buildArgs("p", { effort: "low" });
-  expect(argv).toEqual(["codex", "exec", "-c", "model_reasoning_effort=low", "--sandbox", "workspace-write", "p"]);
+  expect(argv).toEqual(["codex", "exec", "-c", "model_reasoning_effort=low", "--json", "--sandbox", "workspace-write", "p"]);
   expect(argv).not.toContain("-m");
 });
 
@@ -173,6 +174,7 @@ test("codex.buildArgs accepts all six effort tiers and throws TypeError on inval
       "exec",
       "-c",
       `model_reasoning_effort=${effort}`,
+      "--json",
       "--sandbox",
       "workspace-write",
       "p",
@@ -201,6 +203,7 @@ test("codex.buildArgs supports readOnly, serviceTier, and addDir while keeping s
     "service_tier=priority",
     "--add-dir",
     "/abs/extra",
+    "--json",
     "--sandbox",
     "read-only",
     "review",
@@ -395,6 +398,17 @@ test("the image kind requires an outputPath rather than inventing one", () => {
 test("the image kind fails a job whose claimed file is absent, even on exit 0", () => {
   const r = codex.capabilities.image!.parseResult("CODEX_IMAGE_SAVED: /nope/missing.png", "", 0);
   expect(r.status).toBe("failed");
+
+  // Also unwraps --json JSONL envelopes cleanly on the image kind.
+  const jsonl = [
+    JSON.stringify({ type: "thread.started", thread_id: "img-thread-1" }),
+    JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "CODEX_IMAGE_SAVED: /nope/missing.png" } }),
+  ].join("\n");
+  const rJson = codex.capabilities.image!.parseResult(jsonl, "", 0);
+  expect(rJson.status).toBe("failed");
+  expect(rJson.summary).toContain("does not exist");
+  expect(rJson.vendorSessionId).toBe("img-thread-1");
+  expect(rJson.raw).toBe(jsonl);
 });
 
 test("the default kind is unchanged by the image kind existing", () => {
@@ -556,14 +570,14 @@ test("buildCodexArgv skips empty-string resumeSessionId", () => {
   expect(buildCodexArgv("p", { resumeSessionId: "" })).toEqual(buildCodexArgv("p"));
 });
 
-test("codex.buildArgs enables --json when opts.stateful is true and leaves stateless unchanged", () => {
+test("codex.buildArgs emits --json on both stateful and ordinary stateless dispatches for usage telemetry", () => {
   const stateful = codex.buildArgs("review", { stateful: true, model: "o3" });
   expect(stateful).toEqual(["codex", "exec", "-m", "o3", "--json", "--sandbox", "workspace-write", "review"]);
   expect(stateful).not.toContain("danger-full-access");
   expect(stateful.at(-1)).toBe("review");
 
   const stateless = codex.buildArgs("review", { stateful: false, model: "o3" });
-  expect(stateless).not.toContain("--json");
+  expect(stateless).toEqual(["codex", "exec", "-m", "o3", "--json", "--sandbox", "workspace-write", "review"]);
 });
 
 test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json and sandbox_mode", () => {

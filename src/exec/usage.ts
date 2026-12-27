@@ -182,6 +182,15 @@ function buildTokenUsage(params: {
   return subtractUsageBaseline(usage, params.baseline);
 }
 
+/**
+ * Split an inclusive `output_tokens` count into non-thinking `output` and
+ * `thinking` so disjoint TokenUsage buckets never double-count thinking tokens
+ * in `totalTokens`, `toUsageRecord().outputTokens`, or `estimateCostUsd()`.
+ */
+function splitInclusiveOutput(rawOutput: number, thinking: number): number {
+  return thinking > 0 && rawOutput >= thinking ? rawOutput - thinking : rawOutput;
+}
+
 export interface ParseUsageOptions {
   model?: string;
   baseline?: UsageBaseline;
@@ -235,10 +244,12 @@ export function parseClaudeUsage(stdout: string, opts: ParseUsageOptions = {}): 
       if (!u) continue;
       if (msgId) seenMessageIds.add(msgId);
       const inp = nonNegNum(u.input_tokens) ?? 0;
-      const out = nonNegNum(u.output_tokens) ?? 0;
+      const rawOut = nonNegNum(u.output_tokens) ?? 0;
       const cr = nonNegNum(u.cache_read_input_tokens) ?? 0;
       const cw = nonNegNum(u.cache_creation_input_tokens) ?? 0;
       const th = nonNegNum(u.thinking_tokens) ?? nonNegNum(u.reasoning_tokens) ?? 0;
+      // Anthropic `output_tokens` is inclusive of thinking tokens; split cleanly.
+      const out = splitInclusiveOutput(rawOut, th);
       if (inp + out + cr + cw + th > 0) {
         fallbackInput += inp;
         fallbackOutput += out;
@@ -254,10 +265,11 @@ export function parseClaudeUsage(stdout: string, opts: ParseUsageOptions = {}): 
     const u = asRecord(resultRec.usage);
     const mu = asRecord(resultRec.modelUsage);
     let input = nonNegNum(u?.input_tokens) ?? 0;
-    let output = nonNegNum(u?.output_tokens) ?? 0;
+    const rawOutput = nonNegNum(u?.output_tokens) ?? 0;
     let cacheRead = nonNegNum(u?.cache_read_input_tokens) ?? 0;
     let cacheWrite = nonNegNum(u?.cache_creation_input_tokens) ?? 0;
     let thinking = nonNegNum(u?.thinking_tokens) ?? nonNegNum(u?.reasoning_tokens) ?? 0;
+    let output = splitInclusiveOutput(rawOutput, thinking);
     let reportedCost = nonNegNum(resultRec.total_cost_usd) ?? nonNegNum(resultRec.cost_usd);
 
     // If `usage` was absent or all zeros, try aggregating `modelUsage`.
@@ -269,10 +281,12 @@ export function parseClaudeUsage(stdout: string, opts: ParseUsageOptions = {}): 
         if (!entry) continue;
         detectedModel ??= mName;
         input += nonNegNum(entry.inputTokens) ?? nonNegNum(entry.input_tokens) ?? 0;
-        output += nonNegNum(entry.outputTokens) ?? nonNegNum(entry.output_tokens) ?? 0;
+        const entryRawOut = nonNegNum(entry.outputTokens) ?? nonNegNum(entry.output_tokens) ?? 0;
         cacheRead += nonNegNum(entry.cacheReadInputTokens) ?? nonNegNum(entry.cache_read_input_tokens) ?? 0;
         cacheWrite += nonNegNum(entry.cacheCreationInputTokens) ?? nonNegNum(entry.cache_creation_input_tokens) ?? 0;
-        thinking += nonNegNum(entry.thinkingTokens) ?? nonNegNum(entry.thinking_tokens) ?? 0;
+        const entryTh = nonNegNum(entry.thinkingTokens) ?? nonNegNum(entry.thinking_tokens) ?? 0;
+        output += splitInclusiveOutput(entryRawOut, entryTh);
+        thinking += entryTh;
         const c = nonNegNum(entry.costUSD) ?? nonNegNum(entry.cost_usd);
         if (c !== null) {
           muCost += c;
@@ -350,8 +364,10 @@ export function parseCodexUsage(stdout: string, opts: ParseUsageOptions = {}): T
       const cr = nonNegNum(u.cached_input_tokens) ?? nonNegNum(u.cache_read_input_tokens) ?? 0;
       // Codex reports `input_tokens` inclusive of `cached_input_tokens`; split non-cached vs cached cleanly.
       const nonCachedInput = cr > 0 && rawInput >= cr ? rawInput - cr : rawInput;
-      const out = nonNegNum(u.output_tokens) ?? nonNegNum(u.completion_tokens) ?? 0;
+      const rawOut = nonNegNum(u.output_tokens) ?? nonNegNum(u.completion_tokens) ?? 0;
       const th = nonNegNum(u.reasoning_output_tokens) ?? nonNegNum(u.thinking_tokens) ?? 0;
+      // Codex reports `output_tokens` inclusive of `reasoning_output_tokens`; split cleanly.
+      const out = splitInclusiveOutput(rawOut, th);
       const cw = nonNegNum(u.cache_creation_input_tokens) ?? 0;
       input += nonCachedInput;
       cacheRead += cr;
@@ -474,17 +490,17 @@ function extractAgyTokenFields(u: Record<string, unknown>): {
   cacheWrite: number;
   thinking: number;
 } | null {
-  const input =
+  const rawInput =
     nonNegNum(u.input_tokens) ??
     nonNegNum(u.inputTokens) ??
     nonNegNum(u.prompt_tokens) ??
     nonNegNum(u.promptTokenCount);
-  const output =
-    nonNegNum(u.output_tokens) ??
-    nonNegNum(u.outputTokens) ??
-    nonNegNum(u.candidates_tokens) ??
-    nonNegNum(u.candidatesTokenCount);
+  const directOutput = nonNegNum(u.output_tokens) ?? nonNegNum(u.outputTokens);
+  const candidatesOutput = nonNegNum(u.candidates_tokens) ?? nonNegNum(u.candidatesTokenCount);
+  const rawOutput = directOutput ?? candidatesOutput;
   const cacheRead =
+    nonNegNum(u.cache_read_tokens) ??
+    nonNegNum(u.cacheReadTokens) ??
     nonNegNum(u.cache_read_input_tokens) ??
     nonNegNum(u.cacheReadInputTokens) ??
     nonNegNum(u.cached_input_tokens) ??
@@ -499,17 +515,53 @@ function extractAgyTokenFields(u: Record<string, unknown>): {
     nonNegNum(u.thoughts_token_count) ??
     nonNegNum(u.thoughtsTokenCount) ??
     nonNegNum(u.reasoning_tokens);
+  const reportedTotal = nonNegNum(u.total_tokens) ?? nonNegNum(u.totalTokens) ?? nonNegNum(u.totalTokenCount);
 
-  if (input === null && output === null && cacheRead === null && cacheWrite === null && thinking === null) {
+  if (rawInput === null && rawOutput === null && cacheRead === null && cacheWrite === null && thinking === null) {
     return null;
   }
 
+  const inputVal = rawInput ?? 0;
+  const outputVal = rawOutput ?? 0;
+  const cacheReadVal = cacheRead ?? 0;
+  const cacheWriteVal = cacheWrite ?? 0;
+  const thinkingVal = thinking ?? 0;
+
+  // In agy 1.6.1 envelopes (`output_tokens` + `thinking_tokens`, with
+  // `total_tokens = input_tokens + output_tokens`), `output_tokens` already
+  // includes `thinking_tokens`. In raw Gemini API payloads (`candidatesTokenCount`
+  // + `thoughtsTokenCount`), candidates and thoughts are disjoint. Respect an
+  // explicit `total_tokens` when present to distinguish exclusive vs inclusive.
+  let nonThinkingOutput = outputVal;
+  if (directOutput !== null && thinkingVal > 0 && outputVal >= thinkingVal) {
+    const exclusiveTotalMatches =
+      reportedTotal !== null &&
+      (inputVal + outputVal + thinkingVal === reportedTotal ||
+        inputVal + cacheReadVal + cacheWriteVal + outputVal + thinkingVal === reportedTotal);
+    if (!exclusiveTotalMatches) {
+      nonThinkingOutput = outputVal - thinkingVal;
+    }
+  }
+
+  // If `total_tokens` proves `input_tokens` already includes `cache_read_tokens`,
+  // split non-cached vs cached input cleanly so `totalTokens` and `inputTokens`
+  // do not double-count cached reads.
+  let nonCachedInput = inputVal;
+  if (
+    cacheReadVal > 0 &&
+    inputVal >= cacheReadVal &&
+    reportedTotal !== null &&
+    inputVal + nonThinkingOutput + thinkingVal === reportedTotal
+  ) {
+    nonCachedInput = inputVal - cacheReadVal;
+  }
+
   return {
-    input: input ?? 0,
-    output: output ?? 0,
-    cacheRead: cacheRead ?? 0,
-    cacheWrite: cacheWrite ?? 0,
-    thinking: thinking ?? 0,
+    input: nonCachedInput,
+    output: nonThinkingOutput,
+    cacheRead: cacheReadVal,
+    cacheWrite: cacheWriteVal,
+    thinking: thinkingVal,
   };
 }
 

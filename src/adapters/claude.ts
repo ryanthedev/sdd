@@ -88,10 +88,12 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
       if (forkSession === true) argv.push("--fork-session");
     }
     if (sessionId !== undefined) argv.push("--session-id", sessionId);
-    argv.push("--output-format", "json");
   } else {
     argv.push("--no-session-persistence");
   }
+  // Always request the JSON envelope so parseUsage records real token/cost
+  // telemetry on ordinary (stateless) dispatches as well as stateful sessions.
+  argv.push("--output-format", "json");
 
   const { model, effort } = opts;
   if (model !== undefined) {

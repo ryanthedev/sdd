@@ -161,9 +161,10 @@ function resolveMediaEntries(
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 
 /**
- * Validate the session opts and return the session flags for the default
- * kind: `[]` for a stateless run (argv unchanged), else `--output-format json`
- * plus `--conversation <id>` when resuming.
+ * Validate the session opts and return the structured-output / session flags
+ * for the default kind: always `--output-format json` (so `parseUsage` records
+ * real token telemetry on ordinary stateless runs too), plus
+ * `--conversation <id>` when resuming.
  */
 function sessionFlags(opts: DispatchOpts): string[] {
   if (opts.forkSession !== undefined && opts.forkSession !== false) {
@@ -186,7 +187,7 @@ function sessionFlags(opts: DispatchOpts): string[] {
     }
     return ["--output-format", "json", "--conversation", resume];
   }
-  return opts.stateful === true ? ["--output-format", "json"] : [];
+  return ["--output-format", "json"];
 }
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {

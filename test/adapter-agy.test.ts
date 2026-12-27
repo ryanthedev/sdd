@@ -19,7 +19,7 @@ import * as agy from "../src/adapters/agy.ts";
 
 test("test_DW_4_1_no_extra_flags_prompt_immediately_after_print", () => {
   const argv = agy.buildArgs("review this diff", {});
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "review this diff"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "review this diff"]);
   expect(argv[argv.length - 1]).toBe("review this diff"); // prompt is the LAST element
   expect(argv[argv.length - 2]).toBe("--print"); // immediately preceded by --print
 });
@@ -32,6 +32,8 @@ test("test_DW_4_1_flags_all_precede_print_prompt_is_last_element", () => {
     "--dangerously-skip-permissions",
     "--model",
     "opus",
+    "--output-format",
+    "json",
     "--print",
     "implement the feature",
   ]);
@@ -79,6 +81,8 @@ test("agy supports low..max effort, rejects ultra/bogus, supports readOnly and a
     "xhigh",
     "--add-dir",
     "/abs/extra",
+    "--output-format",
+    "json",
     "--print",
     agy.AGY_READ_ONLY_NOTICE + "review",
   ]);
@@ -223,7 +227,7 @@ test("test_DW_1_1_readOnly_argv_carries_settings_deny_list_and_notice", () => {
   const argv = agy.buildArgs("review", { readOnly: true, effort: "xhigh", addDir: "/abs/extra" });
   expect(argv).toEqual([
     "agy", "--sandbox", "--mode", "plan", "--settings", agy.AGY_READ_ONLY_SETTINGS,
-    "--effort", "xhigh", "--add-dir", "/abs/extra", "--print", agy.AGY_READ_ONLY_NOTICE + "review",
+    "--effort", "xhigh", "--add-dir", "/abs/extra", "--output-format", "json", "--print", agy.AGY_READ_ONLY_NOTICE + "review",
   ]);
   const parsed = JSON.parse(agy.AGY_READ_ONLY_SETTINGS);
   expect(parsed).toEqual({
@@ -476,7 +480,7 @@ test("buildArgs deduplicates media parent dirs against opts.addDir (exact, trail
 
 test("buildArgs leaves argv and prompt unchanged when media arrays are empty", () => {
   const argv = agy.buildArgs("plain prompt", { images: [], audio: [], video: [] });
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "plain prompt"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "plain prompt"]);
 });
 
 test("buildArgs supports media inputs together with readOnly: true", () => {
@@ -563,10 +567,11 @@ test("supportsSessions is exported true and threaded by discovery", () => {
   expect(found?.supportsSessions).toBe(true);
 });
 
-test("stateless argv is unchanged by the session support", () => {
-  expect(agy.buildArgs("p", {})).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
-  expect(agy.buildArgs("p", { stateful: false })).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
-  expect(agy.buildArgs("p", { forkSession: false })).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--print", "p"]);
+test("stateless argv requests --output-format json without --conversation", () => {
+  const expected = ["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "p"];
+  expect(agy.buildArgs("p", {})).toEqual(expected);
+  expect(agy.buildArgs("p", { stateful: false })).toEqual(expected);
+  expect(agy.buildArgs("p", { forkSession: false })).toEqual(expected);
 });
 
 test("stateful: true emits --output-format json; --print and the prompt stay last", () => {

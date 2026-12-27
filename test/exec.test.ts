@@ -231,11 +231,12 @@ describe("token & cost telemetry parsing across claude, codex, and agy", () => {
     const usage = parseClaudeUsage(stdout);
     expect(usage).not.toBeNull();
     expect(usage!.input).toBe(1200);
-    expect(usage!.output).toBe(450);
+    // output_tokens (450) includes thinking_tokens (200) -> split cleanly into 250 + 200
+    expect(usage!.output).toBe(250);
     expect(usage!.cacheRead).toBe(8000);
     expect(usage!.cacheWrite).toBe(600);
     expect(usage!.thinking).toBe(200);
-    expect(usage!.totalTokens).toBe(10450);
+    expect(usage!.totalTokens).toBe(10250);
     expect(usage!.costUsd).toBe(0.0425);
     expect(usage!.costIsEstimate).toBe(false);
     expect(usage!.model).toBe("claude-sonnet-5-5");
@@ -249,7 +250,7 @@ describe("token & cost telemetry parsing across claude, codex, and agy", () => {
       ok: null,
       failed: null,
       inputTokens: 9800,
-      outputTokens: 650,
+      outputTokens: 450,
       costUsd: 0.0425,
       costIsEstimate: false,
     });
@@ -272,14 +273,74 @@ describe("token & cost telemetry parsing across claude, codex, and agy", () => {
     expect(usage).not.toBeNull();
     expect(usage!.input).toBe(3000); // non-cached: (5000-3000) + (2000-1000)
     expect(usage!.cacheRead).toBe(4000);
-    expect(usage!.output).toBe(1000);
+    // output_tokens (800+200=1000) includes reasoning_output_tokens (400+100=500) -> 500 non-thinking + 500 thinking
+    expect(usage!.output).toBe(500);
     expect(usage!.thinking).toBe(500);
+    expect(usage!.totalTokens).toBe(8000);
     expect(usage!.turns).toBe(2);
     expect(usage!.costIsEstimate).toBe(true);
     expect(usage!.costUsd).toBeGreaterThan(0);
     expect(usage!.costUsd).toBe(
-      estimateCostUsd("gpt-5-codex", { input: 3000, output: 1000, cacheRead: 4000, cacheWrite: 0, thinking: 500 }),
+      estimateCostUsd("gpt-5-codex", { input: 3000, output: 500, cacheRead: 4000, cacheWrite: 0, thinking: 500 }),
     );
+    expect(toUsageRecord(usage)?.outputTokens).toBe(1000);
+  });
+
+  test("parses repo agy 1.6.1 fixture without double-counting thinking_tokens", () => {
+    const fixturePath = join(import.meta.dir, "fixtures", "agy", "agy-1.6.1-session-success.json");
+    const fixtureStdout = readFileSync(fixturePath, "utf8");
+
+    // Fixture has: input_tokens=24435, output_tokens=48, thinking_tokens=39, cache_read_tokens=0, total_tokens=24483
+    // output_tokens (48) already includes thinking_tokens (39), so non-thinking output is 9 and totalTokens is 24483.
+    const usage = parseAgyUsage(fixtureStdout);
+    expect(usage).not.toBeNull();
+    expect(usage!.input).toBe(24435);
+    expect(usage!.output).toBe(9);
+    expect(usage!.thinking).toBe(39);
+    expect(usage!.cacheRead).toBe(0);
+    expect(usage!.cacheWrite).toBe(0);
+    expect(usage!.totalTokens).toBe(24483);
+    expect(usage!.turns).toBe(1);
+
+    const record = agy.parseUsage(fixtureStdout, "");
+    expect(record).toEqual({
+      model: null,
+      calls: 1,
+      items: null,
+      ok: null,
+      failed: null,
+      inputTokens: 24435,
+      outputTokens: 48,
+      costUsd: null,
+      costIsEstimate: true,
+    });
+  });
+
+  test("parses agy cache_read_tokens without double-counting when total_tokens includes them", () => {
+    const stdout = JSON.stringify({
+      conversation_id: "conv-cache",
+      status: "SUCCESS",
+      model: "gemini-4-neon-high",
+      num_turns: 1,
+      response: "ok\nAGY_RESULT: DONE",
+      usage: {
+        input_tokens: 10000,
+        output_tokens: 100,
+        thinking_tokens: 40,
+        cache_read_tokens: 6000,
+        total_tokens: 10100,
+      },
+    });
+    const usage = parseAgyUsage(stdout)!;
+    expect(usage.input).toBe(4000);
+    expect(usage.cacheRead).toBe(6000);
+    expect(usage.output).toBe(60);
+    expect(usage.thinking).toBe(40);
+    expect(usage.totalTokens).toBe(10100);
+    expect(toUsageRecord(usage)).toMatchObject({
+      inputTokens: 10000,
+      outputTokens: 100,
+    });
   });
 
   test("parses AGY stream-json and JSON envelope token counts including thoughts/cache", () => {
@@ -327,7 +388,7 @@ describe("token & cost telemetry parsing across claude, codex, and agy", () => {
 
     const delta = subtractUsageBaseline(cumulative, {
       input: 2000,
-      output: 600,
+      output: 300,
       cacheRead: 7000,
       cacheWrite: 1000,
       thinking: 200,
@@ -335,12 +396,13 @@ describe("token & cost telemetry parsing across claude, codex, and agy", () => {
       turns: 3,
     });
 
+    // cumulative output_tokens=1000 with thinking_tokens=500 -> output=500, thinking=500
     expect(delta.input).toBe(1000);
-    expect(delta.output).toBe(400);
+    expect(delta.output).toBe(200);
     expect(delta.cacheRead).toBe(3000);
     expect(delta.cacheWrite).toBe(0);
     expect(delta.thinking).toBe(300);
-    expect(delta.totalTokens).toBe(4700);
+    expect(delta.totalTokens).toBe(4500);
     expect(delta.costUsd).toBe(0.04);
     expect(delta.turns).toBe(2);
   });
@@ -702,5 +764,119 @@ describe("sdd adapter parseUsage wiring into ledger", () => {
     expect(ledgerEntries).toHaveLength(1);
     expect(ledgerEntries[0]?.usage?.inputTokens).toBe(1500);
     expect(ledgerEntries[0]?.usage?.costUsd).toBe(0.015);
+  });
+
+  test("ordinary stateless dispatches of claude, codex, and agy request structured output and record non-null ledger usage", async () => {
+    // 1. Verify ordinary (stateless) buildArgs requests structured JSON output on all 3 adapters.
+    const claudeArgv = claude.buildArgs("check", {});
+    expect(claudeArgv).toContain("--output-format");
+    expect(claudeArgv[claudeArgv.indexOf("--output-format") + 1]).toBe("json");
+
+    const codexArgv = codex.buildArgs("check", {});
+    expect(codexArgv).toContain("--json");
+
+    const agyArgv = agy.buildArgs("check", {});
+    expect(agyArgv).toContain("--output-format");
+    expect(agyArgv[agyArgv.indexOf("--output-format") + 1]).toBe("json");
+
+    // 2. End-to-end JobStore dispatch for all 3 adapters verifying buildArgs requests
+    //    structured output, parseResult succeeds, and ledger records non-null usage.
+    const dir = makeTempDir();
+    const claudePayload = JSON.stringify({
+      session_id: "c-stateless",
+      is_error: false,
+      result: "VERDICT: ok\n## Findings\nNone.",
+      total_cost_usd: 0.012,
+      usage: { input_tokens: 600, output_tokens: 120, thinking_tokens: 40 },
+    });
+    const codexPayload = [
+      JSON.stringify({ type: "thread.started", thread_id: "t-stateless", model: "gpt-5-codex" }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "VERDICT: ok\n## Findings\nNone." } }),
+      JSON.stringify({
+        type: "turn.completed",
+        usage: { input_tokens: 1500, cached_input_tokens: 500, output_tokens: 200, reasoning_output_tokens: 80 },
+      }),
+    ].join("\n");
+    const agyPayload = readFileSync(join(import.meta.dir, "fixtures", "agy", "agy-1.6.1-session-success.json"), "utf8");
+
+    const ledgerEntries: LedgerInput[] = [];
+    const store = new JobStore({
+      logDir: join(dir, "logs"),
+      ledger: (entry) => {
+        ledgerEntries.push(entry);
+        return true;
+      },
+    });
+
+    const cases = [
+      {
+        name: "claude",
+        buildArgs: (p: string, o: Record<string, unknown>) => {
+          const argv = claude.buildArgs(p, o);
+          expect(argv).toContain("--output-format");
+          return [process.execPath, "-e", `process.stdout.write(${JSON.stringify(claudePayload)})`];
+        },
+        injectContract: claude.injectContract,
+        parseResult: claude.parseResult,
+        parseUsage: claude.parseUsage,
+        expectedInput: 600,
+        expectedOutput: 120,
+      },
+      {
+        name: "codex",
+        buildArgs: (p: string, o: Record<string, unknown>) => {
+          const argv = codex.buildArgs(p, o);
+          expect(argv).toContain("--json");
+          return [process.execPath, "-e", `process.stdout.write(${JSON.stringify(codexPayload)})`];
+        },
+        injectContract: codex.injectContract,
+        parseResult: codex.parseResult,
+        parseUsage: codex.parseUsage,
+        expectedInput: 1500,
+        expectedOutput: 200,
+      },
+      {
+        name: "agy",
+        buildArgs: (p: string, o: Record<string, unknown>) => {
+          const argv = agy.buildArgs(p, o);
+          expect(argv).toContain("--output-format");
+          return [process.execPath, "-e", `process.stdout.write(${JSON.stringify(agyPayload)})`];
+        },
+        injectContract: agy.injectContract,
+        parseResult: agy.parseResult,
+        parseUsage: agy.parseUsage,
+        expectedInput: 24435,
+        expectedOutput: 48,
+      },
+    ];
+
+    const jobIds = cases.map((c) =>
+      store.dispatch(
+        {
+          name: c.name,
+          kind: "default",
+          buildArgs: c.buildArgs,
+          injectContract: c.injectContract,
+          parseResult: c.parseResult,
+          parseUsage: c.parseUsage,
+        },
+        "review",
+        { cwd: dir },
+      ),
+    );
+
+    await store.wait(jobIds, 5000);
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const job = store.get(jobIds[i]!);
+      expect(job?.state).toBe("done");
+      expect(job?.usage).not.toBeNull();
+      expect(job?.usage?.inputTokens).toBe(c.expectedInput);
+      expect(job?.usage?.outputTokens).toBe(c.expectedOutput);
+    }
+    expect(ledgerEntries).toHaveLength(3);
+    for (const entry of ledgerEntries) {
+      expect(entry.usage).not.toBeNull();
+    }
   });
 });

@@ -7,12 +7,14 @@ import { join } from "node:path";
 import * as claude from "../src/adapters/claude.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
 
-test("claude default buildArgs emits --dangerously-skip-permissions, --no-session-persistence, and -p last", () => {
+test("claude default buildArgs emits --dangerously-skip-permissions, --no-session-persistence, --output-format json, and -p last", () => {
   const argv = claude.buildArgs("review this diff", {});
   expect(argv).toEqual([
     "claude",
     "--dangerously-skip-permissions",
     "--no-session-persistence",
+    "--output-format",
+    "json",
     "-p",
     "review this diff",
   ]);
@@ -27,6 +29,8 @@ test("claude readOnly:true emits --permission-mode plan and omits --dangerously-
     "--permission-mode",
     "plan",
     "--no-session-persistence",
+    "--output-format",
+    "json",
     "-p",
     "review this diff",
   ]);
@@ -40,6 +44,8 @@ test("claude threads model, effort (low..max), and addDir before -p", () => {
       "claude",
       "--dangerously-skip-permissions",
       "--no-session-persistence",
+      "--output-format",
+      "json",
       "--model",
       "opus",
       "--effort",
@@ -93,7 +99,7 @@ test("claude grants each image directory once and lists absolute paths in the fi
     addDir: "refs",
     images: ["refs/a.png", "/tmp/screens/b c.png", "/tmp/screens/d.jpg"],
   });
-  expect(argv.slice(3)).toEqual([
+  expect(argv.slice(5)).toEqual([
     "--add-dir",
     "/tmp/work/refs",
     "--add-dir",

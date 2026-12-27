@@ -137,10 +137,10 @@ function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConf
 
   if (opts.resumeSessionId !== undefined) {
     cfg.resumeSessionId = validateResumeSessionId(opts.resumeSessionId);
-    cfg.json = true;
-  } else if (opts.stateful === true) {
-    cfg.json = true;
   }
+  // Always request JSONL events so parseUsage records real per-turn token
+  // usage on ordinary (stateless) dispatches as well as stateful sessions.
+  cfg.json = true;
 
   return cfg;
 }
@@ -655,8 +655,16 @@ export const capabilities: Record<string, Capability> = {
     modalities: { image: true },
     buildArgs: buildImageArgs,
     injectContract: (prompt: string) => injectImageContract(prompt, IMAGE_MARKER),
-    parseResult: (stdout: string, stderr: string, exitCode: number, ctx) =>
-      parseImageResult(name, IMAGE_MARKER_RE, stdout, exitCode, stderr, ctx),
+    parseResult: (stdout: string, stderr: string, exitCode: number, ctx) => {
+      const jsonl = parseCodexJsonl(stdout);
+      const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
+      const result = parseImageResult(name, IMAGE_MARKER_RE, text, exitCode, stderr, ctx);
+      return {
+        ...result,
+        raw: stdout,
+        ...(jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {}),
+      };
+    },
     parseUsage,
   },
 };
