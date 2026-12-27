@@ -879,4 +879,165 @@ describe("sdd adapter parseUsage wiring into ledger", () => {
       expect(entry.usage).not.toBeNull();
     }
   });
+
+  test("outputSchema validates unwrapped model text inside real claude, codex, and agy JSON envelopes", async () => {
+    const dir = makeTempDir();
+    const store = new JobStore({ logDir: join(dir, "logs") });
+    const schema = {
+      type: "object",
+      required: ["verdict", "score"],
+      properties: {
+        verdict: { type: "string" },
+        score: { type: "integer", minimum: 1, maximum: 10 },
+      },
+    };
+
+    const claudeEnvelope = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      session_id: "c-schema-1",
+      is_error: false,
+      result: 'Review done.\nSDD_JSON_BEGIN\n{"verdict":"ok","score":9}\nSDD_JSON_END\nVERDICT: approve\n## Findings\nNone.',
+      total_cost_usd: 0.01,
+      usage: { input_tokens: 100, output_tokens: 30 },
+    });
+
+    const codexJsonl = [
+      JSON.stringify({ type: "thread.started", thread_id: "t-schema-1", model: "gpt-5-codex" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "m1",
+          type: "agent_message",
+          text: 'Analysis complete.\nSDD_JSON_BEGIN\n{"verdict":"ok","score":8}\nSDD_JSON_END\nVERDICT: approve\n## Findings\nNone.',
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 200, output_tokens: 40 } }),
+    ].join("\n");
+
+    const agyEnvelope = JSON.stringify({
+      conversation_id: "a-schema-1",
+      status: "COMPLETED",
+      response: 'All checks passed.\nSDD_JSON_BEGIN\n{"verdict":"ok","score":7}\nSDD_JSON_END\nAGY_RESULT: DONE',
+      usage: { input_tokens: 300, output_tokens: 50 },
+    });
+
+    // Unfenced non-JSON answer inside a claude JSON envelope must fail schema
+    // validation instead of accidentally parsing the outer CLI envelope JSON.
+    const claudeUnfencedBad = JSON.stringify({
+      session_id: "c-schema-bad",
+      is_error: false,
+      result: "Just prose, no JSON block.\nVERDICT: approve\n## Findings\nNone.",
+      verdict: "spoofed-outer-envelope",
+      score: 10,
+    });
+
+    const idClaude = store.dispatch(
+      {
+        name: "claude",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(claudeEnvelope)})`],
+        injectContract: claude.injectContract,
+        parseResult: claude.parseResult,
+        parseUsage: claude.parseUsage,
+      },
+      "check",
+      { cwd: dir, outputSchema: schema },
+    );
+    const idCodex = store.dispatch(
+      {
+        name: "codex",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(codexJsonl)})`],
+        injectContract: codex.injectContract,
+        parseResult: codex.parseResult,
+        parseUsage: codex.parseUsage,
+      },
+      "check",
+      { cwd: dir, outputSchema: schema },
+    );
+    const idAgy = store.dispatch(
+      {
+        name: "agy",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(agyEnvelope)})`],
+        injectContract: agy.injectContract,
+        parseResult: agy.parseResult,
+        parseUsage: agy.parseUsage,
+      },
+      "check",
+      { cwd: dir, outputSchema: schema },
+    );
+    const idBad = store.dispatch(
+      {
+        name: "claude",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(claudeUnfencedBad)})`],
+        injectContract: claude.injectContract,
+        parseResult: claude.parseResult,
+        parseUsage: claude.parseUsage,
+      },
+      "check",
+      { cwd: dir, outputSchema: schema },
+    );
+
+    await store.wait([idClaude, idCodex, idAgy, idBad], 5000);
+
+    expect(store.get(idClaude)?.state).toBe("done");
+    expect(store.get(idClaude)?.result?.structuredOutput).toEqual({ verdict: "ok", score: 9 });
+
+    expect(store.get(idCodex)?.state).toBe("done");
+    expect(store.get(idCodex)?.result?.structuredOutput).toEqual({ verdict: "ok", score: 8 });
+
+    expect(store.get(idAgy)?.state).toBe("done");
+    expect(store.get(idAgy)?.result?.structuredOutput).toEqual({ verdict: "ok", score: 7 });
+
+    expect(store.get(idBad)?.state).toBe("failed");
+    expect(store.get(idBad)?.result?.errorCode).toBe("contract_missing");
+    expect(store.get(idBad)?.result?.summary).toContain("outputSchema validation failed");
+  });
+
+  test("JobStore forwards dispatched opts.model to parseUsage so stdout without model id gets a real cost estimate", async () => {
+    const dir = makeTempDir();
+    const store = new JobStore({ logDir: join(dir, "logs") });
+    const agyFixture = readFileSync(join(import.meta.dir, "fixtures", "agy", "agy-1.6.1-session-success.json"), "utf8");
+    const codexNoModel = [
+      JSON.stringify({ type: "thread.started", thread_id: "t-nomodel" }),
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "VERDICT: ok\n## Findings\nNone." } }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 4000, cached_input_tokens: 1000, output_tokens: 500 } }),
+    ].join("\n");
+
+    const idAgy = store.dispatch(
+      {
+        name: "agy",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(agyFixture)})`],
+        injectContract: agy.injectContract,
+        parseResult: agy.parseResult,
+        parseUsage: agy.parseUsage,
+      },
+      "check",
+      { cwd: dir, model: "gemini-4-neon-high" },
+    );
+    const idCodex = store.dispatch(
+      {
+        name: "codex",
+        buildArgs: () => [process.execPath, "-e", `process.stdout.write(${JSON.stringify(codexNoModel)})`],
+        injectContract: codex.injectContract,
+        parseResult: codex.parseResult,
+        parseUsage: codex.parseUsage,
+      },
+      "check",
+      { cwd: dir, model: "gpt-5-codex" },
+    );
+
+    await store.wait([idAgy, idCodex], 5000);
+
+    const agyJob = store.get(idAgy);
+    expect(agyJob?.state).toBe("done");
+    expect(agyJob?.usage?.model).toBe("gemini-4-neon-high");
+    expect(typeof agyJob?.usage?.costUsd).toBe("number");
+    expect(agyJob?.usage?.costUsd).toBeGreaterThan(0);
+
+    const codexJob = store.get(idCodex);
+    expect(codexJob?.state).toBe("done");
+    expect(codexJob?.usage?.model).toBe("gpt-5-codex");
+    expect(typeof codexJob?.usage?.costUsd).toBe("number");
+    expect(codexJob?.usage?.costUsd).toBeGreaterThan(0);
+  });
 });

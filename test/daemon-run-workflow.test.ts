@@ -746,6 +746,17 @@ test("a policy refusal cannot be bypassed with a named fallback", async () => {
 
 test("workflow replays settled spend once and refuses unaffordable steps before submission", async () => {
   const { exec, dispatches } = createMockExecutor({
+    async route(req) {
+      return {
+        allow: true,
+        tier: "metered",
+        profile: req.profile ?? "default",
+        adapter: req.adapter ?? "claude",
+        target: { adapter: req.adapter ?? "claude" },
+        reason: "healthy",
+        headroomPct: 90,
+      };
+    },
     async executeHarness() {
       return makeOutput({ usage: { model: null, calls: 1, items: null, ok: null, failed: null,
         inputTokens: null, outputTokens: null, costUsd: null, costIsEstimate: true } });
@@ -754,8 +765,8 @@ test("workflow replays settled spend once and refuses unaffordable steps before 
   const harness = new FakeWorkflowHarness();
   const wf = createRunWorkflowHandlers(exec);
   const input: RunWorkflowInput = { maxTotalCostUsd: 0.25, steps: [
-    { kind: "dispatch", key: "first", prompt: "x", maxCostUsd: 0.25 },
-    { kind: "dispatch", key: "next", prompt: "y", maxCostUsd: 0.2, continueOnError: true },
+    { kind: "dispatch", key: "first", prompt: "x", maxCostUsd: 0.25, allowMetered: true },
+    { kind: "dispatch", key: "next", prompt: "y", maxCostUsd: 0.2, continueOnError: true, allowMetered: true },
     { kind: "session_turn", key: "last", sessionId: "s", prompt: "z" },
   ] };
   for (let i = 0; i < 2; i++) {

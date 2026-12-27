@@ -130,7 +130,7 @@ export interface Capability {
    * never change the terminal status. Return null when nothing was reported;
    * the JobStore treats a throw as null.
    */
-  parseUsage?(stdout: string, stderr: string): UsageRecord | null;
+  parseUsage?(stdout: string, stderr: string, ctx?: RunContext): UsageRecord | null;
 
   /**
    * OPTIONAL pure note for a job that was timed out, cancelled or killed, where

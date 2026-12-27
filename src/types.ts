@@ -46,6 +46,12 @@ export interface AdapterResult {
   /** Canonical absolute artifact path to sha256:<64 hex digits>. */
   artifactDigests?: Record<string, string>;
   raw: string;
+  /**
+   * Unwrapped model response text when `raw` is a structured CLI envelope or
+   * JSONL stream. Used by `outputSchema` validation; absent when `raw` is
+   * already plain model text.
+   */
+  text?: string;
   errorCode?: ErrorCode;
   /** Parsed & validated JSON payload when `opts.outputSchema` was requested. */
   structuredOutput?: unknown;

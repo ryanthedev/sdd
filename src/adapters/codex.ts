@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { resolve, sep } from "node:path";
 import { buildCodexArgv, type CodexArgvConfig } from "./_codex-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import {
   appendSavePath,
   injectImageContract,
@@ -278,7 +278,7 @@ function stderrTail(stderr: string, cap: number): string {
  * recognized signature gets an actionable message; anything else gets a bounded
  * stderr tail so the caller sees the actual error instead of just the exit code.
  */
-function codexFailureSummary(stderr: string, exitCode: number): string {
+function codexFailureSummary(stderr: string, exitCode: number, jsonlError?: string): string {
   if (GIT_REPO_REFUSAL_RE.test(stderr)) {
     return (
       "codex failed: its working directory is not a git repository. codex refuses to run outside a git repo " +
@@ -288,34 +288,65 @@ function codexFailureSummary(stderr: string, exitCode: number): string {
     );
   }
   const tail = stderrTail(stripContractEcho(stderr), 600);
-  return tail ? `codex exited ${exitCode}: ${tail}` : `codex exited ${exitCode}`;
+  const jsonlDetail = jsonlError ? stderrTail(jsonlError, 600) : "";
+  if (jsonlDetail && tail && !tail.includes(jsonlDetail)) {
+    const combined = stderrTail(`${jsonlDetail} (${tail})`, 600);
+    return `codex exited ${exitCode}: ${combined}`;
+  }
+  const detail = jsonlDetail || tail;
+  return detail ? `codex exited ${exitCode}: ${detail}` : `codex exited ${exitCode}`;
+}
+
+interface CodexJsonl {
+  vendorSessionId?: string;
+  lastAgentMessage?: string;
+  lastError?: string;
+}
+
+/** Parse one candidate JSONL line into a typed event object, or null if invalid. */
+function parseCodexEventLine(line: string): { rec: Record<string, unknown>; type: string } | null {
+  if (!line.startsWith("{")) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const rec = asRecord(parsed);
+  if (!rec) return null;
+  const type = asString(rec.type);
+  if (!type) return null;
+  return { rec, type };
 }
 
 /**
- * Parse codex `--json` JSONL stdout. Returns null unless every non-empty line
- * is a JSON object with a string `type` and at least one codex session/message
- * event (`thread.started` or `item.completed` with `item.type === "agent_message"`)
- * is present, so plain-text stateless output is never misclassified.
+ * Parse codex `--json` JSONL stdout. Tolerates a single partial/truncated first
+ * line (which occurs when JobStore's 2 MiB stdout ring buffer trims the head of
+ * a long run) as long as every subsequent non-empty line is a valid JSON event
+ * object with a string `type` and at least one codex session/message/error
+ * event is present. Plain-text stateless output (even prose that quotes a JSONL
+ * line) is never misclassified because trailing prose lines fail JSON parsing.
  */
-function parseCodexJsonl(stdout: string): { vendorSessionId?: string; lastAgentMessage?: string } | null {
+function parseCodexJsonl(stdout: string): CodexJsonl | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return null;
+
   let matched = false;
   let vendorSessionId: string | undefined;
   let lastAgentMessage: string | undefined;
+  let lastError: string | undefined;
 
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    if (!line.startsWith("{")) return null;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
+  for (let i = 0; i < lines.length; i++) {
+    const event = parseCodexEventLine(lines[i]!);
+    if (!event) {
+      // Allow a truncated first line from head-trimming when later lines are valid JSONL.
+      if (i === 0 && lines.length > 1) continue;
       return null;
     }
-    const rec = asRecord(parsed);
-    if (!rec) return null;
-    const type = asString(rec.type);
-    if (!type) return null;
+    const { rec, type } = event;
 
     if (type === "thread.started") {
       const tid = asString(rec.thread_id);
@@ -329,10 +360,17 @@ function parseCodexJsonl(stdout: string): { vendorSessionId?: string; lastAgentM
         lastAgentMessage = item.text;
         matched = true;
       }
+    } else if (type === "error" || type === "turn.failed") {
+      const errObj = asRecord(rec.error);
+      const msg = asString(errObj?.message) ?? asString(rec.message);
+      if (msg) {
+        lastError = msg;
+        matched = true;
+      }
     }
   }
 
-  return matched ? { vendorSessionId, lastAgentMessage } : null;
+  return matched ? { vendorSessionId, lastAgentMessage, lastError } : null;
 }
 
 /** Extract + validate the contract markers from stdout; `raw` is always stdout-only (see header). */
@@ -341,7 +379,13 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
   if (exitCode !== 0) {
-    return { status: "failed", summary: codexFailureSummary(stderr, exitCode), artifacts: [], raw: stdout, ...session };
+    return {
+      status: "failed",
+      summary: codexFailureSummary(stderr, exitCode, jsonl?.lastError),
+      artifacts: [],
+      raw: stdout,
+      ...session,
+    };
   }
 
   const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
@@ -354,7 +398,14 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
       ...session,
     };
   }
-  return { status: "done", summary: text.trim(), artifacts: [], raw: stdout, ...session };
+  return {
+    status: "done",
+    summary: text.trim(),
+    artifacts: [],
+    raw: stdout,
+    ...(jsonl ? { text } : {}),
+    ...session,
+  };
 }
 
 /**
@@ -644,8 +695,9 @@ function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
   return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts, false));
 }
 
-export function parseUsage(stdout: string, _stderr: string): UsageRecord | null {
-  return toUsageRecord(parseCodexUsage(stdout));
+export function parseUsage(stdout: string, _stderr: string, ctx?: RunContext): UsageRecord | null {
+  const model = typeof ctx?.opts.model === "string" && ctx.opts.model.length > 0 ? ctx.opts.model : undefined;
+  return toUsageRecord(parseCodexUsage(stdout, model ? { model } : undefined));
 }
 
 export const capabilities: Record<string, Capability> = {
@@ -658,10 +710,12 @@ export const capabilities: Record<string, Capability> = {
     parseResult: (stdout: string, stderr: string, exitCode: number, ctx) => {
       const jsonl = parseCodexJsonl(stdout);
       const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
-      const result = parseImageResult(name, IMAGE_MARKER_RE, text, exitCode, stderr, ctx);
+      const diagStderr = exitCode !== 0 && !stderr.trim() && jsonl?.lastError ? jsonl.lastError : stderr;
+      const result = parseImageResult(name, IMAGE_MARKER_RE, text, exitCode, diagStderr, ctx);
       return {
         ...result,
         raw: stdout,
+        ...(jsonl ? { text } : {}),
         ...(jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {}),
       };
     },

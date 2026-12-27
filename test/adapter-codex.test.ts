@@ -6,10 +6,12 @@
  * the adapter contract must be verifiable without it).
  */
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCodexArgv } from "../src/adapters/_codex-shared.ts";
 import * as codex from "../src/adapters/codex.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
+import { classifyFailure } from "../src/lib/error-classify.ts";
 
 test("codex adapter exports the Adapter port shape", () => {
   expect(codex.name).toBe("codex");
@@ -687,5 +689,39 @@ test("parseResult keeps plain-text stateless parsing unchanged even when prose q
   expect(result.status).toBe("done");
   expect(result.vendorSessionId).toBeUndefined();
   expect(result.summary).toBe(stdout.trim());
+  expect(result.raw).toBe(stdout);
+});
+
+test("parseResult extracts last error message from codex JSONL failure fixture when stderr is empty", () => {
+  const stdout = readFileSync(join(import.meta.dir, "fixtures", "codex", "codex-jsonl-quota-failure.jsonl"), "utf8");
+  const result = codex.parseResult(stdout, "", 1);
+  expect(result.status).toBe("failed");
+  expect(result.vendorSessionId).toBe("019c4b22-quota-fail");
+  expect(result.summary).toContain("insufficient_quota");
+  expect(result.summary).not.toContain("Transient upstream retry");
+  expect(classifyFailure(result.summary)).toBe("quota");
+
+  // Also preserves JSONL error when stderr only has generic startup noise.
+  const noisy = codex.parseResult(stdout, "OpenAI Codex CLI v0.179.0\nReading prompt...", 1);
+  expect(noisy.status).toBe("failed");
+  expect(noisy.summary).toContain("insufficient_quota");
+  expect(classifyFailure(noisy.summary)).toBe("quota");
+});
+
+test("parseResult tolerates a head-trimmed partial first line in codex JSONL stdout", () => {
+  const stdout = [
+    'some truncated command output from 2 MiB ring buffer head trim","exit_code":0}}',
+    JSON.stringify({ type: "item.completed", item: { id: "i99", type: "command_execution", aggregated_output: "ok", exit_code: 0 } }),
+    JSON.stringify({
+      type: "item.completed",
+      item: { id: "i100", type: "agent_message", text: "Completed analysis.\nVERDICT: approve\n## Findings\nNone." },
+    }),
+    JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5000, output_tokens: 120 } }),
+  ].join("\n");
+
+  const result = codex.parseResult(stdout, "", 0);
+  expect(result.status).toBe("done");
+  expect(result.summary).toBe("Completed analysis.\nVERDICT: approve\n## Findings\nNone.");
+  expect(result.text).toBe("Completed analysis.\nVERDICT: approve\n## Findings\nNone.");
   expect(result.raw).toBe(stdout);
 });

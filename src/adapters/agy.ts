@@ -43,7 +43,7 @@ import * as agyImage from "./_agy-image.ts";
 import * as agyVision from "./_agy-vision.ts";
 import { AGY_EFFORT_LEVELS, agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag, pushAgyOptionalStringFlag } from "./_agy-shared.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
 import { parseAgyUsage, toUsageRecord } from "../exec/usage.ts";
 import { resolveContainedPath, resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
@@ -332,7 +332,11 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   const envelope = parseSessionEnvelope(stdout);
   if (envelope === undefined) return parseText(stdout, stdout, stderr, exitCode);
   const result = parseText(envelope.response, stdout, stderr, exitCode, envelope.error);
-  return envelope.conversationId === undefined ? result : { ...result, vendorSessionId: envelope.conversationId };
+  return {
+    ...result,
+    text: envelope.response,
+    ...(envelope.conversationId === undefined ? {} : { vendorSessionId: envelope.conversationId }),
+  };
 }
 
 interface SessionEnvelope {
@@ -589,8 +593,9 @@ export function parseLimits(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetc
  * adapters in their own right. Splitting the FILES was never the problem;
  * splitting the NAMES was.
  */
-export function parseUsage(stdout: string, _stderr: string): UsageRecord | null {
-  return toUsageRecord(parseAgyUsage(stdout));
+export function parseUsage(stdout: string, _stderr: string, ctx?: RunContext): UsageRecord | null {
+  const model = typeof ctx?.opts.model === "string" && ctx.opts.model.length > 0 ? ctx.opts.model : undefined;
+  return toUsageRecord(parseAgyUsage(stdout, model ? { model } : undefined));
 }
 
 export const capabilities: Record<string, Capability> = {

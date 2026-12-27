@@ -1078,7 +1078,7 @@ export class JobStore {
     }
 
     if (result.status === "done" && tracked.opts.outputSchema) {
-      const checked = extractAndValidateJson(stdout, tracked.opts.outputSchema);
+      const checked = extractAndValidateJson(result.text ?? stdout, tracked.opts.outputSchema);
       if (!checked.ok) {
         result = {
           status: "failed",
@@ -1141,7 +1141,8 @@ export class JobStore {
     const { job, adapter } = tracked;
     let usage: UsageRecord | null = null;
     try {
-      usage = adapter.parseUsage?.(tracked.stdout.toString(), tracked.stderr.toString()) ?? null;
+      const ctx: RunContext = { cwd: job.cwd, opts: tracked.opts, startedAtMs: job.createdAt };
+      usage = adapter.parseUsage?.(tracked.stdout.toString(), tracked.stderr.toString(), ctx) ?? null;
     } catch {
       usage = null;
     }

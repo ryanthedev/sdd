@@ -136,7 +136,9 @@ export function settledHarnessCostUsd(result:
   | { status: "done" | "failed"; cacheHit?: boolean; usage?: UsageRecord; billingTier?: BillingTier }
 ): number {
   if (result.status === "unavailable" || result.cacheHit) return 0;
-  if (result.usage === undefined && !requiresMeteredConsent(result.billingTier)) return 0;
+  const cost = result.usage?.costUsd;
+  const hasKnownCost = typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+  if (!hasKnownCost && !requiresMeteredConsent(result.billingTier)) return 0;
   return settledCostUsd(result.usage);
 }
 

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createRuntimeExecutor } from "../src/daemon/executor.ts";
 import { createRunWorkflowHandlers, type RunWorkflowInput } from "../src/daemon/run-workflow.ts";
 import { createSessionHandlers } from "../src/daemon/session.ts";
-import { settledCostUsd, workflowBudgetError } from "../src/lib/spend-guard.ts";
+import { settledCostUsd, settledHarnessCostUsd, workflowBudgetError } from "../src/lib/spend-guard.ts";
 import { createRuntime } from "../src/tools/runtime.ts";
 import { FakeWorkflowHarness, createMockExecutor, makeOutput } from "./workflow-harness.ts";
 
@@ -121,4 +121,41 @@ test("exhaustion blocks even a prepaid route that could report usage", async () 
   expect(result.error).toContain("maxTotalCostUsd");
   expect(result.totalCostUsd).toBe(0.1);
   expect(dispatches).toHaveLength(1);
+});
+
+test("prepaid and local jobs with unknown-cost usage do not incur the flat metered charge", async () => {
+  const unknownCostUsage = {
+    model: null,
+    calls: 1,
+    items: null,
+    ok: null,
+    failed: null,
+    inputTokens: 24435,
+    outputTokens: 48,
+    costUsd: null,
+    costIsEstimate: true as const,
+  };
+
+  expect(settledHarnessCostUsd({ status: "done", usage: unknownCostUsage, billingTier: "prepaid" })).toBe(0);
+  expect(settledHarnessCostUsd({ status: "done", usage: unknownCostUsage, billingTier: "local" })).toBe(0);
+  expect(settledHarnessCostUsd({ status: "done", usage: unknownCostUsage, billingTier: "metered" })).toBe(0.25);
+  expect(settledHarnessCostUsd({ status: "done", usage: unknownCostUsage })).toBe(0.25);
+  expect(settledHarnessCostUsd({ status: "done", usage, billingTier: "prepaid" })).toBe(0.1);
+
+  // End-to-end budgeted workflow: prepaid steps reporting usage with costUsd: null
+  // must not consume maxTotalCostUsd at $0.25/call and stop the workflow early.
+  const { exec, dispatches } = createMockExecutor({
+    executeHarness: async () => makeOutput({ usage: unknownCostUsage }),
+  });
+  const result = await createRunWorkflowHandlers(exec).run(new FakeWorkflowHarness().createContext(), {
+    maxTotalCostUsd: 0.1,
+    steps: [
+      { kind: "dispatch", key: "first", prompt: "a" },
+      { kind: "dispatch", key: "second", prompt: "b" },
+      { kind: "dispatch", key: "third", prompt: "c" },
+    ],
+  });
+  expect(result.status).toBe("done");
+  expect(result.totalCostUsd).toBe(0);
+  expect(dispatches).toHaveLength(3);
 });
