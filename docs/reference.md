@@ -424,7 +424,9 @@ A single Bun worker serves the local API, serializes Session turns by id and pol
 
 Every subcommand takes `--json`. `start` and `install` are alternatives: with the LaunchAgents loaded, `start` refuses (`endpoints are already served by another process`). A per-state-dir lock serializes concurrent `start`/`stop`/`install`/`uninstall` calls.
 
-For HTTP MCP, set `SDD_MCP_TOKEN` in the worker environment as described above. Before upgrading an existing installation, stop the previous daemon or uninstall its LaunchAgents using the previous version. The standalone manager controls only the Bun worker.
+For HTTP MCP, export `SDD_MCP_TOKEN` before running `sdd daemon start` or `sdd daemon install`. On macOS, `install` saves the token in plain text in the owner-only LaunchAgent plist (mode `0600`). Run `sdd daemon install` again with a new token to rotate it or with the variable unset to remove it.
+
+Before upgrading an existing installation, stop the previous daemon or uninstall its LaunchAgents using the previous version. The standalone manager controls only the Bun worker.
 
 Addresses can be overridden through the environment, and nothing widens the host implicitly (`0.0.0.0` only when you set it):
 

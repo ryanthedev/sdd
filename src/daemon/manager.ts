@@ -97,6 +97,7 @@ export function workerDaemonEnv(opts: { host: string; workerPort: number }): Rec
 }
 
 export interface WorkerLaunchAgentPlistOptions {
+  mcpToken?: string;
   pluginDirs?: string;
   adapterDirs?: string;
   configHome?: string;
@@ -121,6 +122,7 @@ export function buildWorkerLaunchAgentPlist(opts: WorkerLaunchAgentPlistOptions)
       host,
       workerPort: opts.workerPort ?? DEFAULT_DAEMON_CONFIG.workerPort,
     }),
+    ...(opts.mcpToken ? { SDD_MCP_TOKEN: opts.mcpToken } : {}),
     ...(opts.pluginDirs ? { SDD_PLUGIN_DIRS: opts.pluginDirs } : {}),
     ...(opts.adapterDirs ? { SDD_ADAPTER_DIRS: opts.adapterDirs } : {}),
     ...(opts.configHome ? { XDG_CONFIG_HOME: opts.configHome } : {}),
@@ -831,12 +833,13 @@ async function installLocked(r: Resolved, opts: LaunchAgentOptions): Promise<Lau
       workerPort: config.workerPort,
       logPath: paths.workerLog,
       workingDirectory: paths.stateDir,
+      mcpToken: r.env.SDD_MCP_TOKEN,
       pluginDirs: workerDirs(r.env.SDD_PLUGIN_DIRS),
       adapterDirs: workerDirs(r.env.SDD_ADAPTER_DIRS),
       configHome: r.env.XDG_CONFIG_HOME,
       ...(pathEnv !== undefined ? { path: pathEnv } : {}),
     }),
-    0o644,
+    0o600, // EnvironmentVariables may contain the MCP bearer token.
   );
 
   const domain = `gui/${deps.uid()}`;

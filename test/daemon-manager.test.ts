@@ -525,6 +525,21 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
     expect(world.spawns).toHaveLength(0);
   });
 
+  test("install keeps the MCP token in a private plist and reinstall clears it when unset", async () => {
+    const options = opts();
+    await installLaunchAgents(options);
+    const env = { ...options.env, SDD_MCP_TOKEN: "private&token", UNRELATED_SECRET: "other" };
+    const result = await installLaunchAgents({ ...options, env });
+    const plist = readFileSync(result.workerPlist, "utf8");
+    expect(statSync(result.workerPlist).mode & 0o777).toBe(0o600);
+    expect(plist).toContain("<key>SDD_MCP_TOKEN</key>\n    <string>private&amp;token</string>");
+    expect(plist).not.toContain("UNRELATED_SECRET");
+    expect(JSON.stringify([result, world.commands])).not.toContain(env.SDD_MCP_TOKEN);
+
+    await installLaunchAgents(options);
+    expect(readFileSync(result.workerPlist, "utf8")).not.toContain("SDD_MCP_TOKEN");
+  });
+
   test("reinstall boots out loaded labels first", async () => {
     world.loaded.add(WORKER_LAUNCH_AGENT_LABEL);
     const res = await installLaunchAgents(opts());
