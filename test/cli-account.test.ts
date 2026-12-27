@@ -418,7 +418,7 @@ test("routing view is a dry run that never commits route history", async () => {
 
 // ---------- review fixes ----------
 
-import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { emptyQuotaProbeRecord } from "./quota-fixture.ts";
 import { snapshotToPoolState } from "../src/daemon/executor.ts";
 
 function liveSnapshot(adapter: string, windows: UsageWindow[]) {
@@ -498,7 +498,7 @@ test("status shares the gate's warm daemon reader: a daemon-only cooldown stops 
   const now = Date.now();
   const daemonClient = {
     getQuotaPoolState: async (key: string) => ({
-      ...emptyQuotaPoolObjectState(key),
+      ...emptyQuotaProbeRecord(key),
       snapshot: snapshotToPoolState({
         adapter: "claude", plan: null, credits: null, limitReached: null, fetchedAt: now,
         individualLimit: null, resetCredits: null, spendControlReached: null,

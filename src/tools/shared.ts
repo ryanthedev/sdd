@@ -26,7 +26,7 @@ export type ToolResult = {
 export interface ToolExtra {
   signal?: AbortSignal;
   _meta?: { progressToken?: string | number };
-  sendNotification?: (notification: { method: string; params?: Record<string, unknown> }) => Promise<unknown>;
+  sendNotification?: (notification: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; message?: string } }) => Promise<unknown>;
 }
 
 export type ToolModule<Shape extends z.ZodRawShape> = {

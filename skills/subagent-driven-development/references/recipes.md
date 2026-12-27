@@ -9,7 +9,7 @@ Seven recipes that combine the sdd tools into bigger moves. Each one stays hones
 | [1. Quota-first routing](#1-quota-first-routing) | Before any fan-out of three or more jobs | Spend prepaid quota (`claude`, `codex`, `agy`) before metered keys |
 | [2. Parallel writers in worktrees](#2-parallel-writers-in-worktrees) | Two or more implementation jobs, or a bake-off | One `git worktree` (or `isolation: "worktree"`) per writer, Claude merges |
 | [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
-| [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work, a quota wall worth waiting out, or a human approval gate | `session` / `workflow` on the Restate-backed sdd daemon |
+| [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work and quota waits | `session` on the standalone daemon |
 | [5. Typed decisions over a batch](#5-typed-decisions-over-a-batch) | Many items to rank, filter, dedupe, or classify | One `decide` batch, dry-run first, ranked by probability |
 | [6. Wake, don't block](#6-wake-dont-block) | Jobs that run for minutes, or a fan-out you shouldn't sit on | Background `sdd wait --json <ids>` (or `GET /v1/events`), end the turn, wake on exit |
 | [7. Make a clip with grok](#7-make-a-clip-with-grok) | A short video from a prompt, from pictures, or from another clip | One paid `grok#video` job, priced first with `dryRun` |
@@ -111,17 +111,8 @@ Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every dist
 
 ## 4. Durable sessions and workflows
 
-`dispatch` jobs live and die with the MCP server. When the work is a conversation, a run that must sit out a quota reset, or a pipeline that waits for a human, put it on the sdd daemon instead: Restate journals every step, so a crash or restart resumes the run without re-running finished harnesses.
+Run `sdd daemon start` for persistent sessions. Workflow and signal execution is unsupported.
 
-**Start the daemon once.**
-
-```bash
-bun run sdd daemon start      # restate-server (8080 ingress, 9070 admin) + Bun worker (9080), all on 127.0.0.1
-bun run sdd daemon status     # health, pids, URLs, served services
-# or, to survive reboot:  bun run sdd daemon install   (LaunchAgents; don't also run start)
-```
-
-`restate-server` must be on `PATH`. The Restate Admin UI at `http://127.0.0.1:9070` shows every invocation, its journal, and `Session` / `QuotaPool` state. Use it to see why a run is parked.
 
 **A session that survives a quota wall.** Iterating on one change with the same harness:
 
@@ -137,31 +128,6 @@ session(action:"close", sessionId:"…")
 - **`allowHandoff:true`** moves to another harness instead and sends it a transcript of the earlier turns. Use it when continuity matters more than the vendor.
 - **One turn at a time.** Turns of one session run one at a time. To try two directions, run two sessions (separate worktrees if they write). `fork` returns a snapshot seed of the turns so far, but no tool consumes a seed yet.
 - **From a script:** `sdd session turn <id> "<prompt>" --profile review --read-only --on-quota wait`, then `sdd session status <id>` and `sdd session close <id>`.
-
-**A workflow with an approval gate.** Implement, review, wait for a human, then finish:
-
-```
-workflow(action:"start", runId:"release-7", cwd:"/path/to/worktree", onQuota:"wait", steps:[
-  { key:"impl",    kind:"dispatch", profile:"code", prompt:"Implement the change described in TASK.md; commit it" },
-  { key:"review",  kind:"dispatch", profile:"review", readOnly:true,
-    prompt:"Review the last commit. Implementer said: {{steps.impl.summary}}" },
-  { key:"approve", kind:"wait_signal", signalName:"approve", timeoutMs:86400000 },
-  { key:"notes",   kind:"dispatch", profile:"fast",
-    prompt:"Write release notes. Review: {{steps.review.summary}}. Approver note: {{signals.approve}}" }
-])
-workflow(action:"status", runId:"release-7")    # waiting_signal, waitingFor: "approve"
-workflow(action:"signal", runId:"release-7", signalName:"approve", payload:{ ok:true, note:"ship it" })
-```
-
-From a terminal, `sdd workflow status release-7` and `sdd signal release-7 approve '{"ok":true,"note":"ship it"}'` do the same. Starting a workflow is MCP-only.
-
-Gotchas:
-
-- **Every step key must be unique.** Duplicates are refused up front. A failed step stops the run unless it sets `continueOnError: true`.
-- **Poll, don't block.** `start` returns at once. Check `status` between other work. `waiting_quota` and `sleeping` are healthy states, not hangs.
-- **readOnly agy still can't list files.** A `review` step routed to agy needs the diff in its prompt. Paste the diff, or pin that step's `adapter` to `codex` or `claude` (workflow steps take no `exclude`).
-- **One writer per tree.** The daemon doesn't serialize workflows or sessions that share a `cwd`. Give each writing workflow its own worktree (recipe 2).
-- **No daemon, no workflow.** With the daemon stopped, `workflow` returns `daemon_unavailable`, and `session` keeps only standalone `turn`. Start the daemon; don't rebuild the pipeline from bare `dispatch` calls.
 
 ## 5. Typed decisions over a batch
 
@@ -186,7 +152,6 @@ Gotchas:
 - **A refusal is a real answer.** No key, a cooldown, or a spent budget refuses the call with the reason, and `skipped` names every provider passed over. `allowFallback:true` only helps with a quota or rate-limit wall mid-run. It moves the rest of the items to the other provider on that provider's own budget.
 - **Check the budget before a big batch.** `usage` does not show decision budgets. Read `budget` from a dry run, or ask the `sdd:spend-watch` subagent.
 - **Let the subagent do it.** `sdd:decision-judge` runs this whole recipe from a plain-language task and returns the ranked list.
-- **In a workflow.** The `RunWorkflow` service runs a `decide` step (so the batch is journaled and never billed twice), but the MCP `workflow` tool does not accept that step yet. From MCP, run `decide` between `workflow` calls instead.
 
 ## 6. Wake, don't block
 

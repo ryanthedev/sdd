@@ -62,3 +62,24 @@ test("reservation writes tighten existing directory and database permissions", (
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the default ledger and admission share the same WAL transaction under XDG_STATE_HOME", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sdd-state-"));
+  try {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { ledgerPath, readLedgerStrict } from "./src/lib/ledger.ts";
+      import { reservationPath, withReservations } from "./src/lib/spend-reservations.ts";
+      const file = reservationPath(ledgerPath());
+      if (!file.endsWith("/sdd/sdd.db")) throw new Error("unexpected database path");
+      withReservations(file, "paid", false, (reserved, now, connection) => {
+        if (!connection.inTransaction || readLedgerStrict({ connection }).error) throw new Error("unavailable ledger");
+        return { result: null, hold: { id: "test", usd: 2, ttlMs: 60000 } };
+      });
+      console.log(withReservations(file, "paid", true, reserved => ({ result: reserved })));
+    `], { cwd: join(import.meta.dir, ".."), env: { ...process.env, XDG_STATE_HOME: dir, SDD_LEDGER_PATH: "" }, stdout: "pipe" });
+    expect(await child.exited).toBe(0);
+    expect((await new Response(child.stdout).text()).trim()).toBe("2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

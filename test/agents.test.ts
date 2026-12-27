@@ -71,7 +71,7 @@ test("agent spend-watch covers agy windows, warm QuotaPool state, and per-provid
   const { fm, body } = frontmatter("spend-watch.md");
   expect(fm.name).toBe("spend-watch");
   expect(fm.model).toBe("haiku");
-  for (const t of ["gemini-5h", "gemini-weekly", "third-party-5h", "third-party-weekly", "QuotaPool/<adapter>/getState", "/healthz",
+  for (const t of ["gemini-5h", "gemini-weekly", "third-party-5h", "third-party-weekly", "SQLite", "/healthz",
     "gemini-decisions", "openai-decisions", "dryRun: true", "budget.limits", "budget.spend", "pollIntervalMs"]) {
     expect(body, t).toContain(t);
   }

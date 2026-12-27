@@ -43,7 +43,7 @@ export interface Runtime {
   routerConfigPath?: string;
   /** Committed route-selection history (weighted routing). Undefined = none (tests). */
   routeHistoryPath?: string;
-  /** Durable-daemon access for the session/workflow tools. Undefined = the env-resolved default (`defaultDaemonAccess`). */
+  /** Durable-daemon access for the session tool. Undefined = the env-resolved default (`defaultDaemonAccess`). */
   daemon?: DaemonAccess;
   /**
    * Where the job tools (dispatch/status/result/wait/cancel/list_jobs) run jobs. `createRuntime` always

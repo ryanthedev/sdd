@@ -42,7 +42,6 @@ import {
   type StartDaemonResult,
   type StopDaemonResult,
 } from "../daemon/manager.ts";
-import type { RunWorkflowStatus } from "../daemon/run-workflow.ts";
 import {
   QUOTA_POLICIES,
   type DaemonEffort,
@@ -103,7 +102,7 @@ Commands:
                                Pick the healthiest prepaid adapter/target for a task profile
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
   daemon start|stop|status|install|uninstall [--json]
-                               Manage the Restate-backed sdd daemon and LaunchAgents (Admin UI: http://127.0.0.1:9070)
+                               Manage the standalone sdd daemon and LaunchAgents
   session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
@@ -111,9 +110,9 @@ Commands:
   session close <sessionId> [--json]
                                Close a durable session in the running sdd daemon
   workflow status <runId> [--json]
-                               Show durable RunWorkflow status from the running sdd daemon
+                               Unsupported in standalone sdd
   signal <runId> <signalName> [jsonPayload] [--json]
-                               Send a signal to a waiting RunWorkflow in the running sdd daemon
+                               Unsupported in standalone sdd
   status [--json] [--refresh] [--url <url>]
                                Show quota, jobs, spend and plugin health
   plugin list | doctor | inspect <name> | init <name> [--dir <path>]  [--json]
@@ -668,64 +667,6 @@ function parseSingleIdArgs(idLabel: string, args: readonly string[]): ParseResul
   return { ok: true, value: { id, json } };
 }
 
-interface ParsedSignalArgs {
-  runId: string;
-  signalName: string;
-  hasPayload: boolean;
-  payload?: unknown;
-  json: boolean;
-}
-
-function parseSignalArgs(args: readonly string[]): ParseResult<ParsedSignalArgs> {
-  const positionals: string[] = [];
-  let json = false;
-  let endOfFlags = false;
-
-  for (const arg of args) {
-    if (!endOfFlags && arg === "--") {
-      endOfFlags = true;
-      continue;
-    }
-    if (!endOfFlags && arg === "--json") {
-      json = true;
-      continue;
-    }
-    if (!endOfFlags && arg.startsWith("-") && !(positionals.length === 2 && /^-\d/.test(arg))) {
-      return { ok: false, error: `unknown flag "${arg}"` };
-    }
-    positionals.push(arg);
-  }
-
-  if (positionals.length < 2) {
-    return { ok: false, error: "missing required arguments <runId> <signalName>" };
-  }
-  if (positionals.length > 3) {
-    return { ok: false, error: `unexpected argument "${positionals[3]}"` };
-  }
-
-  const runId = positionals[0]!.trim();
-  const signalName = positionals[1]!.trim();
-  if (runId.length === 0) {
-    return { ok: false, error: "<runId> must not be empty" };
-  }
-  if (signalName.length === 0) {
-    return { ok: false, error: "<signalName> must not be empty" };
-  }
-
-  if (positionals.length === 3) {
-    const rawPayload = positionals[2]!;
-    let payload: unknown;
-    try {
-      payload = JSON.parse(rawPayload);
-    } catch (err) {
-      return { ok: false, error: `invalid JSON payload: ${errorMessage(err)}` };
-    }
-    return { ok: true, value: { runId, signalName, hasPayload: true, payload, json } };
-  }
-
-  return { ok: true, value: { runId, signalName, hasPayload: false, json } };
-}
-
 function formatProcessSuffix(proc: DaemonProcessState): string {
   if (proc.pid === null) return "";
   if (proc.alive) return ` (pid ${proc.pid})`;
@@ -736,10 +677,7 @@ function formatProcessSuffix(proc: DaemonProcessState): string {
 function formatDaemonStatus(status: DaemonManagerStatus): string {
   const lines: string[] = [
     `sdd daemon: ${status.healthy ? "healthy" : "unhealthy"}`,
-    `  Restate:   ${status.health.restate ? "up" : "down"}${formatProcessSuffix(status.restate)}`,
     `  Worker:    ${status.health.worker ? "up" : "down"}${formatProcessSuffix(status.worker)}${status.health.version ? ` v${status.health.version}` : ""}`,
-    `  Ingress:   ${status.ingressUrl}`,
-    `  Admin UI:  ${status.adminUrl}`,
     `  Worker:    ${status.workerUrl}`,
   ];
   if (status.health.services && status.health.services.length > 0) {
@@ -751,23 +689,9 @@ function formatDaemonStatus(status: DaemonManagerStatus): string {
 function formatDaemonStart(result: StartDaemonResult): string {
   const lines: string[] = [
     result.started ? "sdd daemon: started" : "sdd daemon: already running",
-    `  Restate:   pid ${result.restatePid ?? "-"} (${result.status.health.restate ? "up" : "down"})`,
     `  Worker:    pid ${result.workerPid ?? "-"} (${result.status.health.worker ? "up" : "down"})`,
-    `  Ingress:   ${result.status.ingressUrl}`,
-    `  Admin UI:  ${result.status.adminUrl}`,
     `  Worker:    ${result.status.workerUrl}`,
   ];
-  if (result.registration) {
-    const idSuffix = result.registration.id ? ` (id ${result.registration.id})` : "";
-    lines.push(`  Deployed:  ${result.registration.services.join(", ")}${idSuffix}`);
-  }
-  if (result.quotaPolling && result.quotaPolling.length > 0) {
-    lines.push(
-      `  Polling:   ${result.quotaPolling
-        .map((q) => (q.ok ? q.adapter : q.error ? `${q.adapter} (failed: ${q.error})` : `${q.adapter} (failed)`))
-        .join(", ")}`,
-    );
-  }
   return lines.join("\n");
 }
 
@@ -780,16 +704,14 @@ function formatDaemonStop(result: StopDaemonResult): string {
   return [
     "sdd daemon: stopped",
     `  Worker:    ${fmt(result.worker)}`,
-    `  Restate:   ${fmt(result.restate)}`,
   ].join("\n");
 }
 
-function formatDaemonInstall(result: LaunchAgentInstallResult, adminUrl: string): string {
+function formatDaemonInstall(result: LaunchAgentInstallResult, workerUrl: string): string {
   const lines: string[] = [
     `sdd daemon: installed LaunchAgents (${result.domain})`,
-    `  Restate:   ${result.restatePlist}`,
     `  Worker:    ${result.workerPlist}`,
-    `  Admin UI:  ${adminUrl}`,
+    `  Worker:    ${workerUrl}`,
   ];
   if (result.replaced.length > 0) {
     lines.push(`  Replaced:  ${result.replaced.join(", ")}`);
@@ -845,21 +767,6 @@ function formatSessionStatus(state: SessionState): string {
   return lines.join("\n");
 }
 
-function formatWorkflowStatus(runId: string, status: RunWorkflowStatus): string {
-  const lines: string[] = [
-    `workflow ${runId}: ${status.status}`,
-    `  Current step: ${status.currentStep ?? "-"}`,
-    `  Completed:    ${status.completedSteps.length > 0 ? status.completedSteps.join(", ") : "-"}`,
-  ];
-  if (status.waitingFor !== null) {
-    lines.push(`  Waiting for:  ${status.waitingFor}`);
-  }
-  if (status.error !== null) {
-    lines.push(`  Error:        ${status.error}`);
-  }
-  return lines.join("\n");
-}
-
 async function requireDaemonClient(
   cmdLabel: string,
   deps: DaemonCliDeps,
@@ -872,16 +779,15 @@ async function requireDaemonClient(
     io.stderr(`${cmdLabel}: invalid daemon configuration: ${errorMessage(err)}\n`);
     return null;
   }
-  const health = await deps.probeDaemonHealth(config.ingressUrl, config.workerUrl);
+  const health = await deps.probeDaemonHealth(config.workerUrl);
   if (!health.healthy) {
-    const restateState = health.restate ? "up" : "down";
     const workerState = health.worker ? "up" : "down";
     io.stderr(
-      `${cmdLabel}: sdd daemon is offline (restate: ${restateState}, worker: ${workerState}); run 'sdd daemon start'\n`,
+      `${cmdLabel}: sdd daemon is offline (worker: ${workerState}); run 'sdd daemon start'\n`,
     );
     return null;
   }
-  return { client: deps.createDaemonClient(config.ingressUrl), config };
+  return { client: deps.createDaemonClient(config.workerUrl), config };
 }
 
 async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
@@ -900,8 +806,7 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
     if (subcommand === "start") {
       const result = await deps.startDaemon();
       io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonStart(result)}\n`);
-      const pollingFailed = result.quotaPolling?.some((q) => !q.ok) ?? false;
-      return result.status.healthy && !pollingFailed ? 0 : 1;
+      return result.status.healthy ? 0 : 1;
     }
     if (subcommand === "stop") {
       const result = await deps.stopDaemon();
@@ -911,7 +816,7 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
     if (subcommand === "install") {
       const config = deps.defaultDaemonConfig();
       const result = await deps.installLaunchAgents();
-      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonInstall(result, config.adminUrl)}\n`);
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonInstall(result, config.workerUrl)}\n`);
       return 0;
     }
     const entries = await deps.uninstallLaunchAgents();
@@ -1013,56 +918,6 @@ async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps
   return 2;
 }
 
-async function handleWorkflowCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
-  const [sub, ...rest] = args;
-  if (!sub) {
-    io.stderr("sdd workflow: missing subcommand (expected status)\n");
-    return 2;
-  }
-  if (sub !== "status") {
-    io.stderr(`sdd workflow: unknown subcommand "${sub}" (expected status)\n`);
-    return 2;
-  }
-  const parsed = parseSingleIdArgs("runId", rest);
-  if (!parsed.ok) {
-    io.stderr(`sdd workflow status: ${parsed.error}\n`);
-    return 2;
-  }
-  const conn = await requireDaemonClient("sdd workflow status", deps, io);
-  if (!conn) return 1;
-  try {
-    const status = await conn.client.runStatus(parsed.value.id);
-    io.stdout(parsed.value.json ? `${JSON.stringify(status, null, 2)}\n` : `${formatWorkflowStatus(parsed.value.id, status)}\n`);
-    return 0;
-  } catch (err) {
-    io.stderr(`sdd workflow status: ${errorMessage(err)}\n`);
-    return 1;
-  }
-}
-
-async function handleSignalCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
-  const parsed = parseSignalArgs(args);
-  if (!parsed.ok) {
-    io.stderr(`sdd signal: ${parsed.error}\n`);
-    return 2;
-  }
-  const conn = await requireDaemonClient("sdd signal", deps, io);
-  if (!conn) return 1;
-  const { runId, signalName, hasPayload, payload, json } = parsed.value;
-  try {
-    const res = await conn.client.signalRun(runId, hasPayload ? { name: signalName, payload } : { name: signalName });
-    if (json) {
-      io.stdout(`${JSON.stringify({ ...res, runId }, null, 2)}\n`);
-    } else {
-      io.stdout(`signal "${res.name}" sent to workflow ${runId}\n`);
-    }
-    return 0;
-  } catch (err) {
-    io.stderr(`sdd signal: ${errorMessage(err)}\n`);
-    return 1;
-  }
-}
-
 export async function runCliCommand(
   argv: readonly string[],
   opts: { io?: CliIo; daemon?: Partial<DaemonCliDeps>; wait?: WaitCliDeps } = {},
@@ -1117,12 +972,9 @@ export async function runCliCommand(
     return handleSessionCommand(rest, daemonDeps, io);
   }
 
-  if (cmd === "workflow") {
-    return handleWorkflowCommand(rest, daemonDeps, io);
-  }
-
-  if (cmd === "signal") {
-    return handleSignalCommand(rest, daemonDeps, io);
+  if (cmd === "workflow" || cmd === "signal") {
+    io.stderr("sdd: unsupported — workflow and signal execution has been retired\n");
+    return 2;
   }
 
   const rt = createCliRuntime();

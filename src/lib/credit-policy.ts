@@ -1,3 +1,4 @@
+import { isAuthFailure } from "./error-classify.ts";
 /**
  * Centralized credit-pool policy, pacing math, and routing engine.
  *
@@ -10,22 +11,12 @@
  *
  * Config lives in `${XDG_CONFIG_HOME:-~/.config}/sdd/router.json` (optional;
  * sensible defaults when absent). Rolling quota samples persist in
- * `${XDG_STATE_HOME:-~/.local/state}/sdd/quota-samples.jsonl` (0600, O(1)
- * append with lock-serialized compaction past 128 KiB).
+ * SQLite alongside the legacy quota log.
  */
-import {
-  appendFileSync,
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { stateDbPath, withStore } from "./state-db.ts";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AccountQuota, UsageSnapshot, UsageWindow } from "../types.ts";
 import type { AccountCapacity } from "./accounts.ts";
 import {
@@ -409,15 +400,75 @@ export function loadRouterConfig(configPath?: string, plugins?: PluginDefaults):
 
 const SAMPLE_RETENTION_SEC = 14 * 86_400;
 const SAMPLE_DEDUPE_SEC = 60;
-const SAMPLE_COMPACT_BYTES = 128 * 1024;
-const SAMPLE_LOCK_STALE_MS = 5_000;
-const SAMPLE_LOCK_WAIT_MS = 1_000;
 
-/** In-memory per-path/adapter dedupe cache so appendQuotaSample is O(1) without reading the file. */
-const lastSampleCache = new Map<string, { t: number; sig: string }>();
+// Explicit sample paths can also be supplied by account tooling. Detect
+// replacement of those exports without rereading them on every append.
+function sampleStamp(path: string): string {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.ino}/${stat.size}/${stat.mtimeMs}` : "";
+}
 
-export function readQuotaSamples(samplesPath?: string): QuotaSample[] {
-  if (!samplesPath) return [];
+function samplesStore<T>(path: string, use: (db: import("bun:sqlite").Database, source: string) => T): T {
+  const custom = path !== defaultQuotaSamplesPath();
+  function load(db: import("bun:sqlite").Database, source: string) {
+    for (const sample of legacySamples(source)) {
+      db.run("INSERT INTO quota_samples VALUES (?,?,?,?)", [source, sample.adapter, sample.t, JSON.stringify(sample.windows)]);
+    }
+    if (custom) db.run("INSERT OR REPLACE INTO sample_exports VALUES (?,?)", [source, sampleStamp(source)]);
+  }
+  return withStore(path, "quota_samples", load, (db, source) => {
+    if (custom && existsSync(source)) {
+      db.transaction(() => {
+        const prev = db.query<{ stamp: string }, [string]>("SELECT stamp FROM sample_exports WHERE source=?").get(source);
+        if (prev?.stamp === sampleStamp(source)) return;
+        db.run("DELETE FROM quota_samples WHERE source=?", [source]);
+        load(db, source);
+      }).immediate();
+    }
+    return use(db, source);
+  });
+}
+
+export function readQuotaSamples(samplesPath?: string, since = 0): QuotaSample[] {
+  if (!samplesPath || (!existsSync(samplesPath) && !existsSync(stateDbPath(samplesPath)))) return [];
+  try {
+    return samplesStore(samplesPath, (db, source) =>
+      db.query<{ adapter: string; t: number; windows: string }, [string, number]>(
+        "SELECT adapter,t,windows FROM quota_samples WHERE source=? AND t>=? ORDER BY t,rowid",
+      ).all(source, since).map(row => ({ ...row, windows: JSON.parse(row.windows) })));
+  } catch {
+    return [];
+  }
+}
+
+/** Fetch the rolling series and its baseline, including sparse Fable windows. */
+export function readPacingSamples(path: string | undefined, keys: string[], since: number): QuotaSample[] {
+  if (!path || !keys.length || (!existsSync(path) && !existsSync(stateDbPath(path)))) return [];
+  try {
+    return samplesStore(path, (db, source) => {
+      const query = db.query<{ t: number; windows: string }, [string, string, number]>(`
+        SELECT rowid, t, windows FROM quota_samples
+        WHERE source=?1 AND adapter=?2 AND t>=?3
+        UNION
+        SELECT rowid, t, windows FROM quota_samples WHERE rowid IN (
+          SELECT rowid FROM quota_samples WHERE source=?1 AND adapter=?2 AND t<?3
+            AND json_type(windows, '$.weekly') IS NOT NULL ORDER BY t DESC,rowid DESC LIMIT 1
+        )
+        UNION
+        SELECT rowid, t, windows FROM quota_samples WHERE rowid IN (
+          SELECT rowid FROM quota_samples WHERE source=?1 AND adapter=?2 AND t<?3
+            AND json_type(windows, '$."weekly-fable"') IS NOT NULL ORDER BY t DESC,rowid DESC LIMIT 1
+        )
+        ORDER BY t,rowid`);
+      return keys.flatMap(adapter => query.all(source, adapter, since)
+        .map(row => ({ adapter, t: row.t, windows: JSON.parse(row.windows) })));
+    });
+  } catch {
+    return readQuotaSamples(path);
+  }
+}
+
+function legacySamples(samplesPath: string): QuotaSample[] {
   let text: string;
   try {
     text = readFileSync(samplesPath, "utf8");
@@ -466,77 +517,27 @@ export function snapshotToSample(snapshot: UsageSnapshot, poolKey?: string): Quo
   return { t: Math.floor(snapshot.fetchedAt / 1000), adapter: poolKey ?? snapshot.adapter, windows };
 }
 
-function withSamplesLock(samplesPath: string, fn: () => void): void {
-  const lockPath = `${samplesPath}.lock`;
-  const deadline = Date.now() + SAMPLE_LOCK_WAIT_MS;
-  let acquired = false;
-  while (!acquired) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      closeSync(fd);
-      acquired = true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") return;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > SAMPLE_LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() >= deadline) return;
-      Bun.sleepSync(10);
-    }
-  }
-  try {
-    fn();
-  } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* already removed */
-    }
-  }
-}
-
-/**
- * Append a quota snapshot sample to disk (best-effort, 0600, O(1) dedupe in RAM,
- * and lock-serialized compaction only when the file exceeds 128 KiB).
- */
 export function appendQuotaSample(snapshot: UsageSnapshot, samplesPath?: string, poolKey?: string): void {
   if (!samplesPath) return;
   const sample = snapshotToSample(snapshot, poolKey);
   if (!sample) return;
-
-  const sig = JSON.stringify(sample.windows);
-  const cacheKey = `${samplesPath}\u0000${sample.adapter}`;
-  const prev = lastSampleCache.get(cacheKey);
-  if (prev && sample.t - prev.t < SAMPLE_DEDUPE_SEC && prev.sig === sig) {
-    return;
-  }
-  lastSampleCache.set(cacheKey, { t: sample.t, sig });
-
+  const windows = JSON.stringify(sample.windows);
   try {
-    mkdirSync(dirname(samplesPath), { recursive: true, mode: 0o700 });
-    withSamplesLock(samplesPath, () => {
-      appendFileSync(samplesPath, `${JSON.stringify(sample)}\n`, { mode: 0o600 });
-      try {
-        const st = statSync(samplesPath);
-        if (st.size >= SAMPLE_COMPACT_BYTES) {
-          const cutoff = sample.t - SAMPLE_RETENTION_SEC;
-          const kept = readQuotaSamples(samplesPath).filter((s) => s.t >= cutoff);
-          const tmp = `${samplesPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-          writeFileSync(tmp, `${kept.map((s) => JSON.stringify(s)).join("\n")}\n`, { mode: 0o600 });
-          renameSync(tmp, samplesPath);
-        }
-      } catch {
-        /* ignore compaction error */
+    samplesStore(samplesPath, (db, source) => db.transaction(() => {
+      const prev = db.query<{ t: number; windows: string }, [string, string]>(
+        "SELECT t,windows FROM quota_samples WHERE source=? AND adapter=? ORDER BY t DESC,rowid DESC LIMIT 1",
+      ).get(source, sample.adapter);
+      if (prev && sample.t - prev.t < SAMPLE_DEDUPE_SEC && prev.windows === windows) return;
+      db.run("INSERT INTO quota_samples VALUES (?,?,?,?)", [source, sample.adapter, sample.t, windows]);
+      db.run("DELETE FROM quota_samples WHERE source=? AND t<?", [source, sample.t - SAMPLE_RETENTION_SEC]);
+      // Preserve explicit export paths used by account tooling.
+      if (samplesPath !== defaultQuotaSamplesPath()) {
+        appendFileSync(source, JSON.stringify(sample) + "\n", { mode: 0o600 });
+        db.run("INSERT OR REPLACE INTO sample_exports VALUES (?,?)", [source, sampleStamp(source)]);
       }
-    });
+    }).immediate());
   } catch {
-    // Best-effort sample persistence: never breaks usage or gate.
+    // Telemetry is best effort.
   }
 }
 
@@ -589,10 +590,14 @@ function readRouteHistory(historyPath: string): RouteSelection[] {
   return out;
 }
 
-/**
- * Record one committed route selection (append-only, 0600, lock-serialized
- * compaction past 128 KiB). Best-effort: never throws.
- */
+function routeStore<T>(path: string, use: (db: import("bun:sqlite").Database, source: string) => T): T {
+  return withStore(path, "route_history", (db, source) => {
+    for (const entry of readRouteHistory(source)) {
+      db.run("INSERT INTO route_history VALUES (?,?,?,?)", [source, entry.t, entry.key, JSON.stringify(entry)]);
+    }
+  }, use);
+}
+
 export function appendRouteSelection(
   selection: { profile: string; target: ProfileTarget },
   historyPath?: string,
@@ -609,21 +614,15 @@ export function appendRouteSelection(
   if (selection.target.model !== undefined) entry.model = selection.target.model;
   if (selection.target.kind !== undefined) entry.kind = selection.target.kind;
   try {
-    mkdirSync(dirname(historyPath), { recursive: true, mode: 0o700 });
-    withSamplesLock(historyPath, () => {
-      appendFileSync(historyPath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-      try {
-        if (statSync(historyPath).size >= SAMPLE_COMPACT_BYTES) {
-          const cutoff = t - ROUTE_HISTORY_RETENTION_SEC;
-          const kept = readRouteHistory(historyPath).filter((e) => e.t >= cutoff);
-          const tmp = `${historyPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-          writeFileSync(tmp, `${kept.map((e) => JSON.stringify(e)).join("\n")}\n`, { mode: 0o600 });
-          renameSync(tmp, historyPath);
-        }
-      } catch {
-        /* ignore compaction error */
-      }
-    });
+    routeStore(historyPath, (db, source) => db.transaction(() => {
+      const latest = db.query<{ t: number }, [string]>(
+        "SELECT t FROM route_history WHERE source=? ORDER BY t DESC LIMIT 1",
+      ).get(source);
+      if (latest && t < latest.t - ROUTE_HISTORY_RETENTION_SEC) return;
+      db.run("INSERT INTO route_history VALUES (?,?,?,?)", [source, t, entry.key, JSON.stringify(entry)]);
+      db.run("DELETE FROM route_history WHERE source=? AND t<?", [source, t - ROUTE_HISTORY_RETENTION_SEC]);
+      appendFileSync(source, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    }).immediate());
   } catch {
     // Best-effort: route history never breaks gate or dispatch.
   }
@@ -639,9 +638,16 @@ export function readRecentAdapterCounts(
   if (!historyPath) return counts;
   const nowSec = Math.floor(nowMs / 1000);
   const cutoff = nowSec - windowSeconds;
-  for (const e of readRouteHistory(historyPath)) {
-    if (e.t < cutoff || e.t > nowSec) continue;
-    counts[e.key] = (counts[e.key] ?? 0) + 1;
+  if (!existsSync(historyPath) && !existsSync(stateDbPath(historyPath))) return counts;
+  try {
+    routeStore(historyPath, (db, source) => {
+      const rows = db.query<{ target: string; n: number }, [string, number, number]>(
+        "SELECT target,count(*) n FROM route_history WHERE source=? AND t BETWEEN ? AND ? GROUP BY target",
+      ).all(source, cutoff, nowSec);
+      for (const row of rows) counts[row.target] = row.n;
+    });
+  } catch {
+    // Missing history leaves the router at its initial weights.
   }
   return counts;
 }
@@ -731,7 +737,6 @@ function formatCooldownEta(untilMs: number, nowMs: number): string {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
-const AUTH_ERROR_RE = /not logged in|unauthorized|authentication|invalid api key|login required|\b401\b|\b403\b/i;
 
 const CODEX_SECONDARY_SUFFIX = " (secondary)";
 
@@ -938,6 +943,12 @@ function evaluateHealth(
   if (!obs.binaryPresent) {
     return { adapter: obs.adapter, tier, healthy: false, policyRefusal: true, tight: false, status: "MISSING", headroomPct: null, reason: "binary not found on PATH" };
   }
+  if (obs.limitsError && isAuthFailure(obs.limitsError)) {
+    return {
+      adapter: obs.adapter, tier, healthy: false, tight: false, limitsUnavailable: true,
+      status: "STOP", headroomPct: 0, policyRefusal: true, reason: "auth_required",
+    };
+  }
   if (obs.budgetRefusal) {
     return { adapter: obs.adapter, tier, healthy: false, policyRefusal: true, tight: true, status: "STOP", headroomPct: 0, reason: obs.budgetRefusal };
   }
@@ -957,20 +968,6 @@ function evaluateHealth(
   // Claude weekly + Fable + rolling 24h pacing
   if (obs.adapter === "claude") {
     if (obs.limitsError) {
-      if (AUTH_ERROR_RE.test(obs.limitsError)) {
-        return {
-          adapter: "claude",
-          tier,
-          healthy: false,
-          tight: false,
-          limitsUnavailable: true,
-          status: "STOP",
-          headroomPct: 0,
-          used24hPct: null,
-          policyRefusal: true,
-          reason: `claude auth error: ${obs.limitsError}`,
-        };
-      }
       return {
         adapter: "claude",
         tier,
@@ -1147,19 +1144,6 @@ function evaluateHealth(
   // Codex windows (bucket-named e.g. "codex" 7d, or "5h"/"weekly") + spend control
   if (obs.adapter === "codex") {
     if (obs.limitsError) {
-      if (AUTH_ERROR_RE.test(obs.limitsError)) {
-        return {
-          adapter: "codex",
-          tier,
-          healthy: false,
-          tight: false,
-          limitsUnavailable: true,
-          status: "STOP",
-          headroomPct: 0,
-          policyRefusal: true,
-          reason: `codex auth error: ${obs.limitsError}`,
-        };
-      }
       return {
         adapter: "codex",
         tier,

@@ -13,7 +13,7 @@ import { join } from "node:path";
 import * as claude from "../src/adapters/claude.ts";
 import { runAccount } from "../src/cli/account.ts";
 import { createRuntimeExecutor, snapshotToPoolState } from "../src/daemon/executor.ts";
-import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { emptyQuotaProbeRecord } from "./quota-fixture.ts";
 import {
   type AdapterObservation,
   claudeFableAccess,
@@ -343,7 +343,7 @@ describe("every path that ranks or admits accounts", () => {
     const pool = { adapter: "claude", account: "omniping", kind: "ambient" as const, poolKey: "claude@omniping", extraArgs: [] };
     const journal = (report: string) => {
       const state = snapshotToPoolState({ ...snap(report), adapter: pool.poolKey, fetchedAt: now }, undefined, now);
-      return JSON.parse(JSON.stringify({ ...emptyQuotaPoolObjectState(pool.poolKey), snapshot: state, lastRefreshedAt: now }));
+      return JSON.parse(JSON.stringify({ ...emptyQuotaProbeRecord(pool.poolKey), snapshot: state, lastRefreshedAt: now }));
     };
     const evaluate = async (state: ReturnType<typeof journal>) => {
       const warm = await warmSnapshot({ getQuotaPoolState: async () => state }, pool);

@@ -5,15 +5,12 @@ import { join } from "node:path";
 import { defaultDaemonConfig, type DaemonClientConfig } from "../src/daemon/client.ts";
 import * as daemon from "../src/daemon/index.ts";
 import {
-  buildRestateLaunchAgentPlist,
   buildWorkerLaunchAgentPlist,
   daemonPaths,
   daemonStatus,
   defaultDaemonStateDir,
   installLaunchAgents,
   parseDaemonPidFile,
-  renderRestateConfigToml,
-  RESTATE_LAUNCH_AGENT_LABEL,
   startDaemon,
   stopDaemon,
   uninstallLaunchAgents,
@@ -34,49 +31,14 @@ describe("defaultDaemonStateDir", () => {
   });
 });
 
-describe("renderRestateConfigToml", () => {
-  test("binds ingress and admin to 127.0.0.1 by default", () => {
-    const toml = renderRestateConfigToml();
-    expect(toml).toContain('[ingress]\nbind-address = "127.0.0.1:8080"');
-    expect(toml).toContain('[admin]\nbind-address = "127.0.0.1:9070"');
-    expect(toml).not.toContain("0.0.0.0");
-  });
-  test("binds strictly to config.host and ports", () => {
-    const toml = renderRestateConfigToml({ host: "10.1.2.3", restateIngressPort: 18080, restateAdminPort: 19070 });
-    expect(toml).toContain('[ingress]\nbind-address = "10.1.2.3:18080"');
-    expect(toml).toContain('[admin]\nbind-address = "10.1.2.3:19070"');
-    expect(toml).not.toContain("127.0.0.1");
-  });
-  test("brackets IPv6", () => {
-    expect(renderRestateConfigToml({ host: "::1" })).toContain('bind-address = "[::1]:8080"');
-    expect(renderRestateConfigToml({ host: "[::1]" })).toContain('bind-address = "[::1]:9070"');
-  });
-  test("rejects a host that would break out of the TOML string", () => {
-    expect(() => renderRestateConfigToml({ host: '127.0.0.1"\n[x]' })).toThrow(TypeError);
-    expect(() => renderRestateConfigToml({ host: "" })).toThrow();
-  });
-});
-
 describe("LaunchAgent plists", () => {
-  test("restate plist: label, argv order, loopback", () => {
-    const xml = buildRestateLaunchAgentPlist({ restateBin: "/opt/bin/restate-server", baseDir: "/s/restate", configPath: "/s/restate.toml", logPath: "/s/logs/restate.log" });
-    expect(xml).toContain(`<string>${RESTATE_LAUNCH_AGENT_LABEL}</string>`);
-    expect(RESTATE_LAUNCH_AGENT_LABEL).toBe("dev.ryanthedev.sdd.restate");
-    const args = [...xml.matchAll(/^ {4}<string>(.*)<\/string>$/gm)].map((m) => m[1]);
-    expect(args).toEqual(["/opt/bin/restate-server", "--no-logo", "--bind-ip", "127.0.0.1", "--base-dir", "/s/restate", "--config-file", "/s/restate.toml"]);
-    expect(xml).toContain("<key>KeepAlive</key>");
-    expect(xml).toContain("<string>/s/logs/restate.log</string>");
-  });
-
-  test("worker plist: label, bun run <entry>, four daemon env vars with loopback defaults", () => {
+  test("worker plist: label, bun run <entry>, two daemon env vars with loopback defaults", () => {
     const xml = buildWorkerLaunchAgentPlist({ bunBin: "/opt/bin/bun", workerEntryPath: "/p/src/daemon/worker.ts", logPath: "/s/logs/worker.log" });
     expect(WORKER_LAUNCH_AGENT_LABEL).toBe("dev.ryanthedev.sdd.worker");
     expect(xml).toContain(`<string>${WORKER_LAUNCH_AGENT_LABEL}</string>`);
     expect(xml).toContain("<array>\n    <string>/opt/bin/bun</string>\n    <string>run</string>\n    <string>/p/src/daemon/worker.ts</string>\n  </array>");
     expect(xml).toContain("<key>SDD_DAEMON_HOST</key>\n    <string>127.0.0.1</string>");
     expect(xml).toContain("<key>SDD_WORKER_PORT</key>\n    <string>9080</string>");
-    expect(xml).toContain("<key>SDD_RESTATE_URL</key>\n    <string>http://127.0.0.1:8080</string>");
-    expect(xml).toContain("<key>SDD_RESTATE_ADMIN_URL</key>\n    <string>http://127.0.0.1:9070</string>");
     expect(xml).not.toContain("0.0.0.0");
   });
 
@@ -85,15 +47,12 @@ describe("LaunchAgent plists", () => {
       workerEntryPath: "/p/a&b<c>/worker.ts",
       host: "10.0.0.5",
       workerPort: 9999,
-      restateUrl: "http://10.0.0.5:1/",
-      restateAdminUrl: "http://10.0.0.5:2",
       logPath: "/l",
       path: "/usr/bin:/opt/bin",
     });
     expect(xml).toContain("<string>bun</string>");
     expect(xml).toContain("<string>/p/a&amp;b&lt;c&gt;/worker.ts</string>");
     expect(xml).toContain("<key>SDD_WORKER_PORT</key>\n    <string>9999</string>");
-    expect(xml).toContain("<key>SDD_RESTATE_URL</key>\n    <string>http://10.0.0.5:1</string>");
     expect(xml).toContain("<key>PATH</key>\n    <string>/usr/bin:/opt/bin</string>");
   });
 });
@@ -102,8 +61,7 @@ describe("parseDaemonPidFile", () => {
   test("rejects corrupt files and pid <= 1", () => {
     expect(() => parseDaemonPidFile("nope")).toThrow();
     expect(() => parseDaemonPidFile("{}")).toThrow();
-    const f = parseDaemonPidFile(JSON.stringify({ version: 1, host: "127.0.0.1", restate: { pid: 1, argv: ["x"] }, worker: { pid: 42, argv: ["b"], startedAt: "t" } }));
-    expect(f.restate).toBeUndefined();
+    const f = parseDaemonPidFile(JSON.stringify({ version: 1, host: "127.0.0.1", worker: { pid: 1, argv: ["b"], startedAt: "t" } }));
     expect(f.worker).toBeUndefined();
     const g = parseDaemonPidFile(JSON.stringify({ version: 1, host: "h", worker: { pid: 42, argv: ["bun", "run", "/w.ts"], startedAt: "t" } }));
     expect(g.worker).toEqual({ pid: 42, argv: ["bun", "run", "/w.ts"], startedAt: "t" });
@@ -121,9 +79,7 @@ test("barrel re-exports the manager", () => {
   expect(daemon.daemonStatus).toBe(daemonStatus);
   expect(daemon.installLaunchAgents).toBe(installLaunchAgents);
   expect(daemon.uninstallLaunchAgents).toBe(uninstallLaunchAgents);
-  expect(daemon.renderRestateConfigToml).toBe(renderRestateConfigToml);
   expect(daemon.defaultDaemonStateDir).toBe(defaultDaemonStateDir);
-  expect(daemon.buildRestateLaunchAgentPlist).toBe(buildRestateLaunchAgentPlist);
   expect(daemon.buildWorkerLaunchAgentPlist).toBe(buildWorkerLaunchAgentPlist);
 });
 
@@ -159,7 +115,6 @@ class FakeWorld {
   /** `launchctl print` keeps reporting a booted-out label as loaded this many times. */
   bootoutLinger = 0;
   linger = new Map<string, number>();
-  restateHealthy = true;
   workerHealthy = true;
   ignoreTerm = false;
   /** Health served without any spawned process (an external daemon). */
@@ -186,20 +141,10 @@ class FakeWorld {
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
       const body = typeof init?.body === "string" ? init.body : "";
       this.fetches.push({ url, method, body });
-      const restateUp = this.externalHealthy || (this.restateHealthy && this.aliveByBin("restate-server") !== undefined);
       const workerUp = this.externalHealthy || (this.workerHealthy && this.aliveByBin("bun") !== undefined);
-      const { ingressUrl, adminUrl, workerUrl } = this.config;
-      if (url === `${ingressUrl}/restate/health` || url === `${adminUrl}/health`) {
-        return new Response("ok", { status: restateUp ? 200 : 503 });
-      }
+      const { workerUrl } = this.config;
       if (url === `${workerUrl}/healthz`) {
-        return workerUp ? Response.json({ ok: true, version: "t", services: ["QuotaPool"] }) : new Response("down", { status: 503 });
-      }
-      if (url === `${adminUrl}/deployments` && method === "POST") {
-        return Response.json({ id: "dp_1", services: [{ name: "QuotaPool" }, { name: "HarnessService" }] }, { status: 201 });
-      }
-      if (url.startsWith(`${ingressUrl}/`) && url.endsWith("/send")) {
-        return Response.json({ invocationId: "inv_1", status: "Accepted" }, { status: 202 });
+        return workerUp ? Response.json({ ok: true, version: "t", services: ["Session"] }) : new Response("down", { status: 503 });
       }
       throw new Error(`unexpected fetch ${method} ${url}`);
     };
@@ -297,72 +242,40 @@ function opts() {
   };
 }
 
-describe("restate node name", () => {
-  const written = async (stores: string[]) => {
-    const paths = daemonPaths(stateDir);
-    for (const s of stores) mkdirSync(join(paths.restateBaseDir, s), { recursive: true });
-    await startDaemon(opts());
-    return readFileSync(paths.restateConfig, "utf8");
-  };
-  test("keeps the name of an existing store, so a changed hostname cannot orphan it", async () => {
-    expect(await written(["Old-Host.local"])).toContain('\n\nnode-name = "Old-Host.local"\n\n[ingress]');
-  });
-  test("leaves the choice to Restate when there are several stores", async () => {
-    expect(await written(["a.local", "b.local"])).not.toContain("node-name");
-  });
-});
-
-// ── startDaemon ─────────────────────────────────────────────────────────────
-
 describe("startDaemon", () => {
-  test("spawns restate then worker, waits, registers, bootstraps claude/codex/agy, writes 0600 pid file", async () => {
+  test("spawns only the worker, writes 0600 pid file", async () => {
     const res = await startDaemon(opts());
     expect(res.started).toBe(true);
     const paths = daemonPaths(stateDir);
 
-    expect(world.spawns).toHaveLength(2);
-    const [rs, wk] = world.spawns;
-    expect(rs?.argv).toEqual(["restate-server", "--no-logo", "--bind-ip", "127.0.0.1", "--base-dir", paths.restateBaseDir, "--config-file", paths.restateConfig]);
-    expect(rs?.logPath).toBe(paths.restateLog);
+    expect(world.spawns).toHaveLength(1);
+    const [wk] = world.spawns;
     expect(wk?.argv).toEqual(["bun", "run", "/repo/src/daemon/worker.ts"]);
     expect(wk?.env).toMatchObject({
       SDD_DAEMON_HOST: "127.0.0.1",
       SDD_WORKER_PORT: "9080",
-      SDD_RESTATE_URL: "http://127.0.0.1:8080",
-      SDD_RESTATE_ADMIN_URL: "http://127.0.0.1:9070",
       PATH: "/usr/bin:/fake/bin",
     });
 
-    expect(readFileSync(paths.restateConfig, "utf8")).toBe(renderRestateConfigToml({ ...config, nodeName: "sdd" }));
     expect(statSync(paths.pidFile).mode & 0o777).toBe(0o600);
     const pidFile = parseDaemonPidFile(readFileSync(paths.pidFile, "utf8"));
-    expect(pidFile.restate?.pid).toBe(res.restatePid ?? -1);
     expect(pidFile.worker?.pid).toBe(res.workerPid ?? -1);
     expect(pidFile.host).toBe("127.0.0.1");
 
-    const reg = world.fetches.find((f) => f.url === "http://127.0.0.1:9070/deployments");
-    expect(reg?.method).toBe("POST");
-    expect(JSON.parse(reg?.body ?? "{}")).toMatchObject({ uri: "http://127.0.0.1:9080", force: true });
-    expect(res.registration?.id).toBe("dp_1");
-
-    const sends = world.fetches.filter((f) => f.url.endsWith("/startPolling/send")).map((f) => f.url);
-    expect(sends.sort()).toEqual(
-      ["agy", "claude", "codex"].map((a) => `http://127.0.0.1:8080/QuotaPool/${a}/startPolling/send`),
-    );
-    expect(res.quotaPolling?.map((q) => [q.adapter, q.ok])).toEqual([["claude", true], ["codex", true], ["agy", true]]);
+    expect(world.fetches.every(f => f.url === config.workerUrl + "/healthz")).toBe(true);
     expect(res.status.healthy).toBe(true);
     expect(world.commands.every((c) => c[0] !== "launchctl")).toBe(true);
   });
 
-  test("worker is only spawned after restate answers health", async () => {
-    world.restateHealthy = false;
+  test("waits for worker readiness", async () => {
+    world.workerHealthy = false;
     const o = opts();
     let polls = 0;
     const baseSleep = o.deps.sleep;
     o.deps.sleep = async (ms) => {
       polls++;
       expect(world.spawns).toHaveLength(1);
-      if (polls === 3) world.restateHealthy = true;
+      if (polls === 3) world.workerHealthy = true;
       await baseSleep(ms);
     };
     const res = await startDaemon(o);
@@ -378,9 +291,9 @@ describe("startDaemon", () => {
     expect(world.spawns).toHaveLength(0);
   });
 
-  test("restate never healthy: kills what it spawned, removes pid file, throws", async () => {
-    world.restateHealthy = false;
-    await expect(startDaemon(opts())).rejects.toThrow(/restate-server .* not healthy within 2000ms/);
+  test("worker never healthy: kills what it spawned, removes pid file, throws", async () => {
+    world.workerHealthy = false;
+    await expect(startDaemon(opts())).rejects.toThrow(/sdd worker .* not healthy within 2000ms/);
     expect(world.spawns).toHaveLength(1);
     expect(world.signals).toEqual([{ pid: 1000, signal: "SIGTERM" }]);
     expect([...world.procs.values()].every((p) => !p.alive)).toBe(true);
@@ -394,8 +307,8 @@ describe("startDaemon", () => {
     expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
   });
 
-  test("restate child crashing during startup is an error, not success", async () => {
-    world.restateHealthy = false;
+  test("worker child crashing during startup is an error, not success", async () => {
+    world.workerHealthy = false;
     const o = opts();
     const baseSleep = o.deps.sleep;
     o.deps.sleep = async (ms) => {
@@ -403,15 +316,8 @@ describe("startDaemon", () => {
       if (p) p.alive = false;
       await baseSleep(ms);
     };
-    await expect(startDaemon(o)).rejects.toThrow(/restate-server \(pid 1000\) exited before becoming healthy/);
+    await expect(startDaemon(o)).rejects.toThrow(/sdd worker \(pid 1000\) exited before becoming healthy/);
     expect(world.spawns).toHaveLength(1);
-  });
-
-  test("worker never healthy: stops worker and restate", async () => {
-    world.workerHealthy = false;
-    await expect(startDaemon(opts())).rejects.toThrow(/sdd worker .* not healthy/);
-    expect(world.signals.map((s) => s.pid)).toEqual([1001, 1000]);
-    expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
   });
 
   test("live but unhealthy recorded processes: refuses to double-spawn", async () => {
@@ -426,15 +332,13 @@ describe("startDaemon", () => {
 // ── stopDaemon / daemonStatus ───────────────────────────────────────────────
 
 describe("stopDaemon", () => {
-  test("SIGTERMs worker then restate and removes the pid file", async () => {
+  test("SIGTERMs worker and removes the pid file", async () => {
     await startDaemon(opts());
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.pidFileFound).toBe(true);
-    expect(res.worker).toEqual({ pid: 1001, outcome: "terminated" });
-    expect(res.restate).toEqual({ pid: 1000, outcome: "terminated" });
+    expect(res.worker).toEqual({ pid: 1000, outcome: "terminated" });
     expect(world.signals).toEqual([
-      { pid: 1001, signal: "SIGTERM" },
       { pid: 1000, signal: "SIGTERM" },
     ]);
     expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
@@ -447,44 +351,41 @@ describe("stopDaemon", () => {
     const t0 = world.clock;
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("killed");
-    expect(res.restate.outcome).toBe("killed");
     expect(world.signals).toEqual([
-      { pid: 1001, signal: "SIGTERM" },
-      { pid: 1001, signal: "SIGKILL" },
       { pid: 1000, signal: "SIGTERM" },
       { pid: 1000, signal: "SIGKILL" },
     ]);
-    expect(world.clock - t0).toBeGreaterThanOrEqual(2_000);
+    expect(world.clock - t0).toBeGreaterThanOrEqual(opts().stopGraceMs);
   });
 
   test("never signals a reused pid whose command no longer matches", async () => {
     await startDaemon(opts());
-    const wk = world.procs.get(1001);
+    const wk = world.procs.get(1000);
     if (wk) wk.argv = ["/usr/bin/some-other-app"];
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("stale");
-    expect(world.signals).toEqual([{ pid: 1000, signal: "SIGTERM" }]);
+    expect(world.signals).toEqual([]);
   });
 
   test("never signals a reused pid whose command merely contains the recorded path", async () => {
     await startDaemon(opts());
-    const wk = world.procs.get(1001);
+    const wk = world.procs.get(1000);
     if (wk) wk.argv = ["vim", "/repo/src/daemon/worker.ts"];
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("stale");
-    expect(world.signals).toEqual([{ pid: 1000, signal: "SIGTERM" }]);
+    expect(world.signals).toEqual([]);
   });
 
   test("never signals a pid whose executable differs even if the command line matches", async () => {
     await startDaemon(opts());
-    const wk = world.procs.get(1001);
+    const wk = world.procs.get(1000);
     if (wk) wk.comm = "/usr/bin/python3";
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("stale");
-    expect(world.signals.map((x) => x.pid)).toEqual([1000]);
+    expect(world.signals.map((x) => x.pid)).toEqual([]);
   });
 
   test("malformed pid records are never signalled", async () => {
@@ -492,11 +393,10 @@ describe("stopDaemon", () => {
     const pidFile = daemonPaths(stateDir).pidFile;
     const parsed: unknown = JSON.parse(readFileSync(pidFile, "utf8"));
     if (typeof parsed !== "object" || parsed === null) throw new Error("bad pid file");
-    writeFileSync(pidFile, JSON.stringify({ ...parsed, worker: { pid: 1001, argv: [] }, restate: { pid: 1000, argv: ["restate-server", ""] } }));
+    writeFileSync(pidFile, JSON.stringify({ ...parsed, worker: { pid: 1000, argv: [] } }));
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("not-running");
-    expect(res.restate.outcome).toBe("not-running");
     expect(world.signals).toHaveLength(0);
   });
 
@@ -521,7 +421,6 @@ describe("stopDaemon", () => {
     };
     const res = await stopDaemon(o);
     expect(res.worker.outcome).toBe("not-running");
-    expect(res.restate.outcome).toBe("not-running");
   });
 
   test("no pid file: nothing to do", async () => {
@@ -536,7 +435,6 @@ describe("stopDaemon", () => {
     world.signals = [];
     const res = await stopDaemon(opts());
     expect(res.worker.outcome).toBe("not-running");
-    expect(res.restate.outcome).toBe("not-running");
     expect(world.signals).toHaveLength(0);
     expect(existsSync(daemonPaths(stateDir).pidFile)).toBe(false);
   });
@@ -551,14 +449,14 @@ describe("lifecycle lock", () => {
       return;
     }
     const f = parseDaemonPidFile(readFileSync(pidFile, "utf8"));
-    expect([f.restate?.pid, f.worker?.pid].filter((x): x is number => x !== undefined).sort()).toEqual(alive);
+    expect([f.worker?.pid].filter((x): x is number => x !== undefined).sort()).toEqual(alive);
   }
 
   test("overlapping starts spawn one daemon and keep its pid file", async () => {
     const results = await Promise.all([startDaemon(opts()), startDaemon(opts()), startDaemon(opts())]);
-    expect(world.spawns).toHaveLength(2);
+    expect(world.spawns).toHaveLength(1);
     expect(results.filter((x) => x.started)).toHaveLength(1);
-    expect(results.every((x) => x.workerPid === 1001 && x.restatePid === 1000)).toBe(true);
+    expect(results.every((x) => x.workerPid === 1000)).toBe(true);
     assertPidFileMatchesLiveProcs();
   });
 
@@ -567,7 +465,7 @@ describe("lifecycle lock", () => {
     expect(start.started).toBe(true);
     assertPidFileMatchesLiveProcs();
     // Whichever ran second sees the other's completed state: stop either found nothing or reaped both.
-    if (stop.pidFileFound) expect([stop.worker.outcome, stop.restate.outcome]).toEqual(["terminated", "terminated"]);
+    if (stop.pidFileFound) expect([stop.worker.outcome]).toEqual(["terminated"]);
     await stopDaemon(opts());
     assertPidFileMatchesLiveProcs();
     expect([...world.procs.values()].some((p) => p.alive)).toBe(false);
@@ -578,7 +476,7 @@ describe("lifecycle lock", () => {
     world.workerHealthy = false;
     const outcomes = await Promise.allSettled([startDaemon(opts()), startDaemon(opts())]);
     expect(outcomes.every((x) => x.status === "rejected")).toBe(true);
-    expect(world.spawns).toHaveLength(2);
+    expect(world.spawns).toHaveLength(1);
     assertPidFileMatchesLiveProcs();
   });
 
@@ -590,9 +488,9 @@ describe("lifecycle lock", () => {
   });
 
   test("the lock is released after a failed op", async () => {
-    world.restateHealthy = false;
+    world.workerHealthy = false;
     await expect(startDaemon(opts())).rejects.toThrow();
-    world.restateHealthy = true;
+    world.workerHealthy = true;
     expect((await startDaemon(opts())).started).toBe(true);
   });
 });
@@ -601,15 +499,11 @@ describe("daemonStatus", () => {
   test("reports stopped then running with loopback URLs", async () => {
     const before = await daemonStatus(opts());
     expect(before.healthy).toBe(false);
-    expect(before.restate).toEqual({ pid: null, alive: false, stale: false });
-    expect(before.ingressUrl).toBe("http://127.0.0.1:8080");
-    expect(before.adminUrl).toBe("http://127.0.0.1:9070");
     expect(before.workerUrl).toBe("http://127.0.0.1:9080");
     await startDaemon(opts());
     const after = await daemonStatus(opts());
     expect(after.healthy).toBe(true);
-    expect(after.restate).toEqual({ pid: 1000, alive: true, stale: false });
-    expect(after.worker).toEqual({ pid: 1001, alive: true, stale: false });
+    expect(after.worker).toEqual({ pid: 1000, alive: true, stale: false });
     expect(world.signals).toHaveLength(0);
   });
 });
@@ -617,34 +511,25 @@ describe("daemonStatus", () => {
 // ── launchd ─────────────────────────────────────────────────────────────────
 
 describe("installLaunchAgents / uninstallLaunchAgents", () => {
-  test("writes both plists into the injected dir and bootstraps into gui/<uid>", async () => {
+  test("writes the worker plist into the injected dir and bootstraps into gui/<uid>", async () => {
     const res = await installLaunchAgents(opts());
-    const rp = join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`);
     const wp = join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`);
-    expect(res).toEqual({ domain: "gui/501", restatePlist: rp, workerPlist: wp, replaced: [] });
-    const paths = daemonPaths(stateDir);
-    expect(readFileSync(rp, "utf8")).toBe(
-      buildRestateLaunchAgentPlist({ restateBin: "/fake/bin/restate-server", baseDir: paths.restateBaseDir, configPath: paths.restateConfig, logPath: paths.restateLog }),
-    );
+    expect(res).toEqual({ domain: "gui/501", workerPlist: wp, replaced: [] });
     const worker = readFileSync(wp, "utf8");
     expect(worker).toContain("<string>/fake/bin/bun</string>\n    <string>run</string>\n    <string>/repo/src/daemon/worker.ts</string>");
     expect(worker).toContain("<key>SDD_DAEMON_HOST</key>\n    <string>127.0.0.1</string>");
     expect(worker).toContain("<key>PATH</key>\n    <string>/usr/bin:/fake/bin</string>");
-    expect(readFileSync(paths.restateConfig, "utf8")).toContain('bind-address = "127.0.0.1:8080"');
     expect(world.commands.filter((c) => c[1] === "bootstrap")).toEqual([
-      ["launchctl", "bootstrap", "gui/501", rp],
       ["launchctl", "bootstrap", "gui/501", wp],
     ]);
     expect(world.spawns).toHaveLength(0);
   });
 
   test("reinstall boots out loaded labels first", async () => {
-    world.loaded.add(RESTATE_LAUNCH_AGENT_LABEL);
     world.loaded.add(WORKER_LAUNCH_AGENT_LABEL);
     const res = await installLaunchAgents(opts());
-    expect(res.replaced).toEqual([RESTATE_LAUNCH_AGENT_LABEL, WORKER_LAUNCH_AGENT_LABEL]);
+    expect(res.replaced).toEqual([WORKER_LAUNCH_AGENT_LABEL]);
     expect(world.commands.filter((c) => c[1] === "bootout").map((c) => c[2])).toEqual([
-      `gui/501/${RESTATE_LAUNCH_AGENT_LABEL}`,
       `gui/501/${WORKER_LAUNCH_AGENT_LABEL}`,
     ]);
   });
@@ -658,7 +543,7 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
   });
 
   test("bootout that never completes throws instead of bootstrapping", async () => {
-    world.loaded.add(RESTATE_LAUNCH_AGENT_LABEL);
+    world.loaded.add(WORKER_LAUNCH_AGENT_LABEL);
     world.bootoutLinger = Number.POSITIVE_INFINITY;
     await expect(installLaunchAgents(opts())).rejects.toThrow(/still loaded after 10000ms/);
     expect(world.commands.some((c) => c[1] === "bootstrap")).toBe(false);
@@ -672,7 +557,7 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
   test("missing binary on PATH is an error, not a relative plist", async () => {
     const o = opts();
     o.deps.which = () => null;
-    await expect(installLaunchAgents(o)).rejects.toThrow(/cannot find restate-server on PATH/);
+    await expect(installLaunchAgents(o)).rejects.toThrow(/cannot find bun on PATH/);
     expect(existsSync(agentsDir)).toBe(false);
   });
 
@@ -682,14 +567,11 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
     const res = await uninstallLaunchAgents(opts());
     expect(res).toEqual([
       { label: WORKER_LAUNCH_AGENT_LABEL, plist: join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`), bootedOut: true, removedPlist: true },
-      { label: RESTATE_LAUNCH_AGENT_LABEL, plist: join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`), bootedOut: true, removedPlist: true },
     ]);
     expect(world.commands.filter((c) => c[1] === "bootout").map((c) => c[2])).toEqual([
       `gui/501/${WORKER_LAUNCH_AGENT_LABEL}`,
-      `gui/501/${RESTATE_LAUNCH_AGENT_LABEL}`,
     ]);
     expect(existsSync(join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`))).toBe(false);
-    expect(existsSync(join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`))).toBe(false);
   });
 
   test("uninstall keeps plists when launchctl inspection fails", async () => {
@@ -699,7 +581,6 @@ describe("installLaunchAgents / uninstallLaunchAgents", () => {
     await expect(uninstallLaunchAgents(opts())).rejects.toThrow(/launchctl print .*exit 5.*Unprivileged caller/);
     expect(world.commands.some((c) => c[1] === "bootout")).toBe(false);
     expect(existsSync(join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`))).toBe(true);
-    expect(existsSync(join(agentsDir, `${RESTATE_LAUNCH_AGENT_LABEL}.plist`))).toBe(true);
   });
 
   test("install refuses to bootstrap when launchctl inspection fails", async () => {
@@ -722,5 +603,5 @@ test("worker resolves relative adapter directories before changing working direc
   const { workerPlist } = await installLaunchAgents({ ...options, env });
   expect(readFileSync(workerPlist, "utf8")).toContain(`<string>${expected}</string>`);
   await startDaemon({ ...options, env });
-  expect(world.spawns[1]?.env.SDD_ADAPTER_DIRS).toBe(expected);
+  expect(world.spawns[0]?.env.SDD_ADAPTER_DIRS).toBe(expected);
 });

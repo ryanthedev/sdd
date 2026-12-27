@@ -1,30 +1,9 @@
-/**
- * workflow — durable multi-step runs on the sdd daemon's `RunWorkflow`.
- *
- * `start` submits an ordered list of steps (`dispatch`, `session_turn`,
- * `sleep`, `wait_signal`, `decide`) under a run id (idempotent per id), `status` reads
- * the live progress, `signal` resolves a `wait_signal` step. All three route
- * through `createDaemonClient().runWorkflow(runId)`. There is no in-process
- * fallback: a workflow's whole point is surviving restarts, so with the daemon
- * stopped every action returns an actionable error instead of degrading.
- */
-import { randomUUID } from "node:crypto";
 import { dispatchParams } from "./params.ts";
 import { z } from "zod";
-import type { RunWorkflowInput, RunWorkflowStatus } from "../daemon/run-workflow.ts";
-import { defaultDaemonAccess, offlineReason, probeDaemon, type DaemonWorkflowPort } from "./daemon-access.ts";
 import type { Runtime } from "./runtime.ts";
-import { err, friendlyMessage, ok, type ToolModule, type ToolResult } from "./shared.ts";
+import { err, type ToolModule } from "./shared.ts";
 
 export const name = "workflow";
-export const title = "Run a durable multi-step workflow";
-export const description =
-  "Durable multi-step workflow on the sdd daemon (requires `sdd daemon start`). action=start submits ordered steps " +
-  "(dispatch | session_turn | sleep | wait_signal | decide) under runId (generated if omitted) and returns immediately; " +
-  "prompts may reference {{steps.<key>.summary}} and {{signals.<name>}}. action=status reports progress and step " +
-  "outputs. Use {{steps.<key>.artifacts[0]}} as a complete local media path under cwd. " +
-  "Metered dispatch requires allowMetered=true. action=signal resolves a wait_signal step with signalName + payload.";
-
 const effort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const onQuota = z.enum(["fail", "wait", "fallback"]);
 const stepBase = {
@@ -149,78 +128,12 @@ export const inputShape = {
   payload: z.unknown().optional().describe("action=signal: value delivered to the waiting step ({{signals.<name>}})."),
 };
 
-type Input = z.output<z.ZodObject<typeof inputShape>>;
+export const title = "Workflow (unsupported)";
+export const description = "Workflow and signal execution has been retired.";
 
-export interface WorkflowToolOptions {
-  /** Run id generator. Defaults to `crypto.randomUUID`. */
-  newId?: () => string;
-}
-
-function statusText(runId: string, s: RunWorkflowStatus): string {
-  const where = s.waitingFor ? `, waiting for ${s.waitingFor}` : s.currentStep ? `, at ${s.currentStep}` : "";
-  return `workflow ${runId}: ${s.status} (${s.completedSteps.length} step(s) done${where})` + (s.error ? `\n${s.error}` : "");
-}
-
-async function durable(port: DaemonWorkflowPort, runId: string, args: Input): Promise<ToolResult> {
-  switch (args.action) {
-    case "start": {
-      if (args.steps === undefined) return err("workflow start requires steps", { code: "invalid_input" });
-      const input: RunWorkflowInput = {
-        steps: args.steps,
-        ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-        ...(args.maxTotalCostUsd !== undefined ? { maxTotalCostUsd: args.maxTotalCostUsd } : {}),
-        ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
-      };
-      const { invocationId } = await port.workflowSubmit(input);
-      return ok(`workflow ${runId} started (${input.steps.length} step(s)); poll with action=status`, {
-        mode: "durable",
-        runId,
-        invocationId,
-      });
-    }
-    case "status": {
-      const status = await port.status();
-      return ok(statusText(runId, status), { mode: "durable", runId, ...status });
-    }
-    case "signal": {
-      if (args.signalName === undefined) return err("workflow signal requires a signalName", { code: "invalid_input" });
-      const res = await port.signal({ name: args.signalName, ...(args.payload !== undefined ? { payload: args.payload } : {}) });
-      return ok(`workflow ${runId}: signal "${res.name}" delivered`, { mode: "durable", runId, signal: res.name });
-    }
-  }
-}
-
-export function createWorkflowTool(rt: Runtime, opts: WorkflowToolOptions = {}): ToolModule<typeof inputShape> {
-  const newId = opts.newId ?? randomUUID;
+export function createWorkflowTool(_rt: Runtime): ToolModule<typeof inputShape> {
   return {
-    name,
-    title,
-    description,
-    inputShape,
-    handler: async (args: Input) => {
-      if (args.action !== "start" && args.runId === undefined) {
-        return err(`workflow ${args.action} requires a runId`, { code: "invalid_input" });
-      }
-      if (args.action === "start") {
-        if (args.steps === undefined) return err("workflow start requires steps", { code: "invalid_input" });
-        const seen = new Set<string>();
-        for (const step of args.steps) {
-          if (seen.has(step.key)) return err(`workflow start: duplicate step key "${step.key}"`, { code: "invalid_input" });
-          seen.add(step.key);
-        }
-      }
-      if (args.action === "signal" && args.signalName === undefined) {
-        return err("workflow signal requires a signalName", { code: "invalid_input" });
-      }
-      const runId = args.runId ?? newId();
-      const probe = await probeDaemon(rt.daemon ?? defaultDaemonAccess());
-      if ("configError" in probe) return err(offlineReason(probe), { code: "daemon_config", runId });
-      if (!probe.healthy) return err(offlineReason(probe), { code: "daemon_unavailable", runId });
-      try {
-        return await durable(probe.client.runWorkflow(runId), runId, args);
-      } catch (e) {
-        return err(`workflow ${args.action} failed: ${friendlyMessage(e)}`, { code: "workflow_failed", mode: "durable", runId });
-      }
-    },
+    name, title, description, inputShape,
+    handler: async () => err("Unsupported: " + description, { code: "unsupported" }),
   };
 }

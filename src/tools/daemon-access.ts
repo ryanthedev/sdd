@@ -1,21 +1,7 @@
-/**
- * Daemon access — the injectable seam the durable MCP tools (`session`,
- * `workflow`) use to reach a running sdd daemon.
- *
- * `DaemonAccess` is two things: a bounded health probe and a factory for the
- * narrow slice of the Restate ingress client those tools call. The ports below
- * are structural subsets of `createDaemonClient()`'s `session(id)` and
- * `runWorkflow(runId)` clients, so the production client satisfies them as-is
- * while a test hands in a plain object literal — no live daemon, no casts.
- *
- * `runtime.ts` imports these types type-only: a value import would close the
- * cycle client.ts → run-workflow.ts → executor.ts → tools/runtime.ts.
- */
 import { createDaemonClient, defaultDaemonConfig, probeDaemonHealth, type DaemonHealth } from "../daemon/client.ts";
-import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus } from "../daemon/run-workflow.ts";
 import type { ForkSeed, SessionState, SessionTurnRequest, SessionTurnResult } from "../daemon/types.ts";
 
-/** The durable `Session` Virtual Object handlers, keyed by session id. */
+/** The durable `Session` handlers, keyed by session id. */
 export interface DaemonSessionPort {
   turn(req: SessionTurnRequest): PromiseLike<SessionTurnResult>;
   getState(): PromiseLike<SessionState | null>;
@@ -23,22 +9,14 @@ export interface DaemonSessionPort {
   close(): PromiseLike<void>;
 }
 
-/** The durable `RunWorkflow` handlers, keyed by run id. */
-export interface DaemonWorkflowPort {
-  workflowSubmit(input: RunWorkflowInput): PromiseLike<{ invocationId: string }>;
-  status(): PromiseLike<RunWorkflowStatus>;
-  signal(input: RunWorkflowSignalInput): PromiseLike<{ ok: true; name: string }>;
-}
-
 export interface DaemonPort {
   session(sessionId: string): DaemonSessionPort;
-  runWorkflow(runId: string): DaemonWorkflowPort;
 }
 
 export interface DaemonAccess {
   /** Bounded, never-throwing-for-network probe. May throw on malformed daemon env config. */
   probe(): Promise<DaemonHealth>;
-  /** Client onto the daemon's ingress. Called only after `probe()` reported healthy. */
+  /** Client onto the daemon. Called only after `probe()` reported healthy. */
   client(): DaemonPort;
 }
 
@@ -51,9 +29,24 @@ export function defaultDaemonAccess(env: Env = process.env): DaemonAccess {
   return {
     probe: async () => {
       const cfg = defaultDaemonConfig(env);
-      return await probeDaemonHealth(cfg.ingressUrl, cfg.workerUrl);
+      return await probeDaemonHealth(cfg.workerUrl);
     },
-    client: () => createDaemonClient(defaultDaemonConfig(env).ingressUrl),
+    client: () => {
+      const client = createDaemonClient(defaultDaemonConfig(env).workerUrl);
+      return {
+        session: id => ({
+          turn: req => client.sessionTurn(id, req),
+          close: () => client.closeSession(id),
+          getState: () => client.getSessionState(id),
+          async fork({ targetSessionId }) {
+            const state = await client.getSessionState(id);
+            if (!state) throw new Error("Cannot fork an unknown session");
+            return { targetSessionId, turns: state.turns, cwd: state.cwd, profile: state.profile,
+              adapter: state.currentAdapter, account: state.currentAccount, vendorSessionId: state.vendorSessionId };
+          },
+        }),
+      };
+    },
   };
 }
 
@@ -80,6 +73,5 @@ export async function probeDaemon(access: DaemonAccess): Promise<DaemonProbeOutc
 /** Human-readable reason the daemon is unusable, for an offline/misconfigured probe outcome. */
 export function offlineReason(outcome: Exclude<DaemonProbeOutcome, { healthy: true }>): string {
   if ("configError" in outcome) return `sdd daemon config is invalid: ${outcome.configError}`;
-  const parts = [`worker ${outcome.health.worker ? "up" : "down"}`, `restate ${outcome.health.restate ? "up" : "down"}`];
-  return `${DAEMON_NOT_RUNNING} (${parts.join(", ")})`;
+  return `${DAEMON_NOT_RUNNING} (worker down)`;
 }

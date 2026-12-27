@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DaemonHealth } from "../src/daemon/client.ts";
 import type { DaemonExecutor } from "../src/daemon/executor.ts";
-import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus, RunWorkflowStep } from "../src/daemon/run-workflow.ts";
 import type { SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
 import { DAEMON_NOT_RUNNING, defaultDaemonAccess, probeDaemon, type DaemonAccess, type DaemonPort } from "../src/tools/daemon-access.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
@@ -71,8 +70,8 @@ function adaptersDir(): string {
   return dir;
 }
 
-const DOWN: DaemonHealth = { healthy: false, worker: false, restate: false };
-const UP: DaemonHealth = { healthy: true, worker: true, restate: true };
+const DOWN: DaemonHealth = { healthy: false, worker: false };
+const UP: DaemonHealth = { healthy: true, worker: true };
 
 interface Calls {
   probes: number;
@@ -82,25 +81,11 @@ interface Calls {
   getState: number;
   forks: { targetSessionId?: string }[];
   closes: number;
-  runIds: string[];
-  submits: RunWorkflowInput[];
-  statuses: number;
-  signals: RunWorkflowSignalInput[];
 }
 
 function newCalls(): Calls {
-  return { probes: 0, clients: 0, sessionIds: [], turns: [], getState: 0, forks: [], closes: 0, runIds: [], submits: [], statuses: 0, signals: [] };
+  return { probes: 0, clients: 0, sessionIds: [], turns: [], getState: 0, forks: [], closes: 0 };
 }
-
-const RUN_STATUS: RunWorkflowStatus = {
-  status: "waiting_signal",
-  currentStep: "approve",
-  totalCostUsd: 0,
-  completedSteps: ["build"],
-  waitingFor: "signal:approve",
-  outputs: {},
-  error: null,
-};
 
 function turnResult(sessionId: string, req: SessionTurnRequest): SessionTurnResult {
   return {
@@ -134,24 +119,6 @@ function fakeDaemon(health: DaemonHealth, calls: Calls, opts: { throwOn?: "turn"
         },
         close: async () => {
           calls.closes++;
-        },
-      };
-    },
-    runWorkflow: (runId) => {
-      calls.runIds.push(runId);
-      return {
-        workflowSubmit: async (input) => {
-          calls.submits.push(input);
-          if (opts.throwOn === "submit") throw new Error("ingress 503");
-          return { invocationId: "inv_1" };
-        },
-        status: async () => {
-          calls.statuses++;
-          return RUN_STATUS;
-        },
-        signal: async (s) => {
-          calls.signals.push(s);
-          return { ok: true, name: s.name };
         },
       };
     },
@@ -395,106 +362,24 @@ test("standalone status/fork/close say the daemon is not running and how to star
   expect(calls.clients).toBe(0);
 });
 
-test("a partially up daemon (worker only) counts as stopped", async () => {
-  const calls = newCalls();
-  const r = await createSessionTool(newRuntime(fakeDaemon({ healthy: false, worker: true, restate: false }, calls))).handler(
-    sessionArgs.parse({ action: "status", sessionId: "s1" }),
-  );
-  expect(text(r)).toContain("worker up, restate down");
-  expect(calls.clients).toBe(0);
-});
-
-// ── workflow ────────────────────────────────────────────────────────────────
-
-const STEPS: RunWorkflowStep[] = [
-  { key: "build", kind: "dispatch", prompt: "build it", adapter: "codex", effort: "high" },
-  { key: "approve", kind: "wait_signal", signalName: "approve", timeoutMs: 60_000 },
-  { key: "pause", kind: "sleep", ms: 10 },
-  { key: "talk", kind: "session_turn", sessionId: "s1", prompt: "{{steps.build.summary}}", onQuota: "fallback" },
-];
-
-test("workflow start submits steps to RunWorkflow under the given runId", async () => {
-  const calls = newCalls();
-  const tool = createWorkflowTool(newRuntime(fakeDaemon(UP, calls)));
-  const r = await tool.handler(workflowArgs.parse({ action: "start", runId: "run-1", steps: STEPS, cwd: "/repo", onQuota: "wait", maxTotalCostUsd: 1.25 }));
-  expect(r.isError).toBeUndefined();
-  expect(calls.runIds).toEqual(["run-1"]);
-  const expected: RunWorkflowInput = { steps: STEPS, cwd: "/repo", onQuota: "wait", maxTotalCostUsd: 1.25 };
-  expect(calls.submits).toEqual([expected]);
-  expect(structured(r)).toEqual({ mode: "durable", runId: "run-1", invocationId: "inv_1" });
-});
-
-test("workflow start without runId generates one", async () => {
-  const calls = newCalls();
-  const r = await createWorkflowTool(newRuntime(fakeDaemon(UP, calls)), { newId: () => "run-gen" }).handler(
-    workflowArgs.parse({ action: "start", steps: STEPS }),
-  );
-  expect(calls.runIds).toEqual(["run-gen"]);
-  expect(structured(r).runId).toBe("run-gen");
-});
-
-test("workflow status and signal route to the durable workflow", async () => {
-  const calls = newCalls();
-  const tool = createWorkflowTool(newRuntime(fakeDaemon(UP, calls)));
-  const status = await tool.handler(workflowArgs.parse({ action: "status", runId: "run-1" }));
-  expect(structured(status)).toMatchObject({ mode: "durable", runId: "run-1", status: "waiting_signal", waitingFor: "signal:approve" });
-  expect(text(status)).toContain("waiting for signal:approve");
-
-  const signal = await tool.handler(workflowArgs.parse({ action: "signal", runId: "run-1", signalName: "approve", payload: { ok: true } }));
-  expect(calls.signals).toEqual([{ name: "approve", payload: { ok: true } }]);
-  expect(structured(signal)).toMatchObject({ mode: "durable", signal: "approve" });
-});
-
-test("workflow validates inputs before probing", async () => {
-  const calls = newCalls();
-  const tool = createWorkflowTool(newRuntime(fakeDaemon(UP, calls)));
-  expect(text(await tool.handler(workflowArgs.parse({ action: "start" })))).toContain("requires steps");
-  expect(text(await tool.handler(workflowArgs.parse({ action: "status" })))).toContain("requires a runId");
-  expect(text(await tool.handler(workflowArgs.parse({ action: "signal", runId: "r" })))).toContain("requires a signalName");
-  expect(text(await tool.handler(workflowArgs.parse({ action: "start", steps: [STEPS[2], STEPS[2]] })))).toContain('duplicate step key "pause"');
-  expect(calls.probes).toBe(0);
-  expect(workflowArgs.safeParse({ action: "start", steps: [{ key: "x", kind: "teleport" }] }).success).toBe(false);
-  expect(workflowArgs.safeParse({ action: "start", steps: [] }).success).toBe(false);
-  expect(workflowArgs.safeParse({ action: "start", steps: [{ key: "x", kind: "sleep", ms: -1 }] }).success).toBe(false);
-});
-
-test("workflow with the daemon stopped returns the actionable error for every action", async () => {
-  const calls = newCalls();
-  const rt = newRuntime(fakeDaemon(DOWN, calls));
-  const tool = createWorkflowTool(rt);
-  for (const args of [
-    { action: "start", steps: STEPS },
-    { action: "status", runId: "run-1" },
-    { action: "signal", runId: "run-1", signalName: "approve" },
-  ]) {
-    const r = await tool.handler(workflowArgs.parse(args));
-    expect(r.isError).toBe(true);
-    expect(text(r)).toContain("sdd daemon is not running — run sdd daemon start");
-    expect(structured(r).code).toBe("daemon_unavailable");
-  }
-  expect(calls.clients).toBe(0);
-  expect(rt.jobStore.list()).toHaveLength(0);
-});
-
-test("a failing durable workflow call surfaces as an error", async () => {
-  const calls = newCalls();
-  const r = await createWorkflowTool(newRuntime(fakeDaemon(UP, calls, { throwOn: "submit" }))).handler(
-    workflowArgs.parse({ action: "start", runId: "r", steps: STEPS }),
-  );
-  expect(r.isError).toBe(true);
-  expect(text(r)).toContain("ingress 503");
-  expect(structured(r)).toMatchObject({ code: "workflow_failed", runId: "r" });
-});
-
 test("the production DaemonClient satisfies the injectable DaemonPort", async () => {
-  const { createDaemonClient } = await import("../src/daemon/client.ts");
-  const port: DaemonPort = createDaemonClient("http://127.0.0.1:1");
+  const port = defaultDaemonAccess({}).client();
   expect(typeof port.session("s").turn).toBe("function");
-  expect(typeof port.runWorkflow("r").workflowSubmit).toBe("function");
 });
 
 test("default daemon access reports a malformed env as a config error without touching the network", async () => {
   const outcome = await probeDaemon(defaultDaemonAccess({ SDD_WORKER_PORT: "abc" }));
   expect(outcome.healthy).toBe(false);
   expect("configError" in outcome && outcome.configError).toContain("SDD_WORKER_PORT");
+});
+
+test("workflow start, status and signal are unsupported even with a healthy daemon", async () => {
+  const calls = newCalls();
+  const tool = createWorkflowTool(newRuntime(fakeDaemon(UP, calls)));
+  for (const action of ["start", "status", "signal"]) {
+    const result = await tool.handler(workflowArgs.parse({ action, runId: "run", signalName: "go" }));
+    expect(result.isError).toBe(true);
+    expect(structured(result)).toMatchObject({ code: "unsupported" });
+  }
+  expect(calls.probes).toBe(0);
 });

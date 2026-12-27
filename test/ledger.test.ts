@@ -690,3 +690,26 @@ test("paid null usage costs use the greater of the estimate and flat charge, exc
   }
   expect(readLedgerStrict({ path }).entries.map(e => e.usage?.costUsd)).toEqual([UNKNOWN_COST_CHARGE_USD, 0.8, null]);
 });
+
+test("WAL ledger imports existing lines once, indexes the append and preserves the original export bytes", async () => {
+  const { Database } = await import("bun:sqlite");
+  const dir = fresh();
+  const path = join(dir, "ledger.jsonl");
+  const legacy = JSON.stringify(entry({ ts: 100, jobId: "legacy" })) + "\n";
+  writeFileSync(path, legacy);
+  expect(readLedgerStrict({ path }).entries).toHaveLength(1);
+  expect(appendLedger(input({ ts: 200, jobId: "new" }), path)).toBe(true);
+  const exported = readFileSync(path, "utf8");
+  expect(exported.startsWith(legacy)).toBe(true);
+  expect(JSON.parse(exported.slice(legacy.length))).toMatchObject({ v: 1, ts: 200, jobId: "new" });
+  expect(readLedger({ path, since: 101, adapter: "gemini" }).map(e => e.jobId)).toEqual(["new"]);
+  const db = new Database(join(dir, "sdd.db"), { readonly: true });
+  try {
+    expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+    expect(db.query("SELECT ts,adapter FROM ledger ORDER BY ts").all()).toEqual([
+      { ts: 100, adapter: "gemini" }, { ts: 200, adapter: "gemini" },
+    ]);
+  } finally {
+    db.close();
+  }
+});

@@ -15,7 +15,6 @@ import {
   resolveDaemonConfig,
   type HarnessDispatchOutput,
   type QuotaPoolState,
-  type RunWorkflowInput,
   type SessionState,
   type SessionTurn,
 } from "../src/daemon/types.ts";
@@ -135,8 +134,6 @@ describe("daemon config", () => {
     expect(DEFAULT_DAEMON_CONFIG).toEqual({
       host: "127.0.0.1",
       workerPort: 9080,
-      restateIngressPort: 8080,
-      restateAdminPort: 9070,
       pollIntervalMs: 180_000,
       maxQuotaWaitMs: 21_600_000,
     });
@@ -150,26 +147,15 @@ describe("daemon config", () => {
     expect(cfg.workerPort).toBe(9999);
     expect(cfg.pollIntervalMs).toBe(1000);
     expect(cfg.host).toBe("127.0.0.1");
-    expect(cfg.restateIngressPort).toBe(8080);
     expect(() => resolveDaemonConfig({ workerPort: 0 })).toThrow(/workerPort/);
-    expect(() => resolveDaemonConfig({ restateAdminPort: 70_000 })).toThrow(/restateAdminPort/);
+    expect(() => resolveDaemonConfig({ workerPort: 70_000 })).toThrow(/workerPort/);
     expect(() => resolveDaemonConfig({ maxQuotaWaitMs: -1 })).toThrow(/maxQuotaWaitMs/);
     expect(() => resolveDaemonConfig({ host: " " })).toThrow(/host/);
   });
 
   test("domain values survive a JSON round trip unchanged", () => {
     const session: SessionState = { sessionId: "s1", turns: [turn()], currentAdapter: "claude", createdAtMs: 1, updatedAtMs: 2 };
-    const wf: RunWorkflowInput = {
-      steps: [
-        { type: "dispatch", prompt: "p", profile: "code", quotaPolicy: "fallback", fallback: ["codex"] },
-        { type: "session_turn", sessionId: "s1", request: { prompt: "next", quotaPolicy: "wait" } },
-        { type: "sleep", ms: 1000 },
-        { type: "wait_signal", signal: "approve", timeoutMs: 5000 },
-      ],
-      quotaPolicy: "fail",
-    };
     expect(JSON.parse(JSON.stringify(session))).toEqual(session);
-    expect(JSON.parse(JSON.stringify(wf))).toEqual(wf);
   });
 });
 

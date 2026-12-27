@@ -14,7 +14,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import {
   createHttpApiHandler,
   DEFAULT_MAX_BODY_BYTES,
@@ -23,7 +22,6 @@ import {
   type HttpApiDaemonClient,
   type HttpApiDeps,
 } from "../src/daemon/http-api.ts";
-import type { RunWorkflowInput, RunWorkflowSignalInput, RunWorkflowStatus } from "../src/daemon/run-workflow.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
 import type { DecisionItemResult, DecisionProvider } from "../src/decisions/types.ts";
 import { createRuntimeExecutor } from "../src/daemon/executor.ts";
@@ -205,20 +203,7 @@ interface DaemonCalls {
   turns: Array<{ sessionId: string; req: SessionTurnRequest }>;
   states: string[];
   closes: string[];
-  submits: Array<{ runId: string; input: RunWorkflowInput }>;
-  statuses: string[];
-  signals: Array<{ runId: string; signal: RunWorkflowSignalInput }>;
 }
-
-const RUN_STATUS: RunWorkflowStatus = {
-  status: "waiting_signal",
-  currentStep: "approve",
-  totalCostUsd: 0,
-  completedSteps: ["build"],
-  waitingFor: "signal:approve",
-  outputs: {},
-  error: null,
-};
 
 function fakeDaemon(calls: DaemonCalls, failWith?: () => Error): HttpApiDaemonClient {
   const maybeFail = () => {
@@ -245,26 +230,11 @@ function fakeDaemon(calls: DaemonCalls, failWith?: () => Error): HttpApiDaemonCl
       calls.closes.push(sessionId);
       maybeFail();
     },
-    submitRun: async (runId, input) => {
-      calls.submits.push({ runId, input });
-      maybeFail();
-      return "inv_1";
-    },
-    runStatus: async (runId) => {
-      calls.statuses.push(runId);
-      maybeFail();
-      return RUN_STATUS;
-    },
-    signalRun: async (runId, signal) => {
-      calls.signals.push({ runId, signal });
-      maybeFail();
-      return { ok: true, name: signal.name };
-    },
   };
 }
 
 function newDaemonCalls(): DaemonCalls {
-  return { turns: [], states: [], closes: [], submits: [], statuses: [], signals: [] };
+  return { turns: [], states: [], closes: [] };
 }
 
 // ── Prefix scoping ──────────────────────────────────────────────────────────
@@ -333,7 +303,7 @@ describe("GET /v1/health", () => {
 
   test("defaults to the daemon's four services", async () => {
     const { body } = await call(api(newEnv()), get("/v1/health"));
-    expect(body.services).toEqual(["QuotaPool", "Session", "RunWorkflow", "HarnessService"]);
+    expect(body.services).toEqual(["Session"]);
   });
 
   test("query parameters are refused", async () => {
@@ -745,12 +715,9 @@ describe("sessions and workflows", () => {
     post("/v1/sessions/s1/turn", { prompt: "hi" }),
     get("/v1/sessions/s1"),
     new Request(`${BASE}/v1/sessions/s1`, { method: "DELETE" }),
-    post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "sleep", ms: 1 }] }),
-    get("/v1/workflows/r1"),
-    post("/v1/workflows/r1/signal", { name: "approve" }),
   ];
 
-  test("daemon not configured → 503 on every session / workflow route", async () => {
+  test("daemon not configured → 503 on every session route", async () => {
     const h = api(newEnv());
     for (const req of daemonRequests()) {
       const { status, body } = await call(h, req);
@@ -782,74 +749,17 @@ describe("sessions and workflows", () => {
     expect(closed.body).toEqual({ ok: true, sessionId: "s1", closed: true });
     expect(calls.closes).toEqual(["s1"]);
 
-    const started = await call(h, post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail", maxTotalCostUsd: 1.25 }));
-    expect(started.status).toBe(202);
-    expect(started.body).toEqual({ ok: true, runId: "r1", invocationId: "inv_1" });
-    expect(calls.submits).toEqual([{ runId: "r1", input: { steps: [{ key: "a", kind: "sleep", ms: 1 }], onQuota: "fail", maxTotalCostUsd: 1.25 } }]);
-
-    const status = await call(h, get("/v1/workflows/r1"));
-    expect(status.status).toBe(200);
-    expect(status.body).toMatchObject({ ok: true, runId: "r1", status: "waiting_signal", waitingFor: "signal:approve" });
-
-    const signal = await call(h, post("/v1/workflows/r1/signal", { name: "approve", payload: { yes: true } }));
-    expect(signal.status).toBe(200);
-    expect(signal.body).toEqual({ ok: true, runId: "r1", signal: "approve" });
-    expect(calls.signals).toEqual([{ runId: "r1", signal: { name: "approve", payload: { yes: true } } }]);
-  });
-
-  test("workflow local decision media requires an absolute effective cwd before submission", async () => {
-    const calls = newDaemonCalls();
-    const h = api(newEnv(), { daemon: fakeDaemon(calls) });
-    const url = "/v1/workflows/r1/start";
-    const part = { type: "image", source: { kind: "path", path: "img.png" } } as const;
-    const step = { key: "d", kind: "decide" as const, questions: QUESTIONS, items: [{ id: "a", parts: [part] }] };
-    const dispatch = {
-      key: "p", kind: "dispatch" as const, prompt: "p", images: ["img.png"], outputDir: "out",
-      params: { cwd: "opaque", nested: { count: 1 } },
-    };
-    const steps = [dispatch, step];
-    const missing = await call(h, post(url, { steps }));
-    expect(missing.status).toBe(400);
-    expect(missing.body.code).toBe("cwd_required");
-    expect((await call(h, post(url, { cwd: "/tmp", steps: [{ ...step, cwd: "." }] }))).status).toBe(400);
-    expect((await call(h, post(url, { cwd: "/tmp", steps: [{ ...step, typo: true }] }))).status).toBe(400);
-    expect(calls.submits).toEqual([]);
-    expect((await call(h, post(url, { steps, cwd: "/tmp" }))).status).toBe(202);
-    expect(calls.submits).toEqual([{ runId: "r1", input: { steps, cwd: "/tmp" } }]);
-    expect((await call(h, post(url, { steps: [{ ...step, cwd: "/tmp" }] }))).status).toBe(202);
   });
 
   test("validation happens before any daemon call", async () => {
     const calls = newDaemonCalls();
     const h = api(newEnv(), { daemon: fakeDaemon(calls) });
-    const dup = await call(
-      h,
-      post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "sleep", ms: 1 }, { key: "a", kind: "sleep", ms: 2 }] }),
-    );
-    expect(dup.status).toBe(400);
-    expect(String(dup.body.error)).toContain("duplicate step key");
-    expect((await call(h, post("/v1/workflows/r1/start", { steps: [] }))).status).toBe(400);
-    // Nested step variants are strict: a misspelled field is a 400, never silently dropped.
-    const misspelled = await call(
-      h,
-      post("/v1/workflows/r1/start", { steps: [{ key: "a", kind: "dispatch", prompt: "x", readonly: true }] }),
-    );
-    expect(misspelled.status).toBe(400);
-    expect(misspelled.body.code).toBe("invalid_request");
-    for (const step of [
-      { key: "b", kind: "sleep", ms: 1, extra: 1 },
-      { key: "c", kind: "wait_signal", signalName: "go", timeout: 5 },
-      { key: "d", kind: "session_turn", sessionId: "s", prompt: "x", readonly: true },
-    ]) {
-      expect((await call(h, post("/v1/workflows/r1/start", { steps: [step] }))).status).toBe(400);
-    }
-    expect((await call(h, post("/v1/workflows/r1/signal", {}))).status).toBe(400);
     expect((await call(h, post("/v1/sessions/s1/turn", {}))).status).toBe(400);
     expect((await call(h, post("/v1/sessions/s1/turn", { prompt: "x", sessionId: "other" }))).status).toBe(400);
-    expect(calls.turns.length + calls.submits.length + calls.signals.length).toBe(0);
+    expect(calls.turns.length).toBe(0);
   });
 
-  test("unreachable Restate → 503; upstream error → 502 / 404 without echoing upstream text", async () => {
+  test("session store failure returns 503 without echoing upstream text", async () => {
     const env = newEnv();
     const unreachable = api(env, { daemon: fakeDaemon(newDaemonCalls(), () => new TypeError("fetch failed: ECONNREFUSED 127.0.0.1:8080")) });
     for (const req of daemonRequests()) {
@@ -859,19 +769,6 @@ describe("sessions and workflows", () => {
       expect(JSON.stringify(body)).not.toContain("ECONNREFUSED");
     }
 
-    const upstream500 = api(env, {
-      daemon: fakeDaemon(newDaemonCalls(), () => new HttpCallError(500, "boom: token=supersecretvalue at Foo (x.ts:1)", "Request failed: 500")),
-    });
-    const r500 = await call(upstream500, get("/v1/workflows/r1"));
-    expect(r500.status).toBe(502);
-    expect(r500.body.code).toBe("daemon_error");
-    expect(JSON.stringify(r500.body)).not.toContain("supersecretvalue");
-    expect(JSON.stringify(r500.body)).not.toContain("boom");
-
-    const upstream404 = api(env, { daemon: fakeDaemon(newDaemonCalls(), () => new HttpCallError(404, "no such run", "Request failed: 404")) });
-    const r404 = await call(upstream404, get("/v1/workflows/r1"));
-    expect(r404.status).toBe(404);
-    expect(r404.body.code).toBe("not_found");
   });
 });
 
@@ -1406,5 +1303,14 @@ test("accounts and overview expose additive capacity metadata only", async () =>
   for (const body of [list.body, overview.body]) {
     const text = JSON.stringify(body);
     for (const leak of ["SECRET", "me@example.org", env.dir]) expect(text).not.toContain(leak);
+  }
+});
+
+test("retired HTTP routes always report unsupported", async () => {
+  for (const daemon of [undefined, fakeDaemon(newDaemonCalls())]) {
+    const h = api(newEnv(), { daemon });
+    for (const req of [post("/v1/workflows/r/start", {}), get("/v1/workflows/r"), post("/v1/workflows/r/signal", { name: "go" })]) {
+      expect(await call(h, req)).toMatchObject({ status: 501, body: { code: "unsupported" } });
+    }
   }
 });

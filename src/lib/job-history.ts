@@ -1,13 +1,14 @@
 /**
- * Lightweight persistent job history (`~/.local/state/sdd/jobs.jsonl`).
+ * SQLite history of settled jobs.
  *
- * Appends one compact JSON line per settled job (without huge `raw` blobs —
+ * Stores one compact record per settled job (without huge `raw` blobs —
  * callers have `logPath` for full output) so `list_jobs`, `status`, and
  * `result` can still inspect recent jobs after an MCP server restart.
  */
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { withStore, stateDbPath } from "./state-db.ts";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { Job } from "../types.ts";
 
 export function defaultJobHistoryPath(): string {
@@ -17,7 +18,6 @@ export function defaultJobHistoryPath(): string {
 
 export function appendJobHistory(historyPath: string, job: Job): void {
   try {
-    mkdirSync(dirname(historyPath), { recursive: true, mode: 0o700 });
     const compact: Job = {
       ...job,
       ...(job.result
@@ -34,22 +34,39 @@ export function appendJobHistory(historyPath: string, job: Job): void {
           }
         : {}),
     };
-    appendFileSync(historyPath, `${JSON.stringify(compact)}\n`, { mode: 0o600 });
+    jobsStore(historyPath, (db, source) => {
+      db.run("INSERT OR REPLACE INTO jobs VALUES (?,?,?)", [source, job.id, JSON.stringify(compact)]);
+    });
   } catch {
     // Best-effort: never fail a job settle on history I/O.
   }
 }
 
+function jobsStore<T>(path: string, use: (db: import("bun:sqlite").Database, source: string) => T): T {
+  return withStore(path, "jobs", (db, source) => {
+    for (const job of parseJobs(readFileSync(source, "utf8").split("\n"))) {
+      db.run("INSERT OR REPLACE INTO jobs VALUES (?,?,?)", [source, job.id, JSON.stringify(job)]);
+    }
+  }, use);
+}
+
 export function loadJobHistory(historyPath: string, limit = 200): Job[] {
-  let raw: string;
+  if (!existsSync(historyPath) && !existsSync(stateDbPath(historyPath))) return [];
   try {
-    raw = readFileSync(historyPath, "utf8");
+    return jobsStore(historyPath, (db, source) => {
+      const rows = db.query<{ data: string }, [string, number]>(
+        "SELECT data FROM jobs WHERE source=? ORDER BY rowid DESC LIMIT ?",
+      ).all(source, limit);
+      return parseJobs(rows.reverse().map(row => row.data));
+    });
   } catch {
     return [];
   }
-  const lines = raw.split("\n");
+}
+
+function parseJobs(lines: string[]): Job[] {
   const out: Job[] = [];
-  for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+  for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]?.trim();
     if (!line) continue;
     try {

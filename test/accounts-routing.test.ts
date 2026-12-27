@@ -9,7 +9,7 @@ import { createEnsembleTool } from "../src/tools/ensemble.ts";
 import { updateAccounts } from "../src/lib/accounts.ts";
 import { clearCooldown, recordCooldown } from "../src/lib/cooldown.ts";
 import { clearLimitsCache } from "../src/lib/limits.ts";
-import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { emptyQuotaProbeRecord } from "./quota-fixture.ts";
 import { createRuntimeExecutor, orderedFallback } from "../src/daemon/executor.ts";
 import { createSddHttpClient } from "../src/daemon/http-client.ts";
 import { DaemonJobBackend, buildDaemonDispatchRequest } from "../src/tools/job-backend.ts";
@@ -124,7 +124,7 @@ test("usage probes account environments and seeds isolated gate caches and sampl
   expect((await usage.handler({ adapter: "codex", account: "invalid" })).isError).toBe(true);
 });
 
-test("cachedOnly warmDaemon uses keyed Restate states, no CLI even on miss", async () => {
+test("cachedOnly warmDaemon uses keyed quota states, no CLI even on miss", async () => {
   const exec = createRuntimeExecutor(rt);
   const snapshot = await exec.probeLimits("codex@work");
   expect(snapshot.windows[0]?.usedPercent).toBe(96);
@@ -135,7 +135,7 @@ test("cachedOnly warmDaemon uses keyed Restate states, no CLI even on miss", asy
     const d = await runGate(rt, { adapter: "codex", candidates: ["codex"], cachedOnly: true, warmDaemon: true,
       daemonClient: { async getQuotaPoolState(key) {
         keys.push(key);
-        return { ...emptyQuotaPoolObjectState(key), snapshot: key === "codex@work" ? snapshot : null };
+        return { ...emptyQuotaProbeRecord(key), snapshot: key === "codex@work" ? snapshot : null };
       } },
     });
     expect(keys).toEqual(["codex@work", "codex@backup", "codex@private"]);

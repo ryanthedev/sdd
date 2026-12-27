@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 17 MCP tools, 12 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional Restate-backed durable daemon (sessions, workflows, warm quota pools).
+Detailed reference for `sdd`'s 17 MCP tools, 12 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional standalone daemon (sessions and warm quota snapshots).
 
 ## Why not a shell one-liner?
 
@@ -91,22 +91,22 @@ sdd account remove <adapter> <name> [--purge] [--json]
 | `wait` | Block until `all` (default) or `any` job in `jobIds` finishes, with progress notifications |
 | `cancel` | Send `SIGTERM` to the job's process group, then escalate to `SIGKILL` after grace |
 | `list_adapters` | List discovered built-in and external adapters, kinds, capabilities, input `modalities`, and `PATH` presence |
-| `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/jobs.jsonl` |
+| `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/sdd.db` |
 | `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`) |
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
 | `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend for harness adapters. Decision-provider budgets are not listed here; read them from a `decide` dry run's `budget` |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
 | `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `readOnly`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`) |
 | `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath` (inside the cwd); optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}`; a dry run also returns `estimate` and `budget`. See [Decision providers](#decision-providers-decide) |
-| `workflow` | Durable multi-step run on the daemon (`action: start \| status \| signal`, `runId`, `steps` of `dispatch`/`session_turn`/`sleep`/`wait_signal`/`decide`, `signalName` + `payload`). Daemon stopped: every action returns `daemon_unavailable` (`sdd daemon is not running — run sdd daemon start`) |
+| `workflow` | Retired. Start, status and signal all return `unsupported`. |
 
 ### Quota, cooldowns, and pacing
 
-Every settled job writes one line to `~/.local/state/sdd/ledger.jsonl` (private `0600`, append-only), and recent job metadata persists in `~/.local/state/sdd/jobs.jsonl`.
+Every settled job writes one line to `~/.local/state/sdd/ledger.jsonl` (private `0600`, append-only), and recent job metadata persists in `~/.local/state/sdd/sdd.db`.
 
 `usage` pulls your live prepaid meters into one view: `claude` weekly + Fable usage (`claude -p "/usage"`, zero tokens), `codex` account windows and credits (`codex app-server`, zero tokens), `agy` Gemini and third-party (Claude/GPT) weekly and 5-hour windows (`agy usage`, zero tokens; windows `gemini-weekly`, `gemini-5h`, `third-party-weekly`, `third-party-5h`), active cross-process cooldowns (`~/.local/state/sdd/cooldowns.json`), and any configured metered spend pools. Call `usage({recent: N})` for recent jobs, or `usage({breakdown: true, days: N})` for daily and per-project totals.
 
-`gate` evaluates pacing rules (`~/.config/sdd/router.json`) against rolling 24h samples (`~/.local/state/sdd/quota-samples.jsonl`) and recommends shifting when a prepaid pool is tight or stopped. Quota walls trigger an automatic cross-process cooldown; pass `adapter: "auto"` or `fallback: ["claude", "codex", "agy"]` on `dispatch` to route around cooled-down, stopped, or missing adapters automatically.
+`gate` evaluates pacing rules (`~/.config/sdd/router.json`) against rolling 24h samples (`~/.local/state/sdd/sdd.db`) and recommends shifting when a prepaid pool is tight or stopped. Quota walls trigger an automatic cross-process cooldown; pass `adapter: "auto"` or `fallback: ["claude", "codex", "agy"]` on `dispatch` to route around cooled-down, stopped, or missing adapters automatically.
 
 **Fable needs a Fable limit.** For a Fable model (`fable`, `claude-fable-*`), a Claude account whose usage report was read and lists no `Current week (Fable)` meter is not eligible: its candidate is `STOP` with `policyRefusal` and the reason `this account has no Fable limit on its plan, so Fable is not included`. Such a plan (for example Pro) ends a Fable run at once with "requires usage credits". The gate then picks another account by the usual rules, or stops when there is none; an explicitly requested account is refused, never swapped. `gate`, `sdd route`, `sdd account status --view routing`, `dispatch` routing and the daemon's `route` all read this from one decision (`claudeFableAccess` in `src/lib/credit-policy.ts`). Other models, and requests without a model, are unaffected.
 
@@ -376,7 +376,7 @@ The block covers the whole adapter, so once it exists **text jobs on grok count 
 
 ## Decision providers (`decide`)
 
-`decide` asks a metered decision model typed questions about a batch of items and returns probabilities, not prose. It runs in the MCP server process through `runDecisionBatch` (`src/decisions/`): no child process, no `JobStore`, and no job id. The same engine backs the `sdd decide` CLI and the `RunWorkflow` `decide` step.
+`decide` asks a metered decision model typed questions about a batch of items and returns probabilities, not prose. It runs in the MCP server process through `runDecisionBatch` (`src/decisions/`): no child process, no `JobStore`, and no job id. The same engine backs the `sdd decide` CLI.
 
 | Provider | Alias (`provider`) | Model | Parts it reads | Key (env, else `~/.config/sdd/.env`) |
 |---|---|---|---|---|
@@ -397,47 +397,34 @@ Both list at $0.10 per million input tokens (openai cached input $0.01), with no
 
 The `sdd:decision-judge` subagent wraps the whole loop: build the batch, dry-run it, run it, and return a ranked list.
 
-## Durable daemon (Restate)
+## Standalone Streamable HTTP MCP
 
-`dispatch`, `ensemble`, `wait`, and the rest of the job tools run in the MCP server process: a job lives as long as that process does. The optional **sdd daemon** adds work that must outlive it: multi-turn sessions, multi-step workflows that sleep or wait for a human, and quota waits that last hours. It is built on [Restate](https://restate.dev) durable execution and lives in `src/daemon/`.
+Set `SDD_MCP_TOKEN` to a private random secret in the server environment and run
+`bun run src/server.ts --http`. Connect to `http://127.0.0.1:9080/mcp` using
+`Authorization: Bearer <token>`. Without a configured token the endpoint refuses access.
+Requests must originate on loopback. Browser clients must also supply a loopback Origin.
 
-### Architecture
+Each POST carries one JSON-RPC message. Include an absolute `cwd` and a nonnegative integer
+`callerDepth` in every tool call. Use depth zero for a top-level client. The server shares
+the job store across requests and issues no MCP session ID. Vendor conversation state is
+stored separately in SQLite. Workflow and signal execution is retired on every transport.
+Keep using `bun run src/server.ts` for stdio clients until their HTTP configuration is verified.
 
-Two local processes, both bound to loopback (`127.0.0.1`) by default:
+## Standalone daemon
 
-| Process | Port | Role |
-|---|---|---|
-| `restate-server` | `8080` ingress, `9070` admin + Admin UI | Durable execution engine. Journals every step, timer, and state write under `~/.local/state/sdd/restate/`, and replays them after a crash or restart |
-| sdd Bun worker (`bun run src/daemon/worker.ts`) | `9080` | The Restate service endpoint. Serves the four services below plus a fast `GET /healthz` (`{ok, version, services}`) |
-
-The worker serves four Restate services:
-
-| Service | Restate type | What it holds |
-|---|---|---|
-| `QuotaPool` | Virtual object, keyed by adapter | Warm account-limits snapshot, cooldown, and 24 h route commits for one harness. A self-scheduling poll loop re-probes every 3 min (backoff on probe failures). `sdd daemon start` bootstraps polling for `claude`, `codex`, and `agy` |
-| `Session` | Virtual object, keyed by session id | One multi-turn conversation: turns, current adapter, vendor session id, cwd, profile. Single-flight: one turn at a time per session |
-| `RunWorkflow` | Workflow, keyed by run id | One ordered multi-step run (`dispatch`, `session_turn`, `sleep`, `wait_signal`, `decide`) with live status and named signals |
-| `HarnessService` | Stateless service | Durable one-shot `dispatch` (with `onQuota` recovery), concurrent `ensemble`, and `route`, which reads every candidate's warm `QuotaPool` state through its shared (non-blocking) handler |
-
-Every side effect inside a service (spawning a harness, probing limits, recording a cooldown or route commit) runs in a journaled `ctx.run` step, so a replay never re-runs a finished harness. Time comes from the journaled clock; durable waits use `ctx.sleep` and durable promises, so a quota park or a `wait_signal` survives a daemon restart. The harness itself still runs through the same `JobStore` as `dispatch`, with the same argv barricade, env allowlist, contract-marker check, and ledger line.
-
-**Restate Admin UI:** open `http://127.0.0.1:9070` to inspect invocations, journals, `Session` and `QuotaPool` state, and running workflows. It is loopback-only, like every daemon address.
-
-### Running the daemon
-
-Prerequisite: `restate-server` on `PATH` (see Restate's install docs). The worker runs from this checkout with `bun`; the Restate SDK comes from `bun install`.
+A single Bun worker serves the local API, serializes Session turns by id and polls quota for each configured account. It stores vendor session ids, turns, quota samples, route history, jobs, cooldowns, spend holds and ledger entries in WAL-mode SQLite at `~/.local/state/sdd/sdd.db` (or under `XDG_STATE_HOME`). Completed turns survive restart. Running processes and quota waits do not resume automatically.
 
 | Command | Effect |
 |---|---|
-| `sdd daemon start` | Spawn `restate-server`, wait for ingress and admin health, spawn the worker, wait for `/healthz`, register the worker deployment with the admin, then start `QuotaPool` polling. Prints the ingress, Admin UI, and worker URLs. Already healthy: reports `already running`. Exits `1` if the daemon is unhealthy or any poll bootstrap failed |
-| `sdd daemon stop` | `SIGTERM` the worker, then restate, escalating to `SIGKILL` after a grace. Only pids recorded in the private pid file whose command line still matches are signalled |
-| `sdd daemon status` | Health of restate and the worker, pids, URLs, worker version, and served services. Exits `0` only when healthy |
-| `sdd daemon install` | Write the restate config and two LaunchAgents (`dev.ryanthedev.sdd.restate`, `dev.ryanthedev.sdd.worker`) to `~/Library/LaunchAgents` and bootstrap them into `gui/<uid>` with `RunAtLoad` + `KeepAlive`, so the daemon survives logout and reboot. Replaces loaded agents. launchd needs absolute paths, so `restate-server` and `bun` must resolve on `PATH`; the worker plist bakes in the current `PATH` so it can find harness CLIs |
-| `sdd daemon uninstall` | Boot out both LaunchAgents and remove their plists |
+| `sdd daemon start` | Start the worker and wait for `/healthz` |
+| `sdd daemon stop` | Stop the recorded worker after checking process ownership |
+| `sdd daemon status` | Show health, PID, version and URL |
+| `sdd daemon install` | Install the `dev.ryanthedev.sdd.worker` LaunchAgent |
+| `sdd daemon uninstall` | Unload and remove the LaunchAgent |
 
 Every subcommand takes `--json`. `start` and `install` are alternatives: with the LaunchAgents loaded, `start` refuses (`endpoints are already served by another process`). A per-state-dir lock serializes concurrent `start`/`stop`/`install`/`uninstall` calls.
 
-Files under `${XDG_STATE_HOME:-~/.local/state}/sdd/`: `restate.toml` (generated; binds ingress and admin to the daemon host and pins the node name, so a hostname change cannot orphan the store), `restate/` (Restate's durable store), `daemon-pids.json` (`0600`), `daemon.lock`, and `logs/restate.log` / `logs/worker.log`.
+For HTTP MCP, set `SDD_MCP_TOKEN` in the worker environment as described above. Before upgrading an existing installation, stop the previous daemon or uninstall its LaunchAgents using the previous version. The standalone manager controls only the Bun worker.
 
 Addresses can be overridden through the environment, and nothing widens the host implicitly (`0.0.0.0` only when you set it):
 
@@ -445,12 +432,12 @@ Addresses can be overridden through the environment, and nothing widens the host
 |---|---|
 | `SDD_DAEMON_HOST` | `127.0.0.1` (worker bind address) |
 | `SDD_WORKER_PORT` | `9080` |
-| `SDD_RESTATE_URL` | `http://127.0.0.1:8080` (ingress) |
-| `SDD_RESTATE_ADMIN_URL` | `http://127.0.0.1:9070` (admin) |
+
+
 
 ### Local HTTP API (`/v1`) and `SddHttpClient`
 
-The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`src/daemon/http-api.ts`) on the same port. It is for callers that are not MCP clients: Omni Floor, theGrid, and scripts. Every route delegates to the same code the MCP tools run (`runGate`, the `decide`, `dispatch`, `ensemble`, `wait`, `cancel` and `list_jobs` tools, and the Restate daemon client). It never reimplements them.
+The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`src/daemon/http-api.ts`) on the same port. It is for callers that are not MCP clients: Omni Floor, theGrid, and scripts. Every route delegates to the same code the MCP tools run (`runGate`, the `decide`, `dispatch`, `ensemble`, `wait`, `cancel` and `list_jobs` tools, and the session store). It never reimplements them.
 
 | Route | Method | Does |
 |---|---|---|
@@ -465,7 +452,7 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/decide` | `POST` | `decide` (in-process, fail-closed budget). A body that names a local path (`requestPath`, `outputPath`, a media `path`) must give an absolute `cwd` |
 | `/v1/dispatch` | `POST` | `dispatch` requires absolute `cwd`. Accepts optional `callerDepth`, `idempotencyKey`, `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
 | `/v1/events` | `GET` | Server-sent job events with optional `jobIds`, `afterSeq` and `instanceId` query parameters |
-| `/v1/jobs` | `GET` | `list_jobs` (the worker's live jobs plus settled history it loaded from `jobs.jsonl` at startup; jobs another process spawned after that are not seen); optional `?state=running\|done\|failed` |
+| `/v1/jobs` | `GET` | `list_jobs` (the worker's live jobs plus settled history it loaded from `sdd.db` at startup; jobs another process spawned after that are not seen); optional `?state=running\|done\|failed` |
 | `/v1/jobs/wait` | `POST` | `{jobIds, mode?, timeoutMs?}` waits for `all` (default) or `any`, up to 600000 ms. Returns `done`, `stillRunning`, `unknown` and terminal `results` |
 | `/v1/jobs/:id` | `GET` | `status` + `result` (one job report) |
 | `/v1/jobs/:id/wait` | `POST` | `wait` (`timeoutMs`, max `600000`) |
@@ -474,9 +461,9 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/sessions/:id/turns` | `POST` | Durable turn with optional `account` |
 | `/v1/sessions/:id/turn` | `POST` | `session` `turn` (always durable) |
 | `/v1/sessions/:id` | `GET`, `DELETE` | `session` `status` / `close` |
-| `/v1/workflows/:id/start` | `POST` | `workflow` `start` (all five step kinds). Local media in a `decide` step requires an absolute step or workflow `cwd`. The step value takes precedence. An absent or relative effective root returns 400 `cwd_required` |
-| `/v1/workflows/:id` | `GET` | `workflow` `status` |
-| `/v1/workflows/:id/signal` | `POST` | `workflow` `signal` (`{name, payload?}`) |
+| `/v1/workflows/:id/start` | `POST` | Retired (501) |
+| `/v1/workflows/:id` | `GET` | Retired (501) |
+| `/v1/workflows/:id/signal` | `POST` | Retired (501) |
 
 Request bodies are JSON objects up to 4 MiB (`413 payload_too_large` above that). Schemas are strict, so an unknown or misspelled key is a `400`, never dropped. Every error body is `{ok: false, code, error, details?}`, with error text bounded and secrets redacted. An unknown path is `404 not_found`; a wrong method is `405` with an `Allow` header.
 
@@ -487,9 +474,9 @@ Open `eventsUrl({ jobIds, afterSeq, instanceId })` with a streaming client. The 
 Things that differ from the MCP tools:
 
 - **Jobs belong to the worker.** `/v1/dispatch` and `/v1/ensemble` spawn in the worker's own `JobStore`. A job id from the MCP server is unknown to `/v1/jobs/:id`, and the other way round.
-- **Sessions and workflows never fall back.** There is no standalone turn. If Restate ingress is unreachable the route returns `503 daemon_unavailable`. An upstream `404` stays `404 not_found`; any other upstream error is `502 daemon_error`.
 
-The API is unauthenticated, so it answers **loopback peers only** (`127.0.0.0/8`, `::1`, IPv4-mapped loopback), whatever `SDD_DAEMON_HOST` says. Any other peer, or one whose address is unknown, gets `403` with code `forbidden_remote_client`. The request headers must look local too (a DNS-rebinding guard): `Host` must be literally `127.0.0.1`, `localhost` or `[::1]` with an optional port, and an `Origin` header, when present, must be `http://` or `https://` plus one of those same authorities. A loopback peer that fails either check also gets `403 forbidden_remote_client`. So call the API as `http://127.0.0.1:<port>`; a `127.0.0.2` URL passes the client's own origin check but is refused by this guard. `/healthz`, `/discover` and the Restate service routes keep the configured bind. If the worker binds a specific non-loopback address, `/v1` cannot be reached at all; with `0.0.0.0` it is reachable at `http://127.0.0.1:<port>/v1/`.
+
+The API is unauthenticated, so it answers **loopback peers only** (`127.0.0.0/8`, `::1`, IPv4-mapped loopback), whatever `SDD_DAEMON_HOST` says. Any other peer, or one whose address is unknown, gets `403` with code `forbidden_remote_client`. The request headers must look local too (a DNS-rebinding guard): `Host` must be literally `127.0.0.1`, `localhost` or `[::1]` with an optional port, and an `Origin` header, when present, must be `http://` or `https://` plus one of those same authorities. A loopback peer that fails either check also gets `403 forbidden_remote_client`. So call the API as `http://127.0.0.1:<port>`; a `127.0.0.2` URL passes the client's own origin check but is refused by this guard. `/healthz` keeps the configured bind. If the worker binds a specific non-loopback address, `/v1` cannot be reached at all; with `0.0.0.0` it is reachable at `http://127.0.0.1:<port>/v1/`.
 
 **`SddHttpClient` (`src/client.ts`).** A typed TypeScript client, exported as the package subpath `sdd/client`. It has one method per route and re-exports the request and response types:
 
@@ -530,11 +517,11 @@ By default the MCP server runs jobs in its own in-process `JobStore` (`LocalJobB
 
 A session is a multi-turn conversation with one harness. The first `turn` routes (by `adapter`, or `profile` with `adapter` omitted or `"auto"`) and pins the winning harness and `cwd`; later turns resume that harness's own vendor session, so the model keeps its context. A later turn with a different `cwd` is refused.
 
-- **`onQuota`** decides what a turn does on a quota or rate-limit wall: `"fail"` (default) returns the failed turn; `"wait"` parks the session durably (`status: "waiting_quota"`) until the reported reset (or one 3 min poll interval when none is reported), then retries once; a reset more than 6 h out is refused; `"fallback"` routes to another harness that excludes the walled one.
+- **`onQuota`** decides what a turn does on a quota or rate-limit wall: `"fail"` (default) returns the failed turn; `"wait"` waits in the worker (`status: "waiting_quota"`) until the reported reset (or one 3 min poll interval when none is reported), then retries once; a reset more than 6 h out is refused; `"fallback"` routes to another harness that excludes the walled one.
 - **Handoff.** `allowHandoff: true` (or `onQuota: "fallback"`) moves the conversation to another harness on a wall. A vendor session cannot cross harnesses, so the new harness gets a transcript of the earlier turns plus the new prompt; the turn reports `handoff: true` and `quotaShifts`.
 - **`fork`** returns a snapshot seed (turns, cwd, profile, adapter, vendor session id); no tool consumes a seed yet. **`close`** ends a session, and later turns are refused.
 
-With the daemon running, `session` is backed by the `Session` object (`mode: "durable"`). A failed daemon call is reported, never retried in-process, because the daemon may already have run the turn. With the daemon stopped, only `turn` works: it runs in the MCP server through the same turn logic (`mode: "standalone"`), keeps state only for that server process, and refuses `onQuota: "wait"`; `status`, `fork`, and `close` return `daemon_unavailable`.
+With the daemon running, `session` is backed by SQLite (`mode: "durable"`). A failed daemon call is reported, never retried in-process, because the daemon may already have run the turn. With the daemon stopped, only `turn` works: it runs in the MCP server through the same turn logic (`mode: "standalone"`), keeps state only for that server process, and refuses `onQuota: "wait"`; `status`, `fork`, and `close` return `daemon_unavailable`.
 
 The CLI always needs the daemon (it exits with `sdd daemon is offline ... run 'sdd daemon start'` otherwise):
 
@@ -547,38 +534,13 @@ bun run sdd session close review-42
 
 `session turn` flags: `--adapter auto|claude|codex|agy`, `--profile`, `--cwd`, `--model`, `--effort`, `--read-only`, `--on-quota fail|wait|fallback`, `--handoff`, `--json`. `fork` is MCP-only.
 
-### Durable workflows and signals (`workflow` tool and `sdd signal`)
+### Retired commands
 
-A workflow is an ordered list of steps that runs on `RunWorkflow` and survives restarts. `workflow(action:"start", runId?, steps, cwd?, onQuota?, maxTotalCostUsd?)` returns at once (a `runId` is generated if omitted; starting the same `runId` again is idempotent). Each step needs a unique `key`:
-
-| Step `kind` | Fields | Does |
-|---|---|---|
-| `dispatch` | `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `images`, `audio`, `video`, `outputPath`, `outputDir`, `serviceTier`, `timeoutMs`, `onQuota`, `fallback`, `maxQuotaWaitMs` | One durable harness run. Unsupported inputs fail before spawn with `unsupported_modality`. Quota fallbacks keep attachments and output destinations and use their own model and service tier. `onQuota: "wait"` sleeps until the reported reset (else 3 min) and retries, for at most `maxQuotaWaitMs` (default 6 h) in total |
-| `session_turn` | `sessionId`, `prompt`, `adapter` or `profile`, `dispatchKind`, `model`, `effort`, `cwd`, `readOnly`, `timeoutMs`, `onQuota`, `fallback` (no `allowHandoff`; use `onQuota: "fallback"`) | One turn on a durable `Session` |
-| `sleep` | `ms` | Durable timer |
-| `decide` | `questions`, `items`, `provider`, `model`, `maxCostUsd`, `concurrency`, `cwd`, `allowFallback` | Run a typed decision batch and retain the result in `outputs[key].decision` |
-| `wait_signal` | `signalName`, `timeoutMs` | Park (`status: "waiting_signal"`) until a caller sends that signal |
-
-The optional `maxTotalCostUsd` must be a positive finite USD amount. Before each paid dispatch, decision batch or session turn, including retries and fallbacks, the estimate or step `maxCostUsd` must fit the remaining budget. A decision without an explicit step cap inherits the remaining workflow budget. Session turns use the selected adapter’s estimate. Global `~/.config/sdd/budget.json` checks still apply. A call can settle above its estimate, reducing what remains for later steps.
-
-Status includes `totalCostUsd`, cumulative settled spend including failed calls, preserved across Restate replay. Each unknown paid call costs $0.25 (`UNKNOWN_COST_CHARGE_USD`) when usage reports null or omits the cost. Uncapped workflows also track spend. The workflow reads settled usage without writing another ledger entry.
-
-Prompts may reference `{{steps.<key>.summary}}` (an earlier step's summary) and `{{signals.<name>}}` (a signal payload). A failed step stops the run unless it sets `continueOnError: true`. `workflow(action:"status", runId)` returns `status` (`pending`, `running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`), `currentStep`, `completedSteps`, `waitingFor`, per-step `outputs`, and `error`. `workflow(action:"signal", runId, signalName, payload)` resolves a waiting step.
-
-**`decide` steps.** The `RunWorkflow` service also runs a `decide` step: `{ key, kind: "decide", questions, items, provider?, model?, maxCostUsd?, concurrency?, cwd?, allowFallback?, continueOnError? }`. It runs one decision batch inside a journaled `ctx.run`, so a replay never bills twice. Text parts may use `{{steps.<key>.summary}}` and `{{signals.<name>}}`. The step takes the normalized shape: choice `options` are `{label, description}` objects and media parts carry `source: {kind: "path" | "uri" | "data", ...}`. It is `done` only when every item succeeds and the batch did not stop early. Otherwise it is `failed`, with the partial results kept in `outputs[<key>].decision`.
-
-There is no in-process fallback: with the daemon stopped, every `workflow` action returns `daemon_unavailable`. A workflow exists to survive restarts, and an in-memory one would not.
-
-```bash
-bun run sdd workflow status release-7 --json
-bun run sdd signal release-7 approve '{"ok":true,"note":"ship it"}'
-```
-
-`sdd signal <runId> <signalName> [jsonPayload]` sends a signal from the CLI (payload is JSON; omit it for a bare signal). Workflows are started through the MCP `workflow` tool; the CLI only reads status and signals.
+Workflow and signal execution is unsupported. `sdd workflow status`, `sdd signal <runId> <signalName> [jsonPayload]` and the MCP workflow tool return explicit errors. All three HTTP workflow routes return HTTP 501 with code `unsupported`.
 
 ### How the daemon feeds quota routing
 
-When the daemon is up, the `gate` tool (and `sdd gate`/`sdd route`) reads each adapter's warm `QuotaPool` snapshot before probing itself. `dispatch(adapter:"auto")` and `ensemble(profile)` route from cached limits only and do not read the daemon. The read is bounded to 200 ms and doubles as the health check; a snapshot counts only if it is error-free, has valid windows, and is no older than the pool's poll interval. A daemon cooldown longer than the local one wins. Anything else (daemon down, stale or unreadable pool, `refresh: true`, cached-only reads, non-default state paths without `SDD_RESTATE_URL`) falls back to the normal local probe, so the daemon is never required for `gate`. `agy` is polled like `claude` and `codex`: its pool carries the live `gemini-5h`, `gemini-weekly`, `third-party-5h`, and `third-party-weekly` windows from `agy usage`.
+Gate reads fresh per-account SQLite snapshots. On a miss it probes locally unless the caller requested cached-only routing. Explicit sign-in errors produce STOP with reason `auth_required`. The agy windows are `gemini-5h`, `gemini-weekly`, `third-party-5h` and `third-party-weekly`.
 
 ## Skills and helper subagents
 
@@ -612,13 +574,13 @@ bun run sdd gate --profile review --panel 3 --json
 bun run sdd preflight
 bun run sdd daemon start          # or: daemon stop | status | install | uninstall
 bun run sdd session turn <sessionId> "<prompt>" --profile review --on-quota wait
-bun run sdd workflow status <runId>
-bun run sdd signal <runId> <signalName> '{"ok":true}'
+
+
 bun run sdd wait --timeout-ms 600000 <jobId> [<jobId>...]
 bun run sdd decide --dry-run request.json   # then: sdd decide [--provider auto|gemini|openai] request.json results.json
 ```
 
-The daemon, session, workflow, and signal commands are covered in [Durable daemon (Restate)](#durable-daemon-restate).
+The daemon, session, workflow, and signal commands are covered in [Standalone daemon](#standalone-daemon).
 
 `sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [--timeout-ms N] [--json] [--] <request.json> [<results.json>]` runs one decision batch in-process (same engine, budget, and ledger as the `decide` tool; see [Decision providers](#decision-providers-decide)). The request file and any local media must sit inside the cwd. Results default to `decisions-<jobId>.json`. stdout is the results path, or the full outcome with `--json`. It exits `0` when done, `1` when the batch failed, was refused by the budget, stopped, or timed out, and `2` on a usage error (nothing called). Exit codes are detailed in [`docs/usage-contract.md`](usage-contract.md#3a-sdd-decide-command).
 
@@ -637,7 +599,7 @@ Profile and routing flags on `sdd gate` and `sdd route`:
 | `--panel [N]` | Also return the top-N distinct healthy targets (`1..10`, default `10`). `sdd route --panel` prints one target per line |
 | `--commit` | `sdd route` only: record the selection in route history so it counts toward weighted shares. `sdd gate --commit` is rejected |
 
-Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, and legacy route order live in `~/.config/sdd/router.json` (schema above); committed route selections persist in `~/.local/state/sdd/route-history.jsonl`; rolling quota samples persist in `~/.local/state/sdd/quota-samples.jsonl` and active cooldowns in `~/.local/state/sdd/cooldowns.json`. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
+Optional pacing, enabled/disabled roster, task profiles, weights, routing mode, and legacy route order live in `~/.config/sdd/router.json` (schema above); SQLite stores committed routes, rolling quota samples and active cooldowns in `~/.local/state/sdd/sdd.db`. The worker also exports `route-history.jsonl` and `cooldowns.json` for existing readers. See [`docs/usage-contract.md`](usage-contract.md) for the spend ledger format.
 
 ### Status dashboard
 

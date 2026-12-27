@@ -161,7 +161,7 @@ function envKeyMatches(key: string, patterns: readonly string[]): boolean {
 
 /** Probes inherit the same environment policy as adapter jobs. */
 export function probeEnv(allowlist?: readonly string[], options?: AccountEnvironment): NodeJS.ProcessEnv | undefined {
-  if (!allowlist && !options?.envFile && !options?.envOverrides) return undefined;
+  if (!allowlist && !options?.envFile && !options?.envOverrides && !process.env.SDD_MCP_TOKEN) return undefined;
   return buildChildEnv(allowlist, Number.parseInt(process.env.SDD_DEPTH ?? "0", 10) + 1, process.env, options);
 }
 
@@ -200,7 +200,8 @@ export function buildChildEnv(
   // A string is the legacy shared dotenv path. Account files always use strict validation.
   const account = typeof options === "string" ? undefined : options;
   if (!allowlist && !account?.envOverrides && account?.envFile === undefined) {
-    return { ...sourceEnv, SDD_DEPTH: String(nextDepth) };
+    const { SDD_MCP_TOKEN: _token, ...env } = sourceEnv;
+    return { ...env, SDD_DEPTH: String(nextDepth) };
   }
   const extraRaw = sourceEnv.SDD_EXTRA_ENV ?? "";
   const extraPatterns = extraRaw
@@ -242,6 +243,7 @@ export function buildChildEnv(
   for (const [k, v] of Object.entries(account?.envOverrides ?? {})) {
     if (isolationKeys.has(k) || envKeyMatches(k, allowlist ?? [])) out[k] = v;
   }
+  delete out.SDD_MCP_TOKEN;
   out.SDD_DEPTH = String(nextDepth);
   return out;
 }

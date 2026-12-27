@@ -5,6 +5,14 @@
  */
 import type { ErrorCode } from "../types.ts";
 
+// A successful CLI may print a login prompt instead of quota windows.
+// Bare numeric status codes only carry meaning on an error path.
+export function isAuthFailure(text: string, failed = true): boolean {
+  return /\bauth_required\b|\b(?:please|must|need to) (?:sign[ -]?in|log[ -]?in)\b|\b(?:not|isn't) (?:currently )?(?:logged|signed) in\b|\b(?:not authenticated|missing (?:login|credentials)|no (?:login|credentials)(?: found)?|login missing|signed out|logged out|(?:login|sign[ -]?in|auth(?:entication)?) (?:required|failed|failure|expired)|unauthorized|unauthenticated|invalid api key)\b|api[_ ]key.*not set/i.test(text)
+    || /"(?:loggedIn|authenticated|signedIn)"\s*:\s*false\b/i.test(text)
+    || (failed && /\b(?:401|403|authentication)\b/i.test(text));
+}
+
 export function classifyFailure(summary: string, stderr = ""): ErrorCode {
   const combined = `${summary}\n${stderr}`;
 

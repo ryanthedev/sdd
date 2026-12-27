@@ -1,3 +1,4 @@
+import { isAuthFailure } from "../lib/error-classify.ts";
 /**
  * gate — centralized credit-pool gate and adapter router.
  *
@@ -14,26 +15,24 @@
 import { loadOptionalAccounts, routingAccounts, type ResolvedAccount } from "../lib/accounts.ts";
 import { discoverPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { z } from "zod";
-import type { DaemonClient } from "../daemon/client.ts";
+
 import type { UsageSnapshot, UsageWindow } from "../types.ts";
 import { assessSpend } from "../lib/spend-guard.ts";
 import { resolveWorkUnit, type Adapter } from "../adapters/types.ts";
-import { activeCooldown, defaultCooldownPath, type CooldownEntry } from "../lib/cooldown.ts";
+import { activeCooldown, type CooldownEntry } from "../lib/cooldown.ts";
 import {
   type AdapterObservation,
   appendQuotaSample,
   appendRouteSelection,
-  defaultQuotaSamplesPath,
-  defaultRouterConfigPath,
   evaluateGate,
   type GateDecision,
   loadRouterConfig,
   type RouterConfig,
-  readQuotaSamples,
+  readPacingSamples,
   readRecentAdapterCounts,
 } from "../lib/credit-policy.ts";
 import { applyExcludeFilter, getTaskProfile } from "../lib/task-profiles.ts";
-import { loadBudget, readLedgerStrict, summarizeSpend } from "../lib/ledger.ts";
+import { loadBudget, readLedgerStrict, spendSince, summarizeSpend } from "../lib/ledger.ts";
 import { readAdapterLimits, readCachedAdapterLimits } from "../lib/limits.ts";
 import { listAdapters, type Runtime } from "./runtime.ts";
 import { ok, type ToolModule } from "./shared.ts";
@@ -99,29 +98,20 @@ export const inputShape = {
 
 export type GateInput = z.output<z.ZodObject<typeof inputShape>>;
 
-export type QuotaReader = Pick<DaemonClient, "getQuotaPoolState">;
+export interface QuotaReader {
+  getQuotaPoolState(adapter: string, signal?: AbortSignal): Promise<import("../daemon/types.ts").QuotaProbeRecord>;
+}
 
 export async function localDaemon(rt: Runtime): Promise<QuotaReader | undefined> {
-  // Only production state paths share the implicit localhost daemon.
-  if (!process.env.SDD_RESTATE_URL?.trim() && (
-    rt.cooldownPath !== defaultCooldownPath() ||
-    rt.quotaSamplesPath !== defaultQuotaSamplesPath() ||
-    rt.routerConfigPath !== defaultRouterConfigPath()
-  )) return undefined;
-
-  try {
-    // The daemon client imports the harness service, which itself reaches gate.
-    const { createDaemonClient, defaultDaemonConfig } = await import("../daemon/client.ts");
-    return createDaemonClient(defaultDaemonConfig().ingressUrl);
-  } catch {
-    // Invalid daemon configuration must leave local quota reads available.
-    return undefined;
-  }
+  if (!rt.quotaSamplesPath) return undefined;
+  const { quotaReader } = await import("../daemon/local-state.ts");
+  return quotaReader(rt.quotaSamplesPath);
 }
 
 export async function warmSnapshot(
   client: QuotaReader,
   { adapter, account, poolKey }: ResolvedAccount,
+  onAuthFailure?: () => void,
 ): Promise<{ snapshot: UsageSnapshot; daemonCooldown: CooldownEntry | null } | null> {
   const controller = new AbortController();
   // Bound even injected clients that ignore cancellation. The read doubles as the health probe.
@@ -132,6 +122,12 @@ export async function warmSnapshot(
       new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null), { once: true })),
     ]);
     const pool = state?.snapshot;
+    if (state?.adapter === poolKey && state.lastRefreshedAt !== null &&
+        isAuthFailure(state.limitsError || pool?.error || "")) {
+      const age = Date.now() - state.lastRefreshedAt;
+      if (age >= 0 && age <= state.pollIntervalMs) onAuthFailure?.();
+      return null;
+    }
     if (!pool || state.adapter !== poolKey || (pool.adapter !== poolKey && pool.adapter !== adapter) || state.limitsError || pool.error ||
         !pool.windows.length || !pool.windows.every((w) => typeof w.name === "string" &&
           Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100)) {
@@ -170,7 +166,7 @@ export async function warmSnapshot(
     // The snapshot may retain a cleared cooldown or a model-specific window reset.
     return { snapshot, daemonCooldown: state.cooldown };
   } catch {
-    // Restate is optional. An unavailable or unreadable pool is a cache miss.
+    // An unavailable or unreadable pool is a cache miss.
     return null;
   } finally {
     clearTimeout(timer);
@@ -214,7 +210,6 @@ export async function observePools(
   const probeStartMs = opts.probeStartMs ?? Date.now();
   const daemon = opts.daemon;
   const budget = loadBudget(rt.budgetPath);
-  const ledger = readLedgerStrict({ path: rt.ledgerPath });
   const disabledSet = new Set(config.disabled);
 
   // Phase 1: run live (or cached-only) limits probes in parallel.
@@ -236,9 +231,10 @@ export async function observePools(
         adapter.parseLimits
       ) {
         if (daemon) {
-          const warm = await warmSnapshot(daemon, pool);
+          const warm = await warmSnapshot(daemon, pool, () => { limitsError = "auth_required"; });
+          if (limitsError) return { pool, adapterName, adapter, binaryPresent, snapshot, limitsError, daemonCooldown: null };
           if (warm) {
-            appendQuotaSample(warm.snapshot, rt.quotaSamplesPath, pool.poolKey);
+            if (!opts.cachedOnly) appendQuotaSample(warm.snapshot, rt.quotaSamplesPath, pool.poolKey);
             return { pool, adapterName, adapter, binaryPresent, ...warm, limitsError };
           }
         }
@@ -270,6 +266,9 @@ export async function observePools(
     const unit = resolveWorkUnit(adapter, opts.kind);
     const admission = "error" in unit ? null : assessSpend(rt, unit, undefined, {}).budget;
     const hasSpendBudget = admission !== null || Object.hasOwn(budget, adapterName);
+    const ledger = hasSpendBudget
+      ? readLedgerStrict({ path: rt.ledgerPath, adapter: adapterName, since: spendSince(evalNowMs) })
+      : { error: null, entries: [] };
     const spendUnavailable = hasSpendBudget && ledger.error !== null ? ledger.error : undefined;
     const spend =
       hasSpendBudget && ledger.error === null
@@ -346,7 +345,12 @@ export async function runGate(
   });
 
   const accounts = loadOptionalAccounts(rt.accountsConfigPath);
-  const daemon = (args.cachedOnly && !args.warmDaemon) || args.refresh ? undefined : args.daemonClient ?? await localDaemon(rt);
+  // A cached dispatch may read the local SQLite snapshot without doing I/O
+  // over the network or spawning a probe.
+  const cacheOnly = args.cachedOnly && !args.warmDaemon;
+  const daemon = args.refresh ? undefined : cacheOnly
+    ? await localDaemon(rt)
+    : args.daemonClient ?? await localDaemon(rt);
   const pools = discoveredNames.flatMap(name => routingAccounts(accounts, name))
     .filter(pool => !args.excludePools?.includes(pool.poolKey) && !args.exclude?.includes(pool.poolKey));
   const { observations, evalNowMs } = await observePools(rt, pools, byName, config, {
@@ -354,7 +358,10 @@ export async function runGate(
     readLimits: args.readLimits, which: args.which,
   });
 
-  const samples = readQuotaSamples(rt.quotaSamplesPath);
+  // Only Claude pacing uses historical windows. Include the last point
+  // before the boundary for each window so straddling rises still count.
+  const keys = pools.filter(pool => pool.adapter === "claude").map(pool => pool.poolKey);
+  const samples = readPacingSamples(rt.quotaSamplesPath, keys, Math.floor(evalNowMs / 1000) - config.pacing.windowSeconds);
   const recentCounts = readRecentAdapterCounts(rt.routeHistoryPath, config.pacing.windowSeconds, evalNowMs);
   const decision = evaluateGate({
     preferredAdapter: args.adapter,

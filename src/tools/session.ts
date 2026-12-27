@@ -1,9 +1,8 @@
 /**
  * session — multi-turn conversations with a harness.
  *
- * Daemon healthy: every action routes to the durable `Session` Virtual Object
- * (`createDaemonClient().session(id)`): a single-flight mailbox per session,
- * a durable `ctx.sleep` quota park for `onQuota: "wait"`, and cross-harness
+ * The worker serializes turns by session id, saves state to SQLite,
+ * and supports quota waits and cross-harness
  * handoff. A failed daemon call is reported as an error and NEVER retried in
  * process — the daemon may already have run the turn.
  *
@@ -75,15 +74,17 @@ export const inputShape = {
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
 export interface SessionToolOptions {
+  callerDepth?: number;
   /** Executor for standalone turns. Defaults to `createRuntimeExecutor(rt)` (the real JobStore). */
   executor?: DaemonExecutor;
   /** Session id generator. Defaults to `crypto.randomUUID`. */
   newId?: () => string;
 }
 
-function turnRequest(args: Input, prompt: string): SessionTurnRequest {
+function turnRequest(args: Input, prompt: string, callerDepth?: number): SessionTurnRequest {
   return {
     prompt,
+    ...(callerDepth !== undefined && { callerDepth }),
     ...(args.adapter !== undefined ? { adapter: args.adapter } : {}),
     ...(args.profile !== undefined ? { profile: args.profile } : {}),
     ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
@@ -114,11 +115,7 @@ function turnResult(mode: "durable" | "standalone", r: SessionTurnResult): ToolR
   return r.turn.status === "done" ? ok(turnText(mode, r), structured) : err(turnText(mode, r), structured);
 }
 
-/**
- * In-process session store for standalone turns: the Session handlers'
- * durable context, backed by a Map, with a per-session promise chain standing
- * in for the Virtual Object's single-flight mailbox.
- */
+/** In-memory fallback with a per-session queue when the worker is offline. */
 class StandaloneSessions {
   readonly #states = new Map<string, SessionState>();
   readonly #tails = new Map<string, Promise<unknown>>();
@@ -172,7 +169,7 @@ export function createSessionTool(rt: Runtime, opts: SessionToolOptions = {}): T
     switch (args.action) {
       case "turn": {
         if (args.prompt === undefined) return err("session turn requires a prompt", { code: "invalid_input" });
-        return turnResult("durable", await port.turn(turnRequest(args, args.prompt)));
+        return turnResult("durable", await port.turn(turnRequest(args, args.prompt, opts.callerDepth)));
       }
       case "status": {
         const state = await port.getState();
@@ -207,7 +204,7 @@ export function createSessionTool(rt: Runtime, opts: SessionToolOptions = {}): T
         sessionId,
       });
     }
-    return turnResult("standalone", await standaloneSessions().turn(sessionId, turnRequest(args, args.prompt)));
+    return turnResult("standalone", await standaloneSessions().turn(sessionId, turnRequest(args, args.prompt, opts.callerDepth)));
   }
 
   return {

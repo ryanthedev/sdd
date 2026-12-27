@@ -22,6 +22,11 @@ async function main(): Promise<void> {
     );
     process.exit(1);
   }
+  if (process.argv[2] === "--http") {
+    const { runWorker } = await import("./daemon/worker.ts");
+    await runWorker();
+    return;
+  }
   await registrar.startServer();
 }
 

@@ -1,16 +1,18 @@
 /**
  * The spend ledger (docs/usage-contract.md §3-4). This module is the ONLY writer:
  * one `appendFileSync` of ONE JSON line per terminal job, never rewritten or
- * truncated. Many servers append concurrently; a single short O_APPEND write is
- * the whole concurrency story, and readers skip torn/invalid lines.
+ * truncated. SQLite serializes writers and tracks how far the export has
+ * been indexed. Admission fails closed on torn or invalid lines.
  *
  * The ledger never contains prompts, request contents, or env — only the job's
  * identity, outcome, a short result summary (<= SUMMARY_MAX chars; for gemini
  * only counts/cost/stop status, never answers or error text), and its UsageRecord.
  */
-import { appendFileSync, chmodSync, lstatSync, statSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
+import { openStateDb, stateDbPath } from "./state-db.ts";
+import { openSync, closeSync, readSync, appendFileSync, chmodSync, lstatSync, statSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { UsageRecord } from "../types.ts";
 import { log } from "./log.ts";
 
@@ -70,7 +72,17 @@ export function appendLedger(entry: LedgerInput, path: string = ledgerPath()): b
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     // mkdir's mode only applies on creation: tighten a pre-existing dir too.
     try { chmodSync(dirname(path), 0o700); } catch { /* best effort */ }
-    appendFileSync(path, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+    const db = openStateDb(stateDbPath(path));
+    try {
+      db.transaction(() => {
+        // Append first. A crash before commit leaves a recoverable tail for
+        // the next reader, never an uncharged successful export.
+        appendFileSync(path, `${JSON.stringify(line)}\n`, { mode: 0o600 });
+        importTail(db, resolve(path));
+      }).immediate();
+    } finally {
+      db.close();
+    }
     try { chmodSync(path, 0o600); } catch { /* best effort on an existing file */ }
     return true;
   } catch (e) {
@@ -142,6 +154,8 @@ export function ledgerSummary(
 }
 
 export interface ReadLedgerOpts {
+  /** Reuse an active spend admission transaction. */
+  connection?: Database;
   path?: string;
   /** Keep only entries at or after this epoch-ms. */
   since?: number;
@@ -176,45 +190,91 @@ function genuinelyMissing(path: string): boolean {
   return statSync(parent).isDirectory();
 }
 
-function readEntries(opts: ReadLedgerOpts, strict: boolean) {
-  const path = opts.path ?? ledgerPath();
-  let text: string;
+interface Cursor {
+  offset: number;
+  lines: number;
+  error: string | null;
+}
+
+function cursor(db: Database, source: string): Cursor | null {
+  return db.query<Cursor, [string]>("SELECT offset,lines,error FROM ledger_cursor WHERE source=?").get(source);
+}
+
+function importTail(db: Database, source: string): void {
+  const stat = statSync(source);
+  if (!stat.isFile()) throw new Error("ledger is not a regular file");
+  const prior = cursor(db, source);
+  const offset = prior?.offset ?? 0;
+  if (stat.size < offset) throw new Error("ledger export was truncated");
+  if (stat.size === offset) return;
+  const fd = openSync(source, "r");
+  const data = Buffer.alloc(stat.size - offset);
   try {
-    if (!strict && !existsSync(path)) return { entries: [], error: null };
-    text = readFileSync(path, "utf8");
-  } catch (e) {
-    if (strict && e instanceof Error && "code" in e && e.code === "ENOENT") {
-      try {
-        if (genuinelyMissing(path)) return { entries: [], error: null };
-      } catch (statError) {
-        return { entries: [], error: String(statError) };
-      }
+    let n = 0;
+    while (n < data.length) {
+      const count = readSync(fd, data, n, data.length - n, offset + n);
+      if (!count) throw new Error("short ledger read");
+      n += count;
     }
+  } finally {
+    closeSync(fd);
+  }
+  let error = prior?.error ?? null;
+  let lines = prior?.lines ?? 0;
+  const insert = db.query("INSERT INTO ledger VALUES (?,?,?,?)");
+  for (const raw of data.toString().trimEnd().split("\n")) {
+    lines++;
+    if (!raw.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      error ??= `invalid ledger JSON at line ${lines}`;
+      continue;
+    }
+    const entry = coerceEntry(value);
+    if (!entry || !validSpendFields(value)) error ??= `invalid ledger entry at line ${lines}`;
+    if (entry) insert.run(source, entry.ts, entry.adapter, JSON.stringify(entry));
+  }
+  db.run("INSERT OR REPLACE INTO ledger_cursor VALUES (?,?,?,?)", [source, stat.size, lines, error]);
+}
+
+export function spendSince(now: number): number {
+  const date = new Date(now);
+  return Math.min(now - DAY_MS, new Date(date.getFullYear(), date.getMonth(), 1).getTime());
+}
+
+function readEntries(opts: ReadLedgerOpts, strict: boolean) {
+  const source = resolve(opts.path ?? ledgerPath());
+  const path = stateDbPath(source);
+  try {
+    const missing = genuinelyMissing(source);
+    if (missing && !existsSync(path)) return { entries: [], error: null };
+    const db = opts.connection ?? openStateDb(path);
+    try {
+      if (!missing) {
+        const stat = statSync(source);
+        if (!stat.isFile()) throw new Error("ledger is not a regular file");
+        if (stat.size !== (cursor(db, source)?.offset ?? 0)) {
+          db.transaction(() => importTail(db, source)).immediate();
+        }
+      }
+      const error = strict ? cursor(db, source)?.error : null;
+      if (error) return { entries: [], error };
+      const sql = "SELECT data FROM ledger WHERE source=? AND ts>=?" +
+        (opts.adapter === undefined ? "" : " AND adapter=?") + " ORDER BY rowid";
+      const rows = db.query<{ data: string }, (number | string)[]>(sql)
+        .all(source, opts.since ?? -Number.MAX_VALUE, ...(opts.adapter === undefined ? [] : [opts.adapter]));
+      const entries: LedgerEntry[] = rows.map(row => JSON.parse(row.data));
+      return { entries, error: null };
+    } finally {
+      if (!opts.connection) db.close();
+    }
+  } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
-    log(`ledger: could not read ${path}: ${error}`);
+    log(`ledger: could not read ${source}: ${error}`);
     return { entries: [], error };
   }
-  const out: LedgerEntry[] = [];
-  for (const [index, raw] of text.split("\n").entries()) {
-    const line = raw.trim();
-    if (!line) continue;
-    let o: unknown;
-    try {
-      o = JSON.parse(line);
-    } catch {
-      if (strict) return { entries: [], error: `invalid ledger JSON at line ${index + 1}` };
-      continue; // torn line from a concurrent/interrupted writer
-    }
-    const e = coerceEntry(o);
-    if (strict && (!e || !validSpendFields(o))) {
-      return { entries: [], error: `invalid ledger entry at line ${index + 1}` };
-    }
-    if (!e) continue;
-    if (opts.since !== undefined && e.ts < opts.since) continue;
-    if (opts.adapter !== undefined && e.adapter !== opts.adapter) continue;
-    out.push(e);
-  }
-  return { entries: out, error: null };
 }
 
 function validSpendFields(value: unknown): boolean {

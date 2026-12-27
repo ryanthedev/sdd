@@ -1,15 +1,4 @@
-/**
- * Daemon domain types — the inner layer of the durable (Restate-backed) sdd
- * daemon. Every type here is plain, JSON-serializable data: Restate journals
- * service inputs/outputs and `ctx.run` results as JSON, so a `Date`, `Map`,
- * function, `undefined`-only sentinel or class instance would not survive a
- * replay. Keep it that way.
- *
- * Purity rule: this module performs NO I/O and imports NO runtime code (no
- * Restate SDK, no node:*, no JobStore). The only thing defined at runtime is
- * the frozen `DEFAULT_DAEMON_CONFIG` literal and the pure `resolveDaemonConfig`
- * merge, so the services and their tests can depend on it without side effects.
- */
+/** JSON-serializable daemon data and configuration. */
 
 import type { UsageRecord } from "../types.ts";
 import { type DispatchMedia } from "../lib/modalities.ts";
@@ -89,39 +78,25 @@ export interface CooldownRecord {
   reason: string;
 }
 
-/**
- * Durable state of one `QuotaPool` virtual object (key = adapter name). Every
- * absent value is `null`, never `undefined`, so the JSON journal round-trips it
- * exactly.
- */
-export interface QuotaPoolObjectState {
+export interface QuotaProbeRecord {
   adapter: string;
   /** Last limits probe result, or null before the first refresh. */
   snapshot: QuotaPoolState | null;
   /** Error the last probe reported (`snapshot.error`), or null when it read cleanly. */
   limitsError: string | null;
-  /** Epoch ms of the last refresh (journaled `ctx.date.now()`), or null. */
+  /** Epoch ms of the last refresh, or null. */
   lastRefreshedAt: number | null;
-  /** True while the self-scheduling poll loop is meant to run. */
-  pollingActive: boolean;
-  /** Configured (clamped) poll interval, ms. */
+  /** Configured poll interval, ms. */
   pollIntervalMs: number;
-  /** Bumped on every start/stop; a pending tick carrying an older value is a no-op. */
-  pollGeneration: number;
-  /** Probe failures in a row (drives exponential backoff); reset on a clean probe. */
-  consecutiveFailures: number;
-  /** Epoch ms the next poll tick is scheduled for, or null when not polling. */
-  nextPollAtMs: number | null;
-  /** Longest cooldown recorded through this object, or null. Kept apart from `snapshot`. */
+  /** Longest cooldown reported by the reader, or null. Kept apart from `snapshot`. */
   cooldown: CooldownRecord | null;
-  /** Epoch ms of route commits inside the rolling 24h window, ascending. */
-  routeCommits: number[];
 }
 
 // ── Harness dispatch ────────────────────────────────────────────────────────
 
 /** One fully-resolved harness invocation (adapter already chosen). */
 export interface HarnessDispatchInput extends DispatchMedia {
+  callerDepth?: number;
   account?: string;
   params?: Record<string, unknown>;
   idempotencyKey?: string;
@@ -254,7 +229,7 @@ export interface SessionTurn {
   finishedAtMs: number;
 }
 
-/** Durable state of one session (the Restate virtual-object state). */
+/** Durable state of one session. */
 export interface SessionState {
   status?: "active" | "waiting_quota" | "closed";
   profile?: string;
@@ -283,8 +258,9 @@ export interface ForkSeed {
 
 /** Request for the next turn of a session. */
 export interface SessionTurnRequest {
-  /** Internal workflow caller needs settlement even without a cap. */
-  workflowBudget?: { remainingUsd?: number };
+  callerDepth?: number;
+  /** Optional internal cap across all attempts in this turn. */
+  turnBudget?: { remainingUsd?: number };
   account?: string;
   /** Takes precedence over quotaPolicy when both are supplied. */
   onQuota?: QuotaPolicy;
@@ -314,7 +290,7 @@ export interface SessionTurnResult {
   handoff: boolean;
   /** Adapters the turn left behind on quota, in order. */
   quotaShifts: string[];
-  /** Total ms spent durably waiting on quota for this turn. */
+  /** Total ms spent waiting on quota for this turn. */
   quotaWaitedMs: number;
 }
 
@@ -362,151 +338,14 @@ export interface EnsembleOutput {
   summary: string;
 }
 
-// ── Workflows ───────────────────────────────────────────────────────────────
-
-interface StepBase {
-  /** Optional caller-chosen step id, echoed in results. */
-  id?: string;
-}
-
-export interface DispatchStepSpec extends StepBase {
-  idempotencyKey?: string;
-  allowMetered?: boolean;
-  account?: string;
-  maxCostUsd?: number;
-  type: "dispatch";
-  prompt: string;
-  /** Explicit harness, or omitted / "auto" to route by `profile`. */
-  adapter?: string;
-  profile?: string;
-  kind?: string;
-  model?: string;
-  effort?: DaemonEffort;
-  readOnly?: boolean;
-  timeoutMs?: number;
-  quotaPolicy?: QuotaPolicy;
-  fallback?: string[];
-}
-
-export interface SessionTurnStepSpec extends StepBase {
-  type: "session_turn";
-  sessionId: string;
-  request: SessionTurnRequest;
-}
-
-export interface SleepStepSpec extends StepBase {
-  type: "sleep";
-  ms: number;
-}
-
-export interface WaitSignalStepSpec extends StepBase {
-  type: "wait_signal";
-  /** Signal name a caller resolves to resume the workflow. */
-  signal: string;
-  timeoutMs?: number;
-}
-
-export interface DecideStepSpec extends StepBase {
-  account?: string;
-  kind: "decide";
-  type?: "decide";
-  /** Unique step key (used for `ctx.run` memoization and `{{steps.<key>.summary}}`). */
-  key: string;
-  questions: DecisionQuestion[];
-  /** Text supports summaries and signals. Local media paths accept whole `{{steps.<k>.artifacts[0]}}` references. */
-  items: DecisionItem[];
-  provider?: string;
-  model?: string;
-  maxCostUsd?: number;
-  concurrency?: number;
-  cwd?: string;
-  allowFallback?: boolean;
-  continueOnError?: boolean;
-}
-
-export type WorkflowStepSpec =
-  | DispatchStepSpec
-  | SessionTurnStepSpec
-  | SleepStepSpec
-  | WaitSignalStepSpec
-  | DecideStepSpec;
-
-export type WorkflowStepType =
-  WorkflowStepSpec extends infer S
-    ? S extends { type: infer T extends string }
-      ? T
-      : S extends { kind: infer K extends string }
-        ? K
-        : never
-    : never;
-
-export interface RunWorkflowInput {
-  maxTotalCostUsd?: number;
-  steps: WorkflowStepSpec[];
-  cwd?: string;
-  /** Default quota policy for steps that don't set one. */
-  quotaPolicy?: QuotaPolicy;
-  /** Stop at the first failed step (default true). */
-  stopOnFailure?: boolean;
-}
-
-export type RunWorkflowState =
-  | "pending"
-  | "running"
-  | "waiting_quota"
-  | "waiting_signal"
-  | "sleeping"
-  | "done"
-  | "failed"
-  | "cancelled";
-
-export interface RunWorkflowStatus {
-  totalCostUsd: number;
-  workflowId: string;
-  state: RunWorkflowState;
-  /** 0-based index of the step in progress (== totalSteps once finished). */
-  currentStep: number;
-  totalSteps: number;
-  /** Epoch ms a quota wait / sleep is expected to end, when applicable. */
-  resumeAtMs?: number;
-  /** Signal awaited, when `state === "waiting_signal"`. */
-  awaitingSignal?: string;
-  message?: string;
-  updatedAtMs: number;
-}
-
-export interface WorkflowStepResult {
-  index: number;
-  id?: string;
-  type: WorkflowStepType;
-  status: "done" | "failed" | "skipped";
-  output?: HarnessDispatchOutput;
-  turn?: SessionTurnResult;
-  decision?: DecisionResponse;
-  /** Payload a `wait_signal` step was resumed with. */
-  signalPayload?: string;
-  error?: string;
-}
-
-export interface RunWorkflowResult {
-  workflowId: string;
-  status: "done" | "failed";
-  steps: WorkflowStepResult[];
-  error?: string;
-}
-
 // ── Config ──────────────────────────────────────────────────────────────────
 
 export interface DaemonConfig {
   /** Bind address for the worker endpoint. Loopback by default — never 0.0.0.0. */
   host: string;
-  /** Port the Restate service endpoint (worker) listens on. */
+  /** Port the worker listens on. */
   workerPort: number;
-  /** Restate ingress port (service invocations). */
-  restateIngressPort: number;
-  /** Restate admin port (deployment registration). */
-  restateAdminPort: number;
-  /** Quota re-probe interval while durably waiting, ms (3 min). */
+  /** Quota re-probe interval while waiting, ms (3 min). */
   pollIntervalMs: number;
   /** Ceiling on one durable quota wait, ms (6 h). */
   maxQuotaWaitMs: number;
@@ -515,8 +354,6 @@ export interface DaemonConfig {
 export const DEFAULT_DAEMON_CONFIG: Readonly<DaemonConfig> = Object.freeze({
   host: "127.0.0.1",
   workerPort: 9080,
-  restateIngressPort: 8080,
-  restateAdminPort: 9070,
   pollIntervalMs: 180_000,
   maxQuotaWaitMs: 21_600_000,
 });
@@ -530,15 +367,12 @@ export function resolveDaemonConfig(partial: Partial<DaemonConfig> = {}): Daemon
   const cfg: DaemonConfig = {
     host: partial.host ?? DEFAULT_DAEMON_CONFIG.host,
     workerPort: partial.workerPort ?? DEFAULT_DAEMON_CONFIG.workerPort,
-    restateIngressPort: partial.restateIngressPort ?? DEFAULT_DAEMON_CONFIG.restateIngressPort,
-    restateAdminPort: partial.restateAdminPort ?? DEFAULT_DAEMON_CONFIG.restateAdminPort,
     pollIntervalMs: partial.pollIntervalMs ?? DEFAULT_DAEMON_CONFIG.pollIntervalMs,
     maxQuotaWaitMs: partial.maxQuotaWaitMs ?? DEFAULT_DAEMON_CONFIG.maxQuotaWaitMs,
   };
   if (cfg.host.trim() === "") throw new TypeError("daemon config: host must be a non-empty string");
-  for (const key of ["workerPort", "restateIngressPort", "restateAdminPort"] as const) {
-    const v = cfg[key];
-    if (!Number.isInteger(v) || v < 1 || v > 65_535) throw new RangeError(`daemon config: ${key} must be an integer port 1-65535, got ${v}`);
+  if (!Number.isInteger(cfg.workerPort) || cfg.workerPort < 1 || cfg.workerPort > 65_535) {
+    throw new RangeError(`daemon config: workerPort must be an integer port 1-65535, got ${cfg.workerPort}`);
   }
   for (const key of ["pollIntervalMs", "maxQuotaWaitMs"] as const) {
     const v = cfg[key];

@@ -1,9 +1,10 @@
 import type { WorkUnit } from "../adapters/types.ts";
-import { checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
+import { SHARED_LEDGER_SPEND, checkDecisionBudget, readBudgetFile, type DecisionBudgetCheck } from "../decisions/budget.ts";
 import { InvalidParamsError, type DispatchOpts, type UsageRecord } from "../types.ts";
 import type { BillingTier } from "./credit-policy.ts";
 import { MAX_JOB_TIMEOUT_MS, type JobStoreOptions } from "./jobs.ts";
-import { appendLedger, ledgerPath, readLedgerStrict, UNKNOWN_COST_CHARGE_USD } from "./ledger.ts";
+import { appendLedger, ledgerPath, readLedgerStrict, spendSince, UNKNOWN_COST_CHARGE_USD } from "./ledger.ts";
+import { basename } from "node:path";
 import { releaseReservation, reservationPath, withReservations } from "./spend-reservations.ts";
 
 interface Paths {
@@ -45,9 +46,12 @@ function checkSpend(
     const usd = estimateUsd ?? UNKNOWN_COST_CHARGE_USD;
     const path = paths.ledgerPath ?? ledgerPath();
     const file = reservationPath(path);
-    return withReservations(file, provider, id === undefined, (reservedUsd, now) => {
+    return withReservations(file, provider, id === undefined, (reservedUsd, now, connection) => {
       const input = {
-        provider, budgetFile, ledger: readLedgerStrict({ path }), now, reservedUsd,
+        provider, budgetFile, ledger: readLedgerStrict({
+          path, since: spendSince(now), adapter: Object.hasOwn(SHARED_LEDGER_SPEND, provider) ? undefined : provider,
+          connection: basename(file) === "sdd.db" ? connection : undefined,
+        }), now, reservedUsd,
         requestedCapUsd: opts.maxCostUsd ?? Number.MAX_VALUE,
       };
       // Gate has no prompt. Check available headroom without invoking an estimator.
@@ -150,11 +154,11 @@ export function remainingBudgetUsd(limit: number, spent: number): number {
   return (micros(limit) - micros(spent)) / 1e6;
 }
 
-export function workflowBudgetError(remaining: number | undefined, estimate = UNKNOWN_COST_CHARGE_USD): string | undefined {
+export function turnBudgetError(remaining: number | undefined, estimate = UNKNOWN_COST_CHARGE_USD): string | undefined {
   if (remaining === undefined) return;
   const available = micros(remaining);
   if (!Number.isFinite(estimate) || estimate < 0 || !Number.isFinite(available) ||
       available <= 0 || micros(estimate) > available) {
-    return `Workflow budget refused: maxTotalCostUsd has $${remaining} remaining, requires $${estimate}`;
+    return `Turn budget refused: maxTotalCostUsd has $${remaining} remaining, requires $${estimate}`;
   }
 }

@@ -9,7 +9,7 @@ description: >-
   which job, the caller-owned concurrency rule, isolation: "worktree",
   short-poll waits vs the non-blocking wake pattern (background sdd wait
   or /v1/events) for long jobs, harness
-  gotchas, auth health checks, durable sessions and workflows on the sdd
+  gotchas, auth health checks, durable sessions on the sdd
   daemon, and recipes: quota-first routing, parallel writers in git worktrees,
   and multi-vendor ensemble reviews ranked by agreement, plus typed
   decisions over a batch (decide on gemini-decision-2 or gpt-6-luna).
@@ -150,7 +150,6 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 | What models & effort levels exist right now? | `list_models` — live catalog, no tokens, no work unit |
 | Am I about to hit a quota wall? | `usage` or `gate` — live Claude, Codex & agy meters (agy: `gemini-5h`/`gemini-weekly`/`third-party-5h`/`third-party-weekly`), cooldowns, and shift recommendations |
 | Multi-turn conversation with one harness | `session(action:"turn", ...)` — see [§7](#7-durable-sessions-and-workflows-the-sdd-daemon) |
-| Multi-step run that sleeps, waits out a quota wall, or waits for a human | `workflow(action:"start", steps)` on the sdd daemon — see [§7](#7-durable-sessions-and-workflows-the-sdd-daemon) |
 | Ensemble review (multi-model, parallel) | `ensemble(profile:"review", prompt)` for a healthy profile panel, `ensemble(adapters, prompt)`, or fan out `claude` + `codex` + `agy` (plus any configured siblings), then rank with [recipe 3](references/recipes.md#3-ensemble-review-ranked) |
 | Implement a change in the working tree | `claude`, `agy`, or `codex` (pass `isolation:"worktree"` to isolate edits cleanly) |
 | Generate an image | `agy` or `codex` with `kind: "image"` + `outputPath` |
@@ -247,7 +246,7 @@ Use `accounts(action: "list")` to inspect named pools (allowlisted metadata: `ki
 | **Quota-first routing** | Call `usage("codex")` and `usage("agy")` before a fan-out; spend prepaid quota that resets anyway before metered keys. Let `profile` + `adapter:"auto"` pick the healthy target, and weight targets in router.json to spread load. On `agy: QUOTA_EXHAUSTED`, move Claude-model work to the `claude` adapter until the reset |
 | **Parallel writers in worktrees** | One `git worktree` per writer, so implementations run in parallel or race each other; Claude reviews and merges |
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
-| **Durable sessions and workflows** | `sdd daemon start`, then `session` for multi-turn work that resumes the same harness (and waits out or hands off on a quota wall), or `workflow` for a multi-step run that sleeps, parks on quota, or waits for a human `signal` |
+| **Durable sessions** | Run `sdd daemon start` for session resumption. |
 | **Typed decisions over a batch** | One `decide` batch on `gemini-decision-2` or `gpt-6-luna`: typed questions, dry-run for cost, then rank the items by probability. `sdd:decision-judge` runs it end to end |
 | **Wake, don't block** | Daemon job plane, `dispatch` × N, background `sdd wait --json <ids>` (plus an optional safety timer), end the turn; the host wakes you on exit. Or subscribe to `GET /v1/events` |
 
@@ -255,33 +254,25 @@ Two decision-model rules hold everywhere: **rank by its probabilities, never thr
 
 ## 7. Durable sessions and workflows: the sdd daemon
 
-On the default local job plane, jobs run inside the MCP server: a job dies with it, and nothing waits longer than one `wait`. (`SDD_JOB_PLANE=daemon` moves `dispatch` jobs into the daemon worker; §2.) The optional **sdd daemon** (Restate `restate-server` plus a Bun worker, both on `127.0.0.1`) adds work that outlives the server. Start it once with `bun run sdd daemon start` (needs `restate-server` on `PATH`), or `sdd daemon install` for LaunchAgents that survive reboot (use one or the other; `start` refuses while the LaunchAgents are serving). `sdd daemon status` shows health; `sdd daemon stop` / `uninstall` reverse them. Inspect live invocations, journals, and session state in the Restate Admin UI at `http://127.0.0.1:9070`. Architecture, ports, files, and env overrides: [`docs/reference.md`](../../docs/reference.md#durable-daemon-restate).
+Run `sdd daemon start` for persistent sessions. See the [multi-turn session recipe](references/recipes.md#4-durable-sessions-and-workflows). Workflow and signal execution is unsupported.
 
 | Want | Use |
 |---|---|
 | One bounded task, result now | `dispatch` + `wait` (no daemon needed) |
 | Long jobs you shouldn't block a turn on | `SDD_JOB_PLANE=daemon` `dispatch`, then background `sdd wait --json <ids>` and end the turn ([§2](#2-waiting-poll-short-wake-on-long-jobs)) |
 | A conversation: follow-ups that need the harness to remember earlier turns | `session(action:"turn", sessionId?, prompt, adapter\|profile, ...)`; pass the returned `sessionId` back on each turn |
-| A pipeline: implement → review → wait for approval → land, or a job that must sit out a quota reset | `workflow(action:"start", runId?, steps)`, then `workflow(action:"status")` / `workflow(action:"signal")` |
 
 **Sessions.**
 - The first turn pins the harness and `cwd`; later turns resume that harness's own session.
 - Turns run one at a time per session (single-flight). Never send two turns of one session in parallel. To explore two directions, run two sessions (in separate worktrees if they write). `fork` only returns a snapshot seed of the turns so far; no tool consumes a seed yet.
 - `onQuota` decides what a walled turn does:
   - `"fail"` (default) returns the failure.
-  - `"wait"` parks the session durably until the reset, then retries once. A reset more than 6 h out is refused. Daemon only.
+  - `"wait"` waits in the worker until the reset, then retries once. A reset more than 6 h out is refused. Daemon only.
   - `"fallback"` (or `allowHandoff: true`) moves to another harness with a transcript of the earlier turns. The result says `handoff: true`.
 - Without the daemon, `turn` still works (`mode: "standalone"`), but its state dies with the server, and `onQuota:"wait"`, `status`, `fork`, and `close` are refused with `daemon_unavailable`. Run `sdd daemon start`; don't retry the call elsewhere.
 - A failed durable turn may still have run. Check `session(action:"status")` before you resend it.
 
-**Workflows.**
-- Steps are `dispatch`, `session_turn`, `sleep`, and `wait_signal`. Each has a unique `key`. The `RunWorkflow` service also runs a `decide` step (one decision batch), but the MCP `workflow` tool does not accept it yet; see the [reference](../../docs/reference.md#durable-workflows-and-signals-workflow-tool-and-sdd-signal).
-- Later prompts can use `{{steps.<key>.summary}}` and `{{signals.<name>}}`.
-- A failed step stops the run unless it sets `continueOnError: true`.
-- `start` returns at once. Poll `status` (`running`, `waiting_quota`, `waiting_signal`, `sleeping`, `done`, `failed`) rather than blocking.
-- Resume a `wait_signal` step with `workflow(action:"signal", runId, signalName, payload)` or `sdd signal <runId> <signalName> '<json>'`.
-- There is no fallback without the daemon: every action returns `daemon_unavailable`.
 
 **Outside MCP: the `/v1` HTTP API.** The running worker also serves `http://127.0.0.1:9080/v1/` to loopback callers: Omni Floor, theGrid, or a script. It covers `health`, `adapters`, `profiles`, `gate`, `decide`, `dispatch` (optional `wait: true`), `jobs` (get, wait, batch `jobs/wait`, cancel), `events` (SSE), `ensemble`, `sessions`, and `workflows`, over the same code as the tools. From TypeScript use `SddHttpClient` (`createSddHttpClient()` from `sdd/client`, i.e. `src/client.ts`). Two differences from the tools: jobs live in the worker, so a local-plane MCP job id is unknown there (run the MCP server with `SDD_JOB_PLANE=daemon` to share the worker's jobs), and sessions/workflows return `503 daemon_unavailable` rather than falling back. Route table and client methods: [`docs/reference.md`](../../docs/reference.md#local-http-api-v1-and-sddhttpclient).
 
-**Concurrency still applies.** The daemon serializes turns *within* one session, nothing else. Two sessions, two workflows, or a workflow and a `dispatch` writing the same `cwd` still collide (§1). Give writers separate worktrees. Worked examples are in [recipe 4](references/recipes.md#4-durable-sessions-and-workflows).
+**Concurrency still applies.** The daemon serializes turns within one session. Give independent writers separate worktrees.

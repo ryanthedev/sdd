@@ -11,7 +11,6 @@ import type {
   StartDaemonResult,
   StopDaemonResult,
 } from "../src/daemon/manager.ts";
-import type { RunWorkflowStatus } from "../src/daemon/run-workflow.ts";
 import type { SessionState, SessionTurnResult } from "../src/daemon/types.ts";
 
 const BUN = process.execPath;
@@ -95,23 +94,19 @@ function makeHealthyStatus(overrides: Partial<DaemonManagerStatus> = {}): Daemon
     healthy: true,
     health: {
       healthy: true,
-      restate: true,
       worker: true,
       version: "1.2.3",
-      services: ["QuotaPool", "Session", "RunWorkflow", "HarnessService"],
+      services: ["Session"],
     },
-    restate: { pid: 1001, alive: true, stale: false },
     worker: { pid: 1002, alive: true, stale: false },
     pidFile: "/tmp/sdd/daemon-pids.json",
-    ingressUrl: "http://127.0.0.1:8080",
-    adminUrl: "http://127.0.0.1:9070",
     workerUrl: "http://127.0.0.1:9080",
     ...overrides,
   };
 }
 
 describe("sdd daemon CLI", () => {
-  test("daemon status prints human summary with Restate Admin UI URL and exits 0 when healthy, 1 when unhealthy", async () => {
+  test("daemon status prints human summary with worker URL and exits 0 when healthy, 1 when unhealthy", async () => {
     const healthy = makeHealthyStatus();
     const okHuman = await runCliInProcess(["daemon", "status"], {
       daemonStatus: async () => healthy,
@@ -119,10 +114,9 @@ describe("sdd daemon CLI", () => {
     expect(okHuman.code).toBe(0);
     expect(okHuman.stderr).toBe("");
     expect(okHuman.stdout).toContain("sdd daemon: healthy");
-    expect(okHuman.stdout).toContain("http://127.0.0.1:9070");
-    expect(okHuman.stdout).toContain("pid 1001");
+    expect(okHuman.stdout).toContain("http://127.0.0.1:9080");
     expect(okHuman.stdout).toContain("pid 1002");
-    expect(okHuman.stdout).toContain("QuotaPool, Session, RunWorkflow, HarnessService");
+    expect(okHuman.stdout).toContain("Session");
 
     const okJson = await runCliInProcess(["daemon", "status", "--json"], {
       daemonStatus: async () => healthy,
@@ -132,9 +126,8 @@ describe("sdd daemon CLI", () => {
 
     const unhealthy = makeHealthyStatus({
       healthy: false,
-      health: { healthy: false, restate: false, worker: false },
-      restate: { pid: 2001, alive: false, stale: true },
-      worker: { pid: null, alive: false, stale: false },
+      health: { healthy: false, worker: false },
+      worker: { pid: 2001, alive: false, stale: true },
     });
     const badHuman = await runCliInProcess(["daemon", "status"], {
       daemonStatus: async () => unhealthy,
@@ -142,7 +135,7 @@ describe("sdd daemon CLI", () => {
     expect(badHuman.code).toBe(1);
     expect(badHuman.stdout).toContain("sdd daemon: unhealthy");
     expect(badHuman.stdout).toContain("stale pid 2001");
-    expect(badHuman.stdout).toContain("http://127.0.0.1:9070");
+    expect(badHuman.stdout).toContain("http://127.0.0.1:9080");
 
     const badJson = await runCliInProcess(["daemon", "status", "--json"], {
       daemonStatus: async () => unhealthy,
@@ -151,19 +144,11 @@ describe("sdd daemon CLI", () => {
     expect(JSON.parse(badJson.stdout)).toEqual(unhealthy);
   });
 
-  test("daemon start delegates to startDaemon, prints Admin UI URL, supports --json, and exits 1 on failure", async () => {
+  test("daemon start delegates to startDaemon, prints worker URL, supports --json, and exits 1 on failure", async () => {
     const startResult: StartDaemonResult = {
       started: true,
-      restatePid: 3001,
       workerPid: 3002,
-      registration: { id: "dp_1", services: ["QuotaPool", "Session", "RunWorkflow", "HarnessService"], raw: { id: "dp_1" } },
-      quotaPolling: [
-        { adapter: "claude", ok: true },
-        { adapter: "codex", ok: true },
-        { adapter: "agy", ok: true },
-      ],
       status: makeHealthyStatus({
-        restate: { pid: 3001, alive: true, stale: false },
         worker: { pid: 3002, alive: true, stale: false },
       }),
     };
@@ -173,9 +158,7 @@ describe("sdd daemon CLI", () => {
     });
     expect(human.code).toBe(0);
     expect(human.stdout).toContain("sdd daemon: started");
-    expect(human.stdout).toContain("http://127.0.0.1:9070");
-    expect(human.stdout).toContain("dp_1");
-    expect(human.stdout).toContain("claude, codex, agy");
+    expect(human.stdout).toContain("http://127.0.0.1:9080");
 
     const already = await runCliInProcess(["daemon", "start"], {
       startDaemon: async () => ({ ...startResult, started: false }),
@@ -191,38 +174,18 @@ describe("sdd daemon CLI", () => {
 
     const err = await runCliInProcess(["daemon", "start"], {
       startDaemon: async () => {
-        throw new Error("restate-server exited early");
+        throw new Error("worker exited early");
       },
     });
     expect(err.code).toBe(1);
-    expect(err.stderr).toContain("sdd daemon start: restate-server exited early");
+    expect(err.stderr).toContain("sdd daemon start: worker exited early");
 
-    const partialPollingResult: StartDaemonResult = {
-      ...startResult,
-      quotaPolling: [
-        { adapter: "claude", ok: true },
-        { adapter: "codex", ok: false, error: "ingress 503" },
-        { adapter: "agy", ok: true },
-      ],
-    };
-    const partialHuman = await runCliInProcess(["daemon", "start"], {
-      startDaemon: async () => partialPollingResult,
-    });
-    expect(partialHuman.code).toBe(1);
-    expect(partialHuman.stdout).toContain("codex (failed: ingress 503)");
-
-    const partialJson = await runCliInProcess(["daemon", "start", "--json"], {
-      startDaemon: async () => partialPollingResult,
-    });
-    expect(partialJson.code).toBe(1);
-    expect(JSON.parse(partialJson.stdout)).toEqual(partialPollingResult);
   });
 
   test("daemon stop delegates to stopDaemon for stopped, not-running, --json, and error paths", async () => {
     const stopped: StopDaemonResult = {
       pidFileFound: true,
       worker: { pid: 4002, outcome: "terminated" },
-      restate: { pid: 4001, outcome: "killed" },
     };
     const human = await runCliInProcess(["daemon", "stop"], {
       stopDaemon: async () => stopped,
@@ -230,12 +193,10 @@ describe("sdd daemon CLI", () => {
     expect(human.code).toBe(0);
     expect(human.stdout).toContain("sdd daemon: stopped");
     expect(human.stdout).toContain("terminated (pid 4002)");
-    expect(human.stdout).toContain("killed (pid 4001)");
 
     const noPid: StopDaemonResult = {
       pidFileFound: false,
       worker: { pid: null, outcome: "not-running" },
-      restate: { pid: null, outcome: "not-running" },
     };
     const notRunning = await runCliInProcess(["daemon", "stop"], {
       stopDaemon: async () => noPid,
@@ -261,7 +222,6 @@ describe("sdd daemon CLI", () => {
   test("daemon install and uninstall delegate to LaunchAgent helpers and support --json", async () => {
     const installRes: LaunchAgentInstallResult = {
       domain: "gui/501",
-      restatePlist: "/Users/test/Library/LaunchAgents/dev.ryanthedev.sdd.restate.plist",
       workerPlist: "/Users/test/Library/LaunchAgents/dev.ryanthedev.sdd.worker.plist",
       replaced: ["dev.ryanthedev.sdd.worker"],
     };
@@ -270,9 +230,8 @@ describe("sdd daemon CLI", () => {
     });
     expect(instHuman.code).toBe(0);
     expect(instHuman.stdout).toContain("installed LaunchAgents (gui/501)");
-    expect(instHuman.stdout).toContain(installRes.restatePlist);
     expect(instHuman.stdout).toContain(installRes.workerPlist);
-    expect(instHuman.stdout).toContain("http://127.0.0.1:9070");
+    expect(instHuman.stdout).toContain("http://127.0.0.1:9080");
     expect(instHuman.stdout).toContain("dev.ryanthedev.sdd.worker");
 
     const instJson = await runCliInProcess(["daemon", "install", "--json"], {
@@ -283,14 +242,12 @@ describe("sdd daemon CLI", () => {
 
     const uninstallRes: LaunchAgentUninstallEntry[] = [
       { label: "dev.ryanthedev.sdd.worker", plist: installRes.workerPlist, bootedOut: true, removedPlist: true },
-      { label: "dev.ryanthedev.sdd.restate", plist: installRes.restatePlist, bootedOut: false, removedPlist: false },
     ];
     const uninstHuman = await runCliInProcess(["daemon", "uninstall"], {
       uninstallLaunchAgents: async () => uninstallRes,
     });
     expect(uninstHuman.code).toBe(0);
     expect(uninstHuman.stdout).toContain("dev.ryanthedev.sdd.worker: booted out, plist removed");
-    expect(uninstHuman.stdout).toContain("dev.ryanthedev.sdd.restate: not loaded, no plist");
 
     const uninstJson = await runCliInProcess(["daemon", "uninstall", "--json"], {
       uninstallLaunchAgents: async () => uninstallRes,
@@ -306,30 +263,27 @@ describe("sdd daemon CLI", () => {
         return Response.json({
           ok: true,
           version: "2.0.0",
-          services: ["QuotaPool", "Session", "RunWorkflow", "HarnessService"],
+          services: ["Session"],
         });
       }
-      if (path === "/restate/health") return new Response("ok", { status: 200 });
       return new Response("not found", { status: 404 });
     });
 
     const env = makeSubprocessEnv({
       SDD_DAEMON_HOST: "127.0.0.1",
       SDD_WORKER_PORT: String(server.port),
-      SDD_RESTATE_URL: `http://127.0.0.1:${server.port}`,
-      SDD_RESTATE_ADMIN_URL: "http://127.0.0.1:9070",
     });
 
     const okRes = await runCliSubprocess(["daemon", "status"], env);
     expect(okRes.code).toBe(0);
     expect(okRes.stdout).toContain("sdd daemon: healthy");
-    expect(okRes.stdout).toContain("http://127.0.0.1:9070");
+    expect(okRes.stdout).toContain(server.url.origin);
 
     const jsonRes = await runCliSubprocess(["daemon", "status", "--json"], env);
     expect(jsonRes.code).toBe(0);
     const parsed = JSON.parse(jsonRes.stdout) as DaemonManagerStatus;
     expect(parsed.healthy).toBe(true);
-    expect(parsed.adminUrl).toBe("http://127.0.0.1:9070");
+    expect(parsed.workerUrl).toBe(server.url.origin);
     expect(parsed.health.version).toBe("2.0.0");
 
     // Stop server so daemon is offline -> exits 1
@@ -382,22 +336,11 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
       updatedAtMs: 2000,
     };
     let turnStatus: "done" | "failed" = "done";
-    const workflowStatus: RunWorkflowStatus = {
-      status: "waiting_signal",
-      currentStep: "approval",
-      totalCostUsd: 0,
-      completedSteps: ["plan", "build"],
-      waitingFor: "signal:approve",
-      outputs: {},
-      error: null,
-    };
-
     const server = serveLocal(async (req) => {
       const path = new URL(req.url).pathname;
       if (path === "/healthz") {
-        return Response.json({ ok: true, version: "1.0.0", services: ["QuotaPool", "Session", "RunWorkflow", "HarnessService"] });
+        return Response.json({ ok: true, version: "1.0.0", services: ["Session"] });
       }
-      if (path === "/restate/health") return new Response("ok", { status: 200 });
 
       const rawBody = await req.text();
       let parsedBody: unknown = undefined;
@@ -410,7 +353,7 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
       }
       calls.push({ method: req.method, path, body: parsedBody });
 
-      if (path === "/Session/sess-1/turn") {
+      if (path === "/v1/sessions/sess-1/turn") {
         const result: SessionTurnResult = {
           sessionId: "sess-1",
           turn: {
@@ -430,29 +373,20 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
           quotaShifts: ["claude"],
           quotaWaitedMs: 0,
         };
-        return Response.json(result);
+        return Response.json({ ...result, ok: true, mode: "durable" });
       }
 
-      if (path === "/Session/sess-1/getState") {
-        return Response.json(sessionState);
+      if (path === "/v1/sessions/sess-1" && req.method === "GET") {
+        return Response.json({ ok: true, state: sessionState });
       }
 
-      if (path === "/Session/missing/getState") {
-        return Response.json(null);
+      if (path === "/v1/sessions/missing") {
+        return Response.json({ code: "unknown_session", error: "missing" }, { status: 404 });
       }
 
-      if (path === "/Session/sess-1/close") {
+      if (path === "/v1/sessions/sess-1" && req.method === "DELETE") {
         if (sessionState) sessionState = { ...sessionState, status: "closed" };
-        return new Response("", { status: 200 });
-      }
-
-      if (path === "/RunWorkflow/run-42/status") {
-        return Response.json(workflowStatus);
-      }
-
-      if (path === "/RunWorkflow/run-42/signal") {
-        const body = parsedBody as { name: string };
-        return Response.json({ ok: true, name: body.name });
+        return Response.json({ ok: true, closed: true });
       }
 
       return new Response("not found", { status: 404 });
@@ -461,8 +395,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     const env = makeSubprocessEnv({
       SDD_DAEMON_HOST: "127.0.0.1",
       SDD_WORKER_PORT: String(server.port),
-      SDD_RESTATE_URL: `http://127.0.0.1:${server.port}`,
-      SDD_RESTATE_ADMIN_URL: "http://127.0.0.1:9070",
     });
 
     return {
@@ -513,7 +445,7 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     expect(parsed.turn.summary).toBe("Looks good");
 
     expect(fake.calls).toHaveLength(1);
-    expect(fake.calls[0]?.path).toBe("/Session/sess-1/turn");
+    expect(fake.calls[0]?.path).toBe("/v1/sessions/sess-1/turn");
     expect(fake.calls[0]?.body).toEqual({
       prompt: "review diff",
       account: "work",
@@ -600,40 +532,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     expect(JSON.parse(closeJson.stdout)).toEqual({ sessionId: "sess-1", status: "closed" });
   });
 
-  test("sdd workflow status and sdd signal route through the running daemon", async () => {
-    const fake = startFakeDaemon();
-
-    const wfHuman = await runCliSubprocess(["workflow", "status", "run-42"], fake.env);
-    expect(wfHuman.code).toBe(0);
-    expect(wfHuman.stdout).toContain("workflow run-42: waiting_signal");
-    expect(wfHuman.stdout).toContain("Current step: approval");
-    expect(wfHuman.stdout).toContain("Completed:    plan, build");
-    expect(wfHuman.stdout).toContain("Waiting for:  signal:approve");
-
-    const wfJson = await runCliSubprocess(["workflow", "status", "run-42", "--json"], fake.env);
-    expect(wfJson.code).toBe(0);
-    expect((JSON.parse(wfJson.stdout) as RunWorkflowStatus).status).toBe("waiting_signal");
-
-    const sigWithPayload = await runCliSubprocess(
-      ["signal", "run-42", "approve", '{"approved":true,"by":"ryan"}', "--json"],
-      fake.env,
-    );
-    expect(sigWithPayload.code).toBe(0);
-    expect(JSON.parse(sigWithPayload.stdout)).toEqual({ ok: true, name: "approve", runId: "run-42" });
-
-    const sigCall1 = fake.calls.find((c) => c.path === "/RunWorkflow/run-42/signal");
-    expect(sigCall1?.body).toEqual({ name: "approve", payload: { approved: true, by: "ryan" } });
-
-    const sigNoPayload = await runCliSubprocess(["signal", "run-42", "continue"], fake.env);
-    expect(sigNoPayload.code).toBe(0);
-    expect(sigNoPayload.stdout.trim()).toBe('signal "continue" sent to workflow run-42');
-
-    const sigNegativeNum = await runCliSubprocess(["signal", "run-42", "delta", "-5", "--json"], fake.env);
-    expect(sigNegativeNum.code).toBe(0);
-    const sigCallLast = fake.calls[fake.calls.length - 1];
-    expect(sigCallLast?.body).toEqual({ name: "delta", payload: -5 });
-  });
-
   test("session, workflow, and signal report a clear error and exit 1 when daemon is offline", async () => {
     // Bind and immediately stop a server to guarantee an unused local port.
     const dead = serveLocal(() => new Response(""));
@@ -643,16 +541,12 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     const env = makeSubprocessEnv({
       SDD_DAEMON_HOST: "127.0.0.1",
       SDD_WORKER_PORT: String(port),
-      SDD_RESTATE_URL: `http://127.0.0.1:${port}`,
-      SDD_RESTATE_ADMIN_URL: "http://127.0.0.1:9070",
     });
 
     const cmds: string[][] = [
       ["session", "turn", "sess-1", "hello"],
       ["session", "status", "sess-1"],
       ["session", "close", "sess-1"],
-      ["workflow", "status", "run-42"],
-      ["signal", "run-42", "approve", '{"ok":true}'],
     ];
 
     for (const argv of cmds) {
@@ -705,7 +599,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     const res = await runCliSubprocess(["--help"], makeSubprocessEnv());
     expect(res.code).toBe(0);
     expect(res.stdout).toContain("daemon start|stop|status|install|uninstall [--json]");
-    expect(res.stdout).toContain("http://127.0.0.1:9070");
     expect(res.stdout).toContain("session turn <sessionId> <prompt>");
     expect(res.stdout).toContain("--on-quota fail|wait|fallback");
     expect(res.stdout).toContain("--handoff");
@@ -714,4 +607,12 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
     expect(res.stdout).toContain("workflow status <runId> [--json]");
     expect(res.stdout).toContain("signal <runId> <signalName> [jsonPayload] [--json]");
   });
+});
+
+test("retired commands fail explicitly without contacting a daemon", async () => {
+  for (const args of [["workflow", "start"], ["workflow", "status", "id"], ["signal", "id", "go"]]) {
+    const result = await runCliInProcess(args, { probeDaemonHealth: async () => { throw Error("unexpected probe"); } });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("unsupported");
+  }
 });

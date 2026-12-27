@@ -1,11 +1,18 @@
-import { handlers, object, TerminalError, type ObjectContext, type ObjectSharedContext } from "@restatedev/restate-sdk/fetch";
-import { remainingBudgetUsd, settledHarnessCostUsd, workflowBudgetError } from "../lib/spend-guard.ts";
+import { remainingBudgetUsd, settledHarnessCostUsd, turnBudgetError } from "../lib/spend-guard.ts";
 import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, targetFromDecision, type DaemonExecutor } from "./executor.ts";
 import {
   resolveDaemonConfig, type DaemonConfig, type ForkSeed, type HarnessDispatchInput,
   type RouteDecision, type RouteRequest, type RouteTarget, type SessionState, type SessionTurn,
   type SessionTurnRequest, type SessionTurnResult,
 } from "./types.ts";
+
+export class SessionError extends Error {
+  readonly code: number;
+  constructor(message: string, options?: { errorCode: number }) {
+    super(message);
+    this.code = options?.errorCode ?? 400;
+  }
+}
 
 // Only the durable operations used by the session, so handlers can run in memory too.
 interface Reader {
@@ -31,7 +38,7 @@ function step<T>(ctx: Writer, name: string, action: () => Promise<T>) {
       return await action();
     } catch (error) {
       if (error instanceof DaemonExecutorError) {
-        throw new TerminalError(error.message, error.code === "budget_refused" ? { errorCode: 402 } : undefined);
+        throw new SessionError(error.message, error.code === "budget_refused" ? { errorCode: 402 } : undefined);
       }
       throw error;
     }
@@ -52,7 +59,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
 
   async function fork(ctx: Reader, req: { targetSessionId?: string } = {}): Promise<ForkSeed> {
     const state = await getState(ctx);
-    if (!state) throw new TerminalError("Cannot fork an unknown session");
+    if (!state) throw new SessionError("Cannot fork an unknown session");
     return {
       targetSessionId: req.targetSessionId, turns: state.turns, cwd: state.cwd,
       profile: state.profile, adapter: state.currentAdapter, account: state.currentAccount, vendorSessionId: state.vendorSessionId,
@@ -67,8 +74,8 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
 
   async function turn(ctx: Writer, req: SessionTurnRequest): Promise<SessionTurnResult> {
     const state = await getState(ctx) ?? await initialState(ctx, req.cwd);
-    if (state.status === "closed") throw new TerminalError("Session is closed");
-    if (req.cwd !== undefined && req.cwd !== state.cwd) throw new TerminalError("Session cwd mismatch");
+    if (state.status === "closed") throw new SessionError("Session is closed");
+    if (req.cwd !== undefined && req.cwd !== state.cwd) throw new SessionError("Session cwd mismatch");
 
     const index = state.turns.length + 1;
     let profile = state.profile ?? req.profile;
@@ -77,7 +84,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       const decision = await step(ctx, request.exclude ? "route-fallback" : "route", () => exec.route(request));
       const target = targetFromDecision(decision);
       if (!target || request.exclude?.includes(targetKey(target))) {
-        throw new TerminalError("No healthy session target: " + decision.reason);
+        throw new SessionError("No healthy session target: " + decision.reason);
       }
       profile = decision.profile;
       billingTier = decision.tier;
@@ -111,8 +118,9 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     function dispatchInput(destination: RouteTarget): HarnessDispatchInput {
       const resuming = !handedOffFrom && sameDestination(destination);
       const resume = resuming ? state.vendorSessionId : undefined;
-      if (resuming && !resume) throw new TerminalError("Cannot resume session without a vendor session id");
+      if (resuming && !resume) throw new SessionError("Cannot resume session without a vendor session id");
       return {
+        ...(req.callerDepth !== undefined && { callerDepth: req.callerDepth }),
         ...destination, cwd: state.cwd, timeoutMs: req.timeoutMs, stateful: true,
         prompt: handedOffFrom ? buildHandoffPrompt(state.turns, req.prompt) : req.prompt,
         ...(resume ? { resumeSessionId: resume } : destination.adapter === "claude" ? { sessionId: ctx.rand.uuidv4() } : {}),
@@ -123,18 +131,18 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     let costUsd = 0;
     const dispatch = async (name: string) => {
       const result = await step(ctx, name, async () => {
-        const tier = req.workflowBudget ? billingTier ?? exec.sessionBillingTier?.(input.adapter) : undefined;
-        const limit = req.workflowBudget?.remainingUsd;
+        const tier = req.turnBudget ? billingTier ?? exec.sessionBillingTier?.(input.adapter) : undefined;
+        const limit = req.turnBudget?.remainingUsd;
         let attempt = input;
         if (limit !== undefined) {
           const remaining = remainingBudgetUsd(limit, costUsd);
-          const error = workflowBudgetError(remaining, exec.estimateHarnessCost?.(input));
-          if (error) throw new TerminalError(error, { errorCode: 402 });
+          const error = turnBudgetError(remaining, exec.estimateHarnessCost?.(input));
+          if (error) throw new SessionError(error, { errorCode: 402 });
           attempt = { ...input, maxCostUsd: remaining };
         }
         return { ...await exec.executeHarness(attempt), billingTier: tier };
       });
-      if (req.workflowBudget) costUsd += settledHarnessCostUsd(result);
+      if (req.turnBudget) costUsd += settledHarnessCostUsd(result);
       return result;
     };
     let output = await dispatch(`turn-${index}`);
@@ -152,7 +160,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
         const reset = Math.max(pool.cooldownUntilMs ?? 0, ...pool.windows
           .filter(window => window.usedPercent >= 100).map(window => window.resetsAtMs ?? 0));
         quotaWaitedMs = parseQuotaWaitMs(output.summary, reset, now) ?? Math.min(config.pollIntervalMs, config.maxQuotaWaitMs);
-        if (quotaWaitedMs > config.maxQuotaWaitMs) throw new TerminalError("Quota reset exceeds maxQuotaWaitMs");
+        if (quotaWaitedMs > config.maxQuotaWaitMs) throw new SessionError("Quota reset exceeds maxQuotaWaitMs");
         ctx.set("state", { ...state, profile, status: "waiting_quota", updatedAtMs: now });
         try {
           await ctx.sleep(quotaWaitedMs);
@@ -172,7 +180,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       }
     } catch (error) {
       // A rejected retry must still return the earlier attempt's settled spend.
-      if (!(error instanceof TerminalError) || error.code !== 402 || !req.workflowBudget || !costUsd) throw error;
+      if (!(error instanceof SessionError) || error.code !== 402 || !req.turnBudget || !costUsd) throw error;
       input = primaryInput;
       handedOffFrom = primaryHandoff;
       output = { ...output, summary: error.message, errorCode: "unknown" };
@@ -191,22 +199,9 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     });
     return {
       sessionId: ctx.key, turn, handoff: !!handedOffFrom, quotaShifts, quotaWaitedMs,
-      ...(req.workflowBudget ? { costUsd } : {}),
+      ...(req.turnBudget ? { costUsd } : {}),
     };
   }
 
   return { getState, fork, close, turn };
-}
-
-export function createSessionObject(exec: DaemonExecutor, options: Partial<DaemonConfig> = {}) {
-  const session = createSessionHandlers(exec, options);
-  return object({
-    name: "Session",
-    handlers: {
-      getState: handlers.object.shared((ctx: ObjectSharedContext) => session.getState(ctx)),
-      fork: handlers.object.shared((ctx: ObjectSharedContext, req: { targetSessionId?: string }) => session.fork(ctx, req)),
-      turn: (ctx: ObjectContext, req: SessionTurnRequest) => session.turn(ctx, req),
-      close: (ctx: ObjectContext) => session.close(ctx),
-    },
-  });
 }

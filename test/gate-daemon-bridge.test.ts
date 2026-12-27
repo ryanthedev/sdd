@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
+import { emptyQuotaProbeRecord } from "./quota-fixture.ts";
 import { snapshotToPoolState } from "../src/daemon/executor.ts";
 import { readQuotaSamples } from "../src/lib/credit-policy.ts";
 import { clearLimitsCache } from "../src/lib/limits.ts";
@@ -11,7 +11,6 @@ import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 
 let rt: Runtime;
 const args = { adapter: "codex", candidates: ["codex"] };
-const originalUrl = process.env.SDD_RESTATE_URL;
 
 beforeEach(() => {
   clearLimitsCache();
@@ -33,8 +32,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (originalUrl === undefined) delete process.env.SDD_RESTATE_URL;
-  else process.env.SDD_RESTATE_URL = originalUrl;
   clearLimitsCache();
   rmSync(rt.adaptersDir, { recursive: true });
 });
@@ -51,27 +48,9 @@ function warm(spendControlReached = false, exhaustedBucket = false) {
       }] : []),
     ],
   }, undefined, now);
-  return { ...emptyQuotaPoolObjectState("codex"), snapshot, lastRefreshedAt: now };
+  return { ...emptyQuotaProbeRecord("codex"), snapshot, lastRefreshedAt: now };
 }
 
-test("warm Restate ingress supplies quota without a local probe", async () => {
-  const paths: string[] = [];
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    paths.push(new URL(req.url).pathname);
-    return Response.json(warm());
-  } });
-  try {
-    process.env.SDD_RESTATE_URL = server.url.href;
-    const decision = await runGate(rt, args);
-    expect(paths).toEqual(["/QuotaPool/codex/getState"]);
-    expect(readQuotaSamples(rt.quotaSamplesPath)[0]?.windows["5h"]?.pct).toBe(35);
-    expect(decision.candidates[0]?.headroomPct).toBe(65);
-    expect((await runGate(rt, { ...args, cachedOnly: true })).candidates[0]?.headroomPct).toBeNull();
-    expect(paths).toHaveLength(1);
-  } finally {
-    server.stop(true);
-  }
-});
 
 test("daemon preserves spend control stops", async () => {
   const daemonClient = { getQuotaPoolState: async () => warm(true) };
@@ -98,7 +77,7 @@ test("offline, empty and stalled reads return the local decision", async () => {
   let calls = 0;
   for (const read of [
     async () => { throw new Error("offline"); },
-    async () => emptyQuotaPoolObjectState("codex"),
+    async () => emptyQuotaProbeRecord("codex"),
     async () => {
       const state = warm();
       state.snapshot.probedAtMs -= state.pollIntervalMs + 1;
@@ -145,14 +124,13 @@ test("invalid daemon poll intervals force local quota reads", async () => {
 });
 
 test("harness service loads first in a fresh Bun process", () => {
-  const result = Bun.spawnSync([process.execPath, "-e", 'import "./src/daemon/harness-service.ts"'], {
+  const result = Bun.spawnSync([process.execPath, "-e", 'import "./src/daemon/local-state.ts"'], {
     cwd: join(import.meta.dir, ".."),
   });
   expect(result.exitCode, result.stderr.toString()).toBe(0);
 });
 
 test("isolated state paths skip implicit localhost probes", async () => {
-  delete process.env.SDD_RESTATE_URL;
   const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(Response.json(warm()));
   try {
     const decision = await runGate(rt, args);
@@ -185,7 +163,7 @@ test("warm pool reads preserve window bucket identity and slot", async () => {
   expect(snapshot.gate?.bucketIds).toEqual(["codex", "codex", "codex_bengalfox"]);
   expect(snapshot.gate?.slots).toEqual(["primary", "secondary", "primary"]);
   // JSON round-trip, as the Restate journal does.
-  const state = JSON.parse(JSON.stringify({ ...emptyQuotaPoolObjectState("codex"), snapshot, lastRefreshedAt: now }));
+  const state = JSON.parse(JSON.stringify({ ...emptyQuotaProbeRecord("codex"), snapshot, lastRefreshedAt: now }));
   const read = await warmSnapshot({ getQuotaPoolState: async () => state },
     { adapter: "codex", kind: "ambient", poolKey: "codex", extraArgs: [] });
   expect(read?.snapshot.windows.map((w) => [w.name, w.bucketId, w.slot, w.windowMinutes])).toEqual([
@@ -197,7 +175,29 @@ test("warm pool reads preserve window bucket identity and slot", async () => {
   // Identity-less harnesses and older journals keep the old shape exactly.
   const plain = snapshotToPoolState({ ...base, windows: [{ name: "5h", usedPercent: 1, resetsAt: null, windowMinutes: 300 }] }, undefined, now);
   expect(plain.gate).toEqual({ plan: "plus", spendControlReached: false, windowMinutes: [300] });
-  const legacy = await warmSnapshot({ getQuotaPoolState: async () => ({ ...emptyQuotaPoolObjectState("codex"), snapshot: plain, lastRefreshedAt: now }) },
+  const legacy = await warmSnapshot({ getQuotaPoolState: async () => ({ ...emptyQuotaProbeRecord("codex"), snapshot: plain, lastRefreshedAt: now }) },
     { adapter: "codex", kind: "ambient", poolKey: "codex", extraArgs: [] });
   expect(legacy?.snapshot.windows).toEqual([{ name: "5h", usedPercent: 1, resetsAt: null, windowMinutes: 300 }]);
 });
+
+test("a fresh daemon sign-in failure cannot be overridden by a healthy local probe", async () => {
+  const daemonClient = { getQuotaPoolState: async () => ({ ...warm(), limitsError: "Please sign in to view account usage" }) };
+  const result = await runGate(rt, { ...args, daemonClient });
+  expect(result.allow).toBe(false);
+  expect(result.candidates[0]).toMatchObject({ status: "STOP", reason: "auth_required" });
+});
+
+test("gate reads warm SQLite quota without a local probe", async () => {
+  const db = openStateDb(stateDbPath(rt.quotaSamplesPath!));
+  try {
+    db.run("INSERT INTO quota_probes VALUES (?,?,?)", ["codex", 180000, JSON.stringify(warm().snapshot)]);
+    const decision = await runGate(rt, args);
+    expect(readQuotaSamples(rt.quotaSamplesPath)[0]?.windows["5h"]?.pct).toBe(35);
+    expect(decision.candidates[0]?.headroomPct).toBe(65);
+    expect((await runGate(rt, { ...args, cachedOnly: true })).candidates[0]?.headroomPct).toBe(65);
+    db.run("UPDATE quota_probes SET data=?", [JSON.stringify({ ...warm().snapshot, error: "Please sign in" })]);
+    const cached = await runGate(rt, { ...args, cachedOnly: true });
+    expect(cached.candidates[0]).toMatchObject({ status: "STOP", reason: "auth_required" });
+  } finally { db.close(); }
+});
+import { openStateDb, stateDbPath } from "../src/lib/state-db.ts";

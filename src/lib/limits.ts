@@ -1,3 +1,4 @@
+import { isAuthFailure } from "./error-classify.ts";
 /**
  * Account-limits reader — performs the `LimitsProbe` an adapter declares and
  * returns a normalized `UsageSnapshot`.
@@ -223,6 +224,10 @@ async function performRead(
       : await requestJsonRpc(probe.binary, probe.args, probe.method, timeoutMs, null, adapter.envAllowlist, opts);
   if (!raw.ok) return remember(key, { ok: false, error: redactSecrets(raw.error) }, gen);
 
+  if (probe.transport !== "cli-stdout" && isAuthFailure(JSON.stringify(raw.result) ?? "", false)) {
+    return remember(key, { ok: false, error: "auth_required" }, gen);
+  }
+
   // A vendor payload that shifts shape must degrade, not explode: parseLimits is
   // contracted to tolerate junk, but it is third-party-ish code from the
   // adapters dir, so a throw is contained here too.
@@ -447,6 +452,11 @@ export async function runCliStdout(
       readBoundedReader(stderrReader, STDERR_CAP, true),
       child.exited,
     ]);
+    for (const output of [stdoutRes.text, stderrRes.text]) {
+      if (isAuthFailure(output, false)) {
+        return { ok: false, error: `auth_required: ${redactSecrets(output.trim()).slice(0, 300)}` };
+      }
+    }
     if (stdoutRes.error) {
       return { ok: false, error: `${binary} stdout read error: ${stdoutRes.error}` };
     }

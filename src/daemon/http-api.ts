@@ -1,17 +1,9 @@
 /**
  * Local HTTP/JSON API — `/v1/*` routes over the same Runtime the MCP tools use.
  *
- * `createHttpApiHandler(deps).handle(request)` answers every `/v1/...` request
- * and returns `null` for anything else (without touching the body), so a
- * caller can mount it in front of `/healthz` and the Restate endpoint handler
- * and leave those routes exactly as they were.
- *
  * Delegation, never re-implementation:
  * - gate → `runGate`; decide → the `decide` tool (in-process `runDecisionBatch`);
  *   dispatch / ensemble / jobs → the matching MCP tool handlers over `deps.runtime`.
- * - sessions / workflows → the injected daemon client (`deps.daemon`). There is
- *   NO in-process fallback here: a missing client or an unreachable Restate
- *   ingress is a 503, never a silent standalone turn.
  *
  * Request hygiene, in order: `/v1/` prefix (else `null`) → strict path-segment
  * decoding (400) → route match (404) → method (405 + `Allow`) → bounded
@@ -31,7 +23,6 @@
 import { buildOverview, type SddOverview } from "../lib/overview.ts";
 import { discoverPlugins, inspectPlugins, pluginDefaults } from "../lib/plugins.ts";
 import { isAbsolute } from "node:path";
-import { HttpCallError } from "@restatedev/restate-sdk-clients";
 import { z } from "zod";
 import { accountNameSchema } from "../lib/accounts.ts";
 import { accountMetadata, UnknownAccount, useAccount } from "../tools/accounts.ts";
@@ -42,7 +33,9 @@ import type { JobEvent } from "../lib/jobs.ts";
 import { log } from "../lib/log.ts";
 import { hasModelDiscovery } from "../lib/models.ts";
 import { effectiveWeight, targetKey } from "../lib/task-profiles.ts";
-import { readVersion } from "../register.ts";
+import { timingSafeEqual } from "node:crypto";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { createHttpMcpServer, readVersion } from "../register.ts";
 import { createCancelTool } from "../tools/cancel.ts";
 import { createDecideTool, inputShape as decideInputShape, type DecideToolDeps } from "../tools/decide.ts";
 import { createDispatchTool, inputShape as dispatchInputShape } from "../tools/dispatch.ts";
@@ -54,8 +47,8 @@ import { listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { ToolResult } from "../tools/shared.ts";
 import { createWaitTool, inputShape as waitInputShape } from "../tools/wait.ts";
 import { stepSchema } from "../tools/workflow.ts";
+import { SessionError } from "./session.ts";
 import { DAEMON_SERVICE_NAMES, type DaemonClient } from "./client.ts";
-import type { RunWorkflowInput, RunWorkflowStatus } from "./run-workflow.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "./types.ts";
 
 // ── Public types ────────────────────────────────────────────────────────────
@@ -69,20 +62,36 @@ export const MAX_HTTP_WAIT_MS = 600_000;
 /** Max length of a decoded path parameter (job / session / run id). */
 export const MAX_PATH_PARAM_LENGTH = 256;
 
-/** The narrow daemon-client slice the session / workflow routes call. `DaemonClient` satisfies it as-is. */
+/** The narrow daemon-client slice the session routes call. `DaemonClient` satisfies it as-is. */
 export type HttpApiDaemonClient = Pick<
   DaemonClient,
-  "sessionTurn" | "getSessionState" | "closeSession" | "submitRun" | "runStatus" | "signalRun"
+  "sessionTurn" | "getSessionState" | "closeSession"
 >;
 
+// Match the literal authority before URL parsing can normalize aliases or userinfo.
+function localAuthority(value: string): boolean {
+  const match = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?$/i.exec(value);
+  return match !== null && (match[1] === undefined || Number(match[1]) <= 65535);
+}
+
+export function localHeaders(headers: Headers): boolean {
+  if (!localAuthority(headers.get("host") ?? "")) return false;
+  const origin = headers.get("origin");
+  if (origin === null) return true;
+  const match = /^https?:\/\/(.+)$/i.exec(origin);
+  return match !== null && localAuthority(match[1]!);
+}
+
 export interface HttpApiDeps {
+  /** Bearer secret for /mcp. An absent secret disables access. */
+  mcpToken?: string;
   /** The Runtime every job-shaped route delegates to (JobStore, adapters dir, state paths). */
   runtime: Runtime;
-  /** Restate-backed client for sessions / workflows. Undefined = not configured → 503 on those routes. */
+  /** Session store. Undefined = not configured → 503 on those routes. */
   daemon?: HttpApiDaemonClient;
   /** Version reported by GET /v1/health. Defaults to the plugin manifest version. */
   version?: string;
-  /** Services reported by GET /v1/health. Defaults to the daemon's four services. */
+  /** Services reported by GET /v1/health. Defaults to the worker's services. */
   services?: readonly string[];
   /** Max request body bytes (default 4 MiB). Larger bodies are refused with 413. */
   maxBodyBytes?: number;
@@ -245,7 +254,7 @@ export interface WorkflowStartResponse {
   invocationId: string;
 }
 
-export interface WorkflowStatusResponse extends RunWorkflowStatus {
+export interface WorkflowStatusResponse {
   ok: true;
   runId: string;
 }
@@ -310,6 +319,7 @@ const quotaPolicySchema = z.enum(["fail", "wait", "fallback"]);
 
 export const sessionTurnRequestSchema = z
   .object({
+    callerDepth: dispatchRequestSchema.shape.callerDepth,
     prompt: z.string().min(1),
     adapter: z.string().min(1).optional(),
     account: accountNameSchema.optional(),
@@ -754,22 +764,14 @@ function profilesReport(rt: Runtime): ProfilesResponse {
 
 // ── Daemon call wrapper ─────────────────────────────────────────────────────
 
-const DAEMON_NOT_CONFIGURED = "sdd daemon (Restate) is not configured for this API";
+const DAEMON_NOT_CONFIGURED = "sdd session store is not configured for this API";
 
-/**
- * Run one daemon call. Upstream text is never echoed: the detail goes to the
- * stderr log and the caller gets a fixed message. An upstream 404 is a 404; any
- * other upstream status is a 502; a transport failure (unreachable ingress) is a 503.
- */
+/** Do not expose session storage errors to clients. */
 async function daemonCall<T>(label: string, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (e) {
-    if (e instanceof HttpCallError) {
-      log(`http-api: daemon ${label} failed with upstream status ${e.status}`);
-      if (e.status === 404) throw new HttpError(404, "not_found", `daemon reported ${label} target not found`);
-      throw new HttpError(502, "daemon_error", `daemon ${label} failed (upstream status ${e.status})`);
-    }
+    if (e instanceof SessionError) throw new HttpError(e.code, "session_failed", e.message);
     log(redactSecrets(`http-api: daemon ${label} unreachable: ${e instanceof Error ? e.message : String(e)}`));
     throw new HttpError(503, "daemon_unavailable", `sdd daemon is unreachable for ${label}`);
   }
@@ -1076,6 +1078,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     const sessionId = param(ctx, "id");
     const args: SessionTurnHttpRequest = parseWith(sessionTurnRequestSchema, await body(ctx));
     const daemon = requireDaemon();
+    ctx.peer?.timeout?.(ctx.request, 0);
     const req: SessionTurnRequest = { ...args };
     const result = await daemonCall("session turn", () => daemon.sessionTurn(sessionId, req));
     const out: SessionTurnResponse = { ...result, ok: true, mode: "durable" };
@@ -1101,53 +1104,9 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     return json(200, { ok: true, sessionId, closed: true });
   };
 
-  const workflowStart: RouteHandler = async (ctx) => {
-    const runId = param(ctx, "id");
-    const args: WorkflowStartRequest = parseWith(workflowStartRequestSchema, await body(ctx));
-    const seen = new Set<string>();
-    for (const step of args.steps) {
-      if (seen.has(step.key)) throw new HttpError(400, "invalid_request", `duplicate step key "${step.key}"`);
-      seen.add(step.key);
-      if (step.kind === "decide") {
-        const cwd = step.cwd ?? args.cwd;
-        const usesLocalPaths = step.items.some((item) =>
-          item.parts.some((part) => "source" in part && part.source.kind === "path"),
-        );
-        if (usesLocalPaths && (!cwd || !isAbsolute(cwd))) {
-          throw new HttpError(400, "cwd_required", `decide step "${step.key}" requires an absolute step or workflow cwd for local media`);
-        }
-      }
-    }
-    const daemon = requireDaemon();
-    const input: RunWorkflowInput = {
-      steps: args.steps,
-      ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-      ...(args.maxTotalCostUsd !== undefined ? { maxTotalCostUsd: args.maxTotalCostUsd } : {}),
-      ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
-    };
-    const invocationId = await daemonCall("workflow start", () => daemon.submitRun(runId, input));
-    const out: WorkflowStartResponse = { ok: true, runId, invocationId };
-    return json(202, out);
-  };
 
-  const workflowGet: RouteHandler = async (ctx) => {
-    refuseQuery(ctx);
-    const runId = param(ctx, "id");
-    const daemon = requireDaemon();
-    const status = await daemonCall("workflow status", () => daemon.runStatus(runId));
-    const out: WorkflowStatusResponse = { ...status, ok: true, runId };
-    return json(200, out);
-  };
-
-  const workflowSignal: RouteHandler = async (ctx) => {
-    const runId = param(ctx, "id");
-    const args: WorkflowSignalRequest = parseWith(workflowSignalRequestSchema, await body(ctx));
-    const daemon = requireDaemon();
-    const res = await daemonCall("workflow signal", () =>
-      daemon.signalRun(runId, { name: args.name, ...(args.payload !== undefined ? { payload: args.payload } : {}) }),
-    );
-    return json(200, { ok: true, runId, signal: res.name });
-  };
+  const unsupported: RouteHandler = async () =>
+    fail(501, "unsupported", "Workflow and signal execution has been retired");
 
   const routes: Route[] = [
     compileRoute("/v1/health", { GET: health }),
@@ -1170,9 +1129,9 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/sessions/:id/turn", { POST: sessionTurn }),
     compileRoute("/v1/sessions/:id/turns", { POST: sessionTurn }),
     compileRoute("/v1/sessions/:id", { GET: sessionGet, DELETE: sessionDelete }),
-    compileRoute("/v1/workflows/:id/start", { POST: workflowStart }),
-    compileRoute("/v1/workflows/:id", { GET: workflowGet }),
-    compileRoute("/v1/workflows/:id/signal", { POST: workflowSignal }),
+    compileRoute("/v1/workflows/:id/start", { POST: unsupported }),
+    compileRoute("/v1/workflows/:id", { GET: unsupported }),
+    compileRoute("/v1/workflows/:id/signal", { POST: unsupported }),
   ];
 
   const endpoints: HttpApiEndpoint[] = routes.flatMap((r) => allowedMethods(r).map((method) => ({ method, path: r.path })));
@@ -1202,8 +1161,30 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
       } catch {
         return null;
       }
-      if (!url.pathname.startsWith(HTTP_API_PREFIX)) return null;
       try {
+        if (url.pathname === "/mcp") {
+          if (!localHeaders(request.headers)) return remoteClientRefused();
+          const token = deps.mcpToken ?? process.env.SDD_MCP_TOKEN;
+          const provided = Buffer.from(request.headers.get("authorization") ?? "");
+          const expected = Buffer.from(`Bearer ${token}`);
+          if (!token?.trim() || provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+            return fail(401, "unauthorized", "MCP bearer token required", { headers: { "www-authenticate": "Bearer" } });
+          }
+          if (request.method !== "POST") return fail(405, "method_not_allowed", "POST required", { headers: { allow: "POST" } });
+          const parsedBody = await readJsonObject(request, maxBodyBytes);
+          const server = createHttpMcpServer(rt, parsedBody);
+          const transport = new WebStandardStreamableHTTPServerTransport({
+            sessionIdGenerator: undefined, enableJsonResponse: true,
+          });
+          peer?.timeout?.(request, 0);
+          try {
+            await server.connect(transport);
+            return await transport.handleRequest(request, { parsedBody });
+          } finally {
+            await server.close();
+          }
+        }
+        if (!url.pathname.startsWith(HTTP_API_PREFIX)) return null;
         return await route(request, url, peer);
       } catch (e) {
         if (e instanceof HttpError) return fail(e.status, e.code, e.message, { headers: e.headers });

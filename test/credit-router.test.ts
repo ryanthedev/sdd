@@ -29,6 +29,7 @@ import {
   mergeRouterConfig,
   type QuotaSample,
   readQuotaSamples,
+  readPacingSamples,
   usedInWindow,
 } from "../src/lib/credit-policy.ts";
 import { clearLimitsCache, readAdapterLimits } from "../src/lib/limits.ts";
@@ -1126,4 +1127,67 @@ describe("review regressions: empty Codex buckets and tier-scoped account groups
     expect(d).toMatchObject({ adapter: "claude", account: "rtd", tier: "prepaid", accountStrategy: "capacity" });
     expect(d.accountNote).toBe("claude@rtd 6.50u usable (75%, max_20x) vs claude@omniping 0.78u · capacity");
   });
+});
+
+test("explicit CLI login failures stop AGY and route to a healthy alternative", async () => {
+  for (const script of [
+    'console.log("Please sign in to view account usage")',
+    'console.error("authentication failed")',
+    'console.log("You are not logged in")',
+    'console.log("missing login"); console.error("unavailable"); process.exit(1)',
+  ]) {
+    const result = await readAdapterLimits({
+      name: "agy",
+      readLimits: { transport: "cli-stdout", binary: process.execPath, args: ["-e", script] },
+      parseLimits: claude.parseLimits,
+    }, { refresh: true });
+    if (result.ok) throw new Error("unexpected quota success");
+    const decision = evaluateGate({
+      preferredAdapter: "auto", samples: [], config: DEFAULT_ROUTER_CONFIG, nowMs: Date.now(),
+      observations: [
+        { adapter: "agy", binaryPresent: true, limitsError: result.error },
+        { adapter: "codex", binaryPresent: true },
+      ],
+    });
+    expect(decision.candidates.find(c => c.adapter === "agy")).toMatchObject({
+      status: "STOP", healthy: false, reason: "auth_required", policyRefusal: true,
+    });
+    expect(decision.recommendedAdapter).toBe("codex");
+  }
+});
+
+test("SQLite quota sample queries deduplicate per pool and evict expired history", async () => {
+  const { Database } = await import("bun:sqlite");
+  const dir = freshDir();
+  const path = join(dir, "quota-samples.jsonl");
+  const snapshot = {
+    ...claude.parseLimits("Current week (all models): 3% used"),
+    adapter: "claude", fetchedAt: 100_000,
+  };
+  appendQuotaSample(snapshot, path);
+  const later = { ...snapshot, fetchedAt: 16 * 86_400_000 };
+  for (const pool of ["claude@a", "claude@a", "claude@b"]) appendQuotaSample(later, path, pool);
+  expect(readQuotaSamples(path).map(sample => sample.adapter)).toEqual(["claude@a", "claude@b"]);
+  expect(readQuotaSamples(path, later.fetchedAt / 1000 + 1)).toEqual([]);
+  const db = new Database(join(dir, "sdd.db"), { readonly: true });
+  try {
+    expect(db.query("SELECT count(*) n FROM quota_samples").get()).toEqual({ n: 2 });
+  } finally {
+    db.close();
+  }
+});
+
+test("SQLite pacing query retains sparse window baselines and isolates accounts", () => {
+  const path = join(freshDir(), "samples.jsonl");
+  for (const [t, window] of [[1, "all models"], [2, "Fable"], [3, "all models"], [4, "all models"]] as const) {
+    const snapshot = {
+      ...claude.parseLimits(`Current week (${window}): ${t}% used`),
+      adapter: "claude", fetchedAt: t * 1000,
+    };
+    appendQuotaSample(snapshot, path, "claude@a");
+    appendQuotaSample(snapshot, path, "claude@b");
+  }
+  const samples = readPacingSamples(path, ["claude@a"], 4);
+  expect(samples.map(s => s.t)).toEqual([2, 3, 4]);
+  expect(samples.every(s => s.adapter === "claude@a")).toBe(true);
 });

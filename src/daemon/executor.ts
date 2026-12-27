@@ -1,12 +1,13 @@
+import { isAuthFailure } from "../lib/error-classify.ts";
 /**
  * DaemonExecutor — the one outbound port the durable daemon services depend on.
  *
- * Every Restate service (sessions, quota pools, workflows, ensembles) talks to
+ * The worker talks to
  * the outside world ONLY through this interface: probing quota, running a
  * harness to completion, routing, recording cooldowns and route commits, and
  * listing adapters. Each method is async and takes/returns plain JSON data
  * (see `./types.ts`), so a test can hand a service a hand-rolled object literal
- * and drive it deterministically — no CLI spawn, no restate-server.
+ * and drive it deterministically — no CLI spawn.
  *
  * `createRuntimeExecutor` is the production bridge onto sdd's existing
  * machinery (Runtime, JobStore, runGate, readAdapterLimits, recordCooldown,
@@ -197,16 +198,15 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       const account = pool.account ? resolveAccount(loadOptionalAccounts(rt.accountsConfigPath), pool.adapter, pool.account) : undefined;
       const lim = await readAdapterLimits(adapter, { ...account, refresh: probeOpts.refresh === true });
       if (!lim.ok) {
-        // An unreadable meter is UNKNOWN, not exhausted: health rests on cooldowns only,
-        // and the error is surfaced so a service never mistakes it for headroom.
+        const auth = isAuthFailure(lim.error);
         return {
           adapter: adapterName,
-          healthy: cooldown === undefined,
+          healthy: !auth && cooldown === undefined,
           headroomPct: null,
           windows: [],
           limitReached: null,
           cooldownUntilMs,
-          reason: cooldown ? cooldown.reason : `limits probe failed: ${lim.error}`,
+          reason: auth ? "auth_required" : cooldown ? cooldown.reason : `limits probe failed: ${lim.error}`,
           probedAtMs,
           error: lim.error,
         };
@@ -273,6 +273,7 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
 
       const dispatchOpts: DispatchOpts = {
         ...dispatchMedia(input),
+        ...(input.callerDepth !== undefined && { callerDepth: input.callerDepth }),
         ...(input.account && { account: input.account }),
         ...(input.params !== undefined ? { params: input.params } : {}),
         ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),

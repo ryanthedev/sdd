@@ -1,7 +1,7 @@
 /**
  * MCP server construction. Builds an McpServer, registers the seventeen tools
  * (dispatch/ensemble/status/result/wait/cancel/list_adapters/list_jobs/list_models/check_adapter/usage/gate/
- * preflight, the daemon-backed session/workflow, and the in-process decide) over one shared Runtime
+ * preflight, the daemon-backed session and retired workflow stub, and the in-process decide) over one shared Runtime
  * (JobStore + adapters dir), and connects the stdio transport. Imported
  * dynamically by server.ts so a missing node_modules yields a clear startup
  * error instead of a cryptic module-resolution stack.
@@ -12,7 +12,8 @@
 import { readVersion } from "./lib/version.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { z } from "zod";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
 import { defaultAccountsConfigPath } from "./lib/accounts.ts";
 import { defaultCooldownPath } from "./lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "./lib/credit-policy.ts";
@@ -59,26 +60,21 @@ type RegisteredTool = {
   invoke: (args: unknown, extra?: ToolExtra) => Promise<ToolResult>;
 };
 
-/**
- * Compile-time bridge from a typed ToolModule to the registration list: the
- * one `as` cast here is the runtime trust boundary — the MCP SDK has already
- * validated `args` against this same `inputShape` before invoking `invoke`.
- */
 function defineTool<Shape extends z.ZodRawShape>(mod: ToolModule<Shape>): RegisteredTool {
   return {
     name: mod.name,
     title: mod.title,
     description: mod.description,
     inputShape: mod.inputShape,
-    invoke: (args: unknown, extra?: ToolExtra) => mod.handler(args as z.output<z.ZodObject<Shape>>, extra),
+    invoke: (args: unknown, extra?: ToolExtra) => mod.handler(z.object(mod.inputShape).parse(args), extra),
   };
 }
 
 /** Build the seventeen registration records over one shared Runtime. */
-function buildTools(rt: Runtime): RegisteredTool[] {
+function buildTools(rt: Runtime, context?: { cwd: string; callerDepth: number }): RegisteredTool[] {
   return [
-    defineTool(createDispatchTool(rt)),
-    defineTool(createEnsembleTool(rt)),
+    defineTool(createDispatchTool(rt, context)),
+    defineTool(createEnsembleTool(rt, context?.callerDepth)),
     defineTool(createStatusTool(rt)),
     defineTool(createResultTool(rt)),
     defineTool(createWaitTool(rt)),
@@ -86,15 +82,50 @@ function buildTools(rt: Runtime): RegisteredTool[] {
     defineTool(createListAdaptersTool(rt)),
     defineTool(createListJobsTool(rt)),
     defineTool(createListModelsTool(rt)),
-    defineTool(createCheckTool(rt)),
+    defineTool(createCheckTool(rt, context?.callerDepth)),
     defineTool(createUsageTool(rt)),
     defineTool(createGateTool(rt)),
     defineTool(createPreflightTool(rt)),
-    defineTool(createSessionTool(rt)),
+    defineTool(createSessionTool(rt, { callerDepth: context?.callerDepth })),
     defineTool(createWorkflowTool(rt)),
-    defineTool(createDecideTool(rt)),
+    defineTool(createDecideTool(rt, context && { cwd: () => context.cwd })),
     defineTool(createAccountsTool(rt)),
   ];
+}
+
+const callerContext = z.object({
+  cwd: z.string().refine(isAbsolute, "cwd must be an absolute path"),
+  callerDepth: z.number().int().nonnegative().safe(),
+});
+
+export function createHttpMcpServer(runtime: Runtime, message: unknown): McpServer {
+  const server = new McpServer({ name: "sdd", version: readVersion() }, { instructions: INSTRUCTIONS });
+  // One JSON-RPC message per transport. The SDK validates these required fields
+  // against the same schema before any handler can run.
+  const call = z.object({ params: z.object({ arguments: callerContext }) }).safeParse(message);
+  registerTools(server, runtime, true, call.data?.params.arguments);
+  return server;
+}
+
+function registerTools(server: McpServer, runtime: Runtime, http = false, context?: z.output<typeof callerContext>) {
+  const tools = buildTools(runtime, context);
+
+  for (const tool of tools) {
+    server.registerTool(
+      tool.name,
+      { title: tool.title, description: tool.description, inputSchema: http ? { ...tool.inputShape, ...callerContext.shape } : tool.inputShape },
+      async (args, extra) => {
+        try {
+          return await tool.invoke(args, extra);
+        } catch (e) {
+          log(`${tool.name} failed:`, friendlyMessage(e));
+          return { isError: true, content: [{ type: "text" as const, text: `${tool.name} failed: ${friendlyMessage(e)}` }] };
+        }
+      },
+    );
+  }
+
+  return tools;
 }
 
 /**
@@ -129,23 +160,7 @@ export async function startServer(): Promise<void> {
     const { createSddHttpClient } = await import("./daemon/http-client.ts");
     runtime.jobBackend = new DaemonJobBackend(createSddHttpClient());
   }
-  const tools = buildTools(runtime);
-
-  for (const tool of tools) {
-    server.registerTool(
-      tool.name,
-      { title: tool.title, description: tool.description, inputSchema: tool.inputShape },
-      async (args: unknown, extra?: unknown) => {
-        try {
-          return await tool.invoke(args, extra as ToolExtra | undefined);
-        } catch (e) {
-          log(`${tool.name} failed:`, friendlyMessage(e));
-          return { isError: true, content: [{ type: "text" as const, text: `${tool.name} failed: ${friendlyMessage(e)}` }] };
-        }
-      },
-    );
-  }
-
+  const tools = registerTools(server, runtime);
   const transport = new StdioServerTransport();
   installShutdownHandlers(server, runtime, transport);
   await server.connect(transport);

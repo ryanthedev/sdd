@@ -6,10 +6,8 @@ import { parseLimits } from "../src/adapters/codex.ts";
 import { evaluateCandidate, mergeRouterConfig } from "../src/lib/credit-policy.ts";
 import { warmSnapshot } from "../src/tools/gate.ts";
 import { createRuntimeExecutor, snapshotToPoolState, type DaemonExecutor } from "../src/daemon/executor.ts";
-import { emptyQuotaPoolObjectState } from "../src/daemon/quota-pool.ts";
-import { bootstrapQuotaPolling } from "../src/daemon/worker.ts";
+import { emptyQuotaProbeRecord } from "./quota-fixture.ts";
 import { createSessionHandlers } from "../src/daemon/session.ts";
-import { createRunWorkflowHandlers, type RunWorkflowCtx } from "../src/daemon/run-workflow.ts";
 import type { HarnessDispatchInput, SessionState } from "../src/daemon/types.ts";
 import { parseDecisionRequest } from "../src/decisions/index.ts";
 import { saveAccounts } from "../src/lib/accounts.ts";
@@ -133,28 +131,6 @@ test("decision evaluation uses the runtime account file", async () => {
   expect(await exec.evaluateDecision!(req, { cwd: dir })).toMatchObject({ ok: true, account: "spare" });
 });
 
-test("workflow forwards dispatch and decision pins", async () => {
-  const ctx: RunWorkflowCtx = {
-    key: "w", date: { now: async () => 1000 }, async get() { return null; }, set() {},
-    async run(_, action) { return action(); }, async sleep() { throw Error(); },
-    objectClient() { throw Error(); }, promise() { throw Error(); },
-  };
-  const seen: (string | undefined)[] = [];
-  const workflow = createRunWorkflowHandlers({ ...exec,
-    async executeHarness(input) { seen.push(input.account); return exec.executeHarness(input); },
-    async evaluateDecision(req, opts) {
-      seen.push(req.account);
-      return exec.evaluateDecision!({ ...req, dryRun: true }, opts);
-    },
-  });
-  await workflow.run(ctx, { cwd: dir, steps: [
-    { kind: "dispatch", key: "a", adapter: "codex", account: "spare", prompt: "hi" },
-    { kind: "dispatch", key: "b", adapter: "auto", account: "spare", prompt: "hi" },
-    { kind: "decide", key: "c", ...decision },
-  ] });
-  expect(seen).toEqual(["spare", "spare", "spare"]);
-});
-
 test("an ambient quota wall still permits a named sibling", async () => {
   saveAccounts({ version: 1, active: {}, accounts: {
     codex: { spare: { kind: "codex_home", dir: join(dir, "spare") } },
@@ -179,37 +155,6 @@ test("legacy ambient state cannot resume under a newly active account", async ()
   expect(calls[0]?.resumeSessionId).toBeUndefined();
 });
 
-test("worker starts each pool once and cold overview reads warm Restate state without spawning", async () => {
-  const paths: string[] = [];
-  const snapshot = await exec.probeLimits("codex@spare");
-  clearLimitsCache();
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    const path = decodeURIComponent(new URL(req.url).pathname);
-    paths.push(path);
-    if (path.endsWith("/send")) return Response.json({ invocationId: "inv_" + paths.length, status: "Accepted" });
-    const key = path.split("/")[2]!;
-    return Response.json({ ...emptyQuotaPoolObjectState(key), snapshot: key === "codex@spare" ? snapshot : null });
-  } });
-  const previous = process.env.SDD_RESTATE_URL;
-  const spawn = spyOn(Bun, "spawn");
-  try {
-    process.env.SDD_RESTATE_URL = server.url.href;
-    const results = await bootstrapQuotaPolling(server.url.origin, ["codex", "codex"], { accountsConfigPath: rt.accountsConfigPath });
-    expect(results).toEqual([{ adapter: "codex@work", ok: true }, { adapter: "codex@spare", ok: true }]);
-    const overview = await buildOverview(rt);
-    expect(overview.pools.find(p => p.account === "spare")?.headroomPct).toBe(70);
-    expect(overview.pools.find(p => p.account === "work")?.headroomPct).toBeNull();
-    expect(paths.sort()).toEqual(["spare", "work"].flatMap(name => [
-      "/QuotaPool/codex@" + name + "/getState", "/QuotaPool/codex@" + name + "/startPolling/send",
-    ]));
-    expect(spawn).not.toHaveBeenCalled();
-  } finally {
-    spawn.mockRestore();
-    if (previous === undefined) delete process.env.SDD_RESTATE_URL;
-    else process.env.SDD_RESTATE_URL = previous;
-    server.stop(true);
-  }
-});
 
 test("executor refuses an unbound vendor id when an active account is configured", async () => {
   await expect(exec.executeHarness({ adapter: "codex", prompt: "next", resumeSessionId: "ambient-id" }))
@@ -239,7 +184,7 @@ test("warm Codex accounts retain plan and enforce the same secondary weekly stop
       },
     }) };
     const snapshot = snapshotToPoolState(live, undefined, now);
-    const state = { ...emptyQuotaPoolObjectState(account.poolKey), snapshot };
+    const state = { ...emptyQuotaProbeRecord(account.poolKey), snapshot };
     const warm = await warmSnapshot({ getQuotaPoolState: async () => JSON.parse(JSON.stringify(state)) },
       { ...account, kind: "codex_home", extraArgs: [] });
     expect(warm?.snapshot.plan).toBe("plus");
@@ -250,4 +195,31 @@ test("warm Codex accounts retain plan and enforce the same secondary weekly stop
     expect(evaluateCandidate({ ...obs, snapshot: warm?.snapshot }, [], config, now)).toEqual(decision);
     expect(decision.status).toBe(weekly === 100 ? "STOP" : "RUN");
   }
+});
+
+import { startQuotaPoller } from "../src/daemon/local-state.ts";
+import { openStateDb, stateDbPath } from "../src/lib/state-db.ts";
+
+test("poller deduplicates named pools and overview uses SQLite without spawning", async () => {
+  const db = openStateDb(stateDbPath(rt.quotaSamplesPath!));
+  const keys: string[] = [];
+  const snapshot = await exec.probeLimits("codex@spare");
+  clearLimitsCache();
+  const spawn = spyOn(Bun, "spawn");
+  const poller = startQuotaPoller(db, {
+    ...exec,
+    async listAdapters() { const adapters = await exec.listAdapters(); return [...adapters, ...adapters]; },
+    async probeLimits(key) {
+      keys.push(key);
+      return key === "codex@spare" ? snapshot : { ...snapshot, adapter: key, windows: [] };
+    },
+  }, 60000, rt.accountsConfigPath);
+  try {
+    for (let i = 0; i < 100 && keys.length < 2; i++) await Bun.sleep(5);
+    expect(keys.sort()).toEqual(["codex@spare", "codex@work"]);
+    const overview = await buildOverview(rt);
+    expect(overview.pools.find(p => p.account === "spare")?.headroomPct).toBe(70);
+    expect(overview.pools.find(p => p.account === "work")?.headroomPct).toBeNull();
+    expect(spawn).not.toHaveBeenCalled();
+  } finally { await poller.stop(); spawn.mockRestore(); db.close(); }
 });

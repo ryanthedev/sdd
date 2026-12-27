@@ -49,8 +49,7 @@ A decision provider answers typed questions (`boolean` / `choice` / `score`) abo
 
 - Keys come from the environment, else a line in `$XDG_CONFIG_HOME/sdd/.env` (default `~/.config/sdd/.env`). Never the
   job cwd's `.env`.
-- Callers: the MCP `decide` tool (`src/tools/decide.ts`), the `sdd decide` CLI (section 3a), and the `RunWorkflow`
-  daemon's `decide` step. All three call `runDecisionBatch`, so routing, budget, and ledger rules are identical.
+- The MCP `decide` tool, the `sdd decide` CLI and the HTTP decision route all use `runDecisionBatch`.
 - Routing: `provider: "auto"` walks gemini then openai and skips a provider that is disabled, lacks a modality, doesn't
   serve the model, has no key, is cooling down, or fails its budget check. Items with audio, video, or pdf parts are
   pinned to `gemini-decisions`. An explicit provider is never replaced; if it can't run, the batch is refused.
@@ -73,9 +72,11 @@ A decision provider answers typed questions (`boolean` / `choice` / `score`) abo
 
 - Path: `${XDG_STATE_HOME:-~/.local/state}/sdd/ledger.jsonl`. Override with env `SDD_LEDGER_PATH` (tests).
 - Only writer: `appendLedger` in `src/lib/ledger.ts`. It does one `appendFileSync` of ONE line per terminal job or
-  decision-provider leg. Lines are never rewritten or truncated. Many processes (one MCP server per Claude session,
-  the CLI, the daemon worker) append concurrently; a single short `write` with O_APPEND is the concurrency story.
-  Readers skip torn or invalid lines.
+  decision-provider leg. Lines are never rewritten or truncated. External readers can continue tailing this export.
+- Internal queries use the indexed `ledger` table in the adjacent WAL-mode `sdd.db`. The first read imports existing
+  records. Writers serialize the export append and indexing under a SQLite write transaction. A committed byte
+  offset lets the next reader recover an unindexed tail after interruption. Reports skip invalid lines, while
+  strict spend admission refuses a malformed ledger.
 - Never contains prompts, request contents, or env.
 - Callers of that writer: `JobStore` on every settle of a harness job (MCP server, daemon executor), and the decision
   engine (`src/decisions/engine.ts`) for decision batches (section 2).
@@ -161,7 +162,7 @@ prevents determining which adapters have limits and blocks admission.
 
 Pass a positive `maxCostUsd` to dispatch to further limit the estimate. By default the smaller
 remaining daily or monthly balance applies. This checks the estimate before spawn and cannot
-cap a vendor's actual bill. A refusal returns `budget_refused` and is terminal for workflows.
+cap a vendor's actual bill. A refusal returns `budget_refused`.
 The gate checks available funds without running a prompt estimator.
 
 With `dryRun: true`, dispatch returns `estimateUsd` and `budget` (both null for legacy jobs).

@@ -57,7 +57,7 @@ export const inputShape = {
 
 type Input = z.output<z.ZodObject<typeof inputShape>>;
 
-export function createCheckTool(rt: Runtime): ToolModule<typeof inputShape> {
+export function createCheckTool(rt: Runtime, callerDepth?: number): ToolModule<typeof inputShape> {
   return {
     name,
     title,
@@ -126,7 +126,7 @@ export function createCheckTool(rt: Runtime): ToolModule<typeof inputShape> {
               code: "probe_dispatch_failed",
             });
           }
-          jobId = rt.jobStore.dispatch(unit, PROBE_PROMPT, { cwd: probeCwd });
+          jobId = rt.jobStore.dispatch(unit, PROBE_PROMPT, { cwd: probeCwd, callerDepth });
         } catch (e) {
           return err(`${adapter.name}: probe dispatch failed: ${friendlyMessage(e)}`, {
             adapter: adapter.name,
