@@ -3,7 +3,6 @@ import { createSessionStore, startQuotaPoller } from "./local-state.ts";
 import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
-import { governorDir } from "../lib/governor.ts";
 import { defaultJobHistoryPath } from "../lib/job-history.ts";
 import { appendLedger } from "../lib/ledger.ts";
 import { log } from "../lib/log.ts";
@@ -169,7 +168,6 @@ export async function runWorker(): Promise<void> {
   const runtime = createRuntime({
     accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
-    governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
     routeHistoryPath: defaultRouteHistoryPath(),

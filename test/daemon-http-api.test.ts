@@ -11,17 +11,20 @@ import { createHash } from "node:crypto";
 import { createSddHttpClient } from "../src/daemon/http-client.ts";
 import { DaemonJobBackend } from "../src/tools/job-backend.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  checkMcpEndpoint,
   createHttpApiHandler,
   DEFAULT_MAX_BODY_BYTES,
+  resolveLocalMcpToken,
   sanitizeDetails,
   sanitizeErrorText,
   type HttpApiDaemonClient,
   type HttpApiDeps,
 } from "../src/daemon/http-api.ts";
+import { startStandaloneWorker } from "../src/daemon/worker.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "../src/daemon/types.ts";
 import type { DecisionItemResult, DecisionProvider } from "../src/decisions/types.ts";
 import { createRuntimeExecutor } from "../src/daemon/executor.ts";
@@ -1313,4 +1316,189 @@ test("retired HTTP routes always report unsupported", async () => {
       expect(await call(h, req)).toMatchObject({ status: 501, body: { code: "unsupported" } });
     }
   }
+});
+
+// ── Stateless Streamable HTTP /mcp across daemon restarts ───────────────────
+
+describe("stateless Streamable HTTP /mcp", () => {
+  test("initialize, tools/list, and tools/call succeed across daemon restarts on the same port without stale Mcp-Session-Id", async () => {
+    const token = "sdd-test-bearer-token-9f8e7d";
+    const env1 = newEnv();
+    const worker1 = await startStandaloneWorker({
+      exec: createRuntimeExecutor(env1.rt),
+      port: 0,
+      api: { runtime: env1.rt, mcpToken: token },
+    });
+    const port = worker1.port;
+    const mcpUrl = `${worker1.url}/mcp`;
+
+    const sendMcp = (
+      id: number,
+      method: string,
+      params: Record<string, unknown>,
+      headers: Record<string, string> = {},
+    ) =>
+      fetch(mcpUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+
+    let worker2: Awaited<ReturnType<typeof startStandaloneWorker>> | undefined;
+    try {
+      // Security rejections: missing bearer token, non-loopback Origin, missing cwd.
+      const noAuth = await sendMcp(1, "tools/list", {}, { authorization: "" });
+      expect(noAuth.status).toBe(401);
+      expect(await noAuth.json()).toMatchObject({ ok: false, code: "unauthorized" });
+
+      const badOrigin = await sendMcp(2, "tools/list", {}, { origin: "https://evil.example" });
+      expect(badOrigin.status).toBe(403);
+      expect(await badOrigin.json()).toMatchObject({ ok: false, code: "forbidden_remote_client" });
+
+      const missingCwd = await sendMcp(3, "tools/call", {
+        name: "list_adapters",
+        arguments: { callerDepth: 0 },
+      });
+      expect(missingCwd.status).toBe(200);
+      expect(await missingCwd.json()).toMatchObject({ result: { isError: true } });
+
+      // Full happy path: initialize -> tools/list -> tools/call (with explicit cwd + callerDepth).
+      const initRes = await sendMcp(4, "initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "e2e-client", version: "1.0.0" },
+      });
+      expect(initRes.status).toBe(200);
+      expect(initRes.headers.has("mcp-session-id")).toBe(false);
+      expect(await initRes.json()).toMatchObject({
+        jsonrpc: "2.0",
+        id: 4,
+        result: { serverInfo: { name: "sdd" } },
+      });
+
+      const listRes = await sendMcp(5, "tools/list", {});
+      expect(listRes.status).toBe(200);
+      expect(listRes.headers.has("mcp-session-id")).toBe(false);
+      const listJson = rec(await listRes.json());
+      const toolNames = arr(rec(listJson.result).tools).map((t) => String(rec(t).name));
+      expect(toolNames).toContain("list_adapters");
+      expect(toolNames).toContain("dispatch");
+
+      const callRes = await sendMcp(6, "tools/call", {
+        name: "list_adapters",
+        arguments: { cwd: env1.dir, callerDepth: 0 },
+      });
+      expect(callRes.status).toBe(200);
+      expect(callRes.headers.has("mcp-session-id")).toBe(false);
+      const callJson = rec(await callRes.json());
+      expect(rec(callJson.result).isError).not.toBe(true);
+      expect(arr(rec(rec(callJson.result).structuredContent).adapters).length).toBeGreaterThan(0);
+
+      // Smoke check helper reports healthy stateless MCP before restart.
+      const checkBefore = await checkMcpEndpoint({ workerUrl: worker1.url, token });
+      expect(checkBefore).toMatchObject({
+        ok: true,
+        endpoint: mcpUrl,
+        tokenSource: "env",
+        stateless: true,
+        initialize: { ok: true, serverName: "sdd", sessionIdHeader: false },
+        toolsList: { ok: true, sessionIdHeader: false },
+      });
+      expect(checkBefore.toolsList.toolCount).toBeGreaterThan(0);
+      expect(JSON.stringify(checkBefore)).not.toContain(token);
+
+      // Stop daemon and restart a brand-new daemon instance on the SAME port.
+      await worker1.stop();
+      const env2 = newEnv();
+      worker2 = await startStandaloneWorker({
+        exec: createRuntimeExecutor(env2.rt),
+        port,
+        api: { runtime: env2.rt, mcpToken: token },
+      });
+      expect(worker2.port).toBe(port);
+
+      // Immediately send tools/list and tools/call with a stale Mcp-Session-Id (no re-initialize).
+      const afterRestartList = await sendMcp(7, "tools/list", {}, { "mcp-session-id": "stale-session-before-restart" });
+      expect(afterRestartList.status).toBe(200);
+      expect(afterRestartList.headers.has("mcp-session-id")).toBe(false);
+      expect(arr(rec(rec(await afterRestartList.json()).result).tools).length).toBeGreaterThan(0);
+
+      const afterRestartCall = await sendMcp(
+        8,
+        "tools/call",
+        { name: "dispatch", arguments: { adapter: "plain", prompt: "after-restart", cwd: env2.dir, callerDepth: 0 } },
+        { "mcp-session-id": "stale-session-before-restart" },
+      );
+      expect(afterRestartCall.status).toBe(200);
+      expect(afterRestartCall.headers.has("mcp-session-id")).toBe(false);
+      const dispatchJson = rec(await afterRestartCall.json());
+      expect(rec(dispatchJson.result).isError).not.toBe(true);
+      expect(typeof rec(rec(dispatchJson.result).structuredContent).jobId).toBe("string");
+    } finally {
+      await worker1.stop();
+      if (worker2) await worker2.stop();
+    }
+  });
+
+  test("resolveLocalMcpToken reads env, owner-only .env, and LaunchAgent plist in priority order", () => {
+    const dir = freshDir("sdd-mcp-token-");
+    const envFile = join(dir, ".env");
+    const plistFile = join(dir, "dev.ryanthedev.sdd.worker.plist");
+
+    writeFileSync(envFile, 'export SDD_MCP_TOKEN="from-dotenv"\n', "utf8");
+    chmodSync(envFile, 0o600);
+    writeFileSync(
+      plistFile,
+      `<plist><dict><key>SDD_MCP_TOKEN</key>\n    <string>from&amp;plist</string></dict></plist>`,
+      "utf8",
+    );
+    chmodSync(plistFile, 0o600);
+
+    expect(resolveLocalMcpToken({ env: { SDD_MCP_TOKEN: "from-env" }, envFilePath: envFile, launchAgentPlistPath: plistFile })).toEqual({
+      token: "from-env",
+      source: "env",
+    });
+    expect(resolveLocalMcpToken({ env: {}, envFilePath: envFile, launchAgentPlistPath: plistFile })).toEqual({
+      token: "from-dotenv",
+      source: "env_file",
+    });
+    expect(resolveLocalMcpToken({ env: {}, envFilePath: join(dir, "missing.env"), launchAgentPlistPath: plistFile })).toEqual({
+      token: "from&plist",
+      source: "launch_agent",
+    });
+    expect(resolveLocalMcpToken({ env: {}, envFilePath: join(dir, "missing.env"), launchAgentPlistPath: join(dir, "missing.plist") })).toEqual({
+      token: null,
+      source: "missing",
+    });
+  });
+
+  test("checkMcpEndpoint fails closed when token is missing, auth fails, or Mcp-Session-Id is returned", async () => {
+    const missing = await checkMcpEndpoint({
+      workerUrl: "http://127.0.0.1:9080",
+      env: {},
+      envFilePath: join(freshDir("sdd-no-env-"), "missing"),
+      launchAgentPlistPath: join(freshDir("sdd-no-plist-"), "missing"),
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.tokenSource).toBe("missing");
+
+    const stateful = await checkMcpEndpoint({
+      workerUrl: "http://127.0.0.1:9080",
+      token: "secret-token-xyz",
+      fetch: async () =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "sdd" }, tools: [] } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "bad-stateful-id" },
+        }),
+    });
+    expect(stateful.ok).toBe(false);
+    expect(stateful.stateless).toBe(false);
+    expect(stateful.initialize.sessionIdHeader).toBe(true);
+    expect(JSON.stringify(stateful)).not.toContain("secret-token-xyz");
+  });
 });

@@ -33,7 +33,6 @@ import { createListJobsTool } from "./tools/list-jobs.ts";
 import { createListModelsTool } from "./tools/list-models.ts";
 import { createPreflightTool } from "./tools/preflight.ts";
 import { createResultTool } from "./tools/result.ts";
-import { governorDir } from "./lib/governor.ts";
 import { DaemonJobBackend, resolveJobPlane } from "./tools/job-backend.ts";
 import { defaultPluginDirs } from "./lib/plugins.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
@@ -141,7 +140,6 @@ export async function startServer(): Promise<void> {
   const runtime = createRuntime({
     accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
-    governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
     routeHistoryPath: defaultRouteHistoryPath(),

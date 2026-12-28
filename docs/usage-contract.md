@@ -5,8 +5,8 @@ Status: 0.15.0 removed the `gemini` adapter and its scripts (`assets/gemini-deci
 (`src/decisions/`): `gemini-decisions` and `openai-decisions` (section 2). Their usage, ledger, and budget follow the
 rules below.
 
-Shared contract between the sdd server, the decision engine, and the usage governor (`~/repos/usage-governor`). Every
-part below is a cross-repo interface: change it here first.
+`sdd` is the sole quota and spend-ledger authority across the server, daemon, CLI, and decision engine. External
+readers may continue tailing the append-only `ledger.jsonl` export (section 3).
 
 ## 1. Usage record (pure data)
 
@@ -135,7 +135,7 @@ bun run sdd decide [--provider auto|gemini|openai] [--model <id>] [--dry-run] [-
 - Windows: daily = rolling 24 h by ledger `ts`; monthly = calendar month in LOCAL time.
 - Spend per provider = sum of `usage.costUsd` over its ledger lines, plus any shared legacy lines. FAIL CLOSED: a line
   whose cost is unknown (usage null, or `costUsd` null with `calls != 0`) is charged **$0.25** and counted in
-  `unknownCostJobs`; a line whose usage says `calls: 0` is free. The engine, the sdd `usage` tool, and the governor use
+  `unknownCostJobs`; a line whose usage says `calls: 0` is free. The engine and the sdd `usage` tool use
   this same rule and value (`UNKNOWN_COST_CHARGE_USD`).
 - Fail-closed rules (`src/decisions/budget.ts`):
   - an unreadable or malformed budget file → refuse (a missing file = defaults);
@@ -200,19 +200,3 @@ The kinds `image` and `video` follow the `image-api` rules above with `SDD_GROK_
 - A failed job's ledger `summary` is the same kind of fixed text. The request id stays in the job result.
 
 The budget block is `grok`, with no built-in default. It belongs to the whole adapter: once it exists, text jobs (`default` kind) are admitted against it too. They have no estimator and report no usage, so they are refused unless the block sets `allowUnpricedModels: true`, and then each is charged $0.25.
-
-## 5. Governor state.json addition
-
-```jsonc
-"meters": { …, "gemini": {"decision":"RUN"|"STOP","reason":"…","usd_24h":0.42,"usd_month":3.1,
-                           "daily_usd":5,"monthly_usd":50,"jobs_24h":12,"failed_24h":1,"unknown_cost_24h":0},
-             "gemini_vision": { …same fields, vision pool, daily_usd 15, monthly_usd 150… } }
-```
-
-`meters.gemini` is the legacy decision pool and `meters.gemini_vision` the legacy vision pool, computed from
-`adapter == "gemini"` ledger lines. A gemini STOP must NEVER make the governor's overall `decision` STOP (that would
-block every tool in every session). Missing ledger = $0, RUN. Unreadable budget or ledger = that meter STOPs only.
-
-The governor does not yet read `gemini-decisions` or `openai-decisions` lines. Until it does, sdd's own fail-closed
-check (section 4) is the only gate on decision-provider spend. Adding meters for them is a governor-side change; define
-their field names here first.

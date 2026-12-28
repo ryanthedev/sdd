@@ -13,7 +13,7 @@
  *   sdd gate [adapter] [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
- *   sdd daemon start|stop|status|install|uninstall [--json]
+ *   sdd daemon start|stop|status|install|uninstall|check-mcp [--json]
  *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
  *   sdd session status <sessionId> [--json]
  *   sdd session close <sessionId> [--json]
@@ -29,6 +29,7 @@ import {
   type DaemonClient,
   type DaemonClientConfig,
 } from "../daemon/client.ts";
+import { checkMcpEndpoint, type McpCheckResult } from "../daemon/http-api.ts";
 import {
   daemonStatus,
   installLaunchAgents,
@@ -101,8 +102,8 @@ Commands:
   route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
                                Pick the healthiest prepaid adapter/target for a task profile
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
-  daemon start|stop|status|install|uninstall [--json]
-                               Manage the standalone sdd daemon and LaunchAgents
+  daemon start|stop|status|install|uninstall|check-mcp [--json]
+                               Manage the standalone sdd daemon, LaunchAgents, and HTTP /mcp health
   session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
@@ -122,7 +123,7 @@ Commands:
 `;
 
 const VALID_TASKS = new Set<TaskKind>(["default", "review", "code", "spec"]);
-const DAEMON_SUBCOMMANDS = ["start", "stop", "status", "install", "uninstall"] as const;
+const DAEMON_SUBCOMMANDS = ["start", "stop", "status", "install", "uninstall", "check-mcp"] as const;
 type DaemonSubcommand = (typeof DAEMON_SUBCOMMANDS)[number];
 const SESSION_ADAPTERS = ["auto", "claude", "codex", "agy"] as const;
 type SessionAdapter = (typeof SESSION_ADAPTERS)[number];
@@ -416,6 +417,7 @@ export interface DaemonCliDeps {
   defaultDaemonConfig: typeof defaultDaemonConfig;
   probeDaemonHealth: typeof probeDaemonHealth;
   createDaemonClient: typeof createDaemonClient;
+  checkMcpEndpoint: typeof checkMcpEndpoint;
 }
 
 const DEFAULT_CLI_IO: CliIo = {
@@ -432,6 +434,7 @@ const DEFAULT_DAEMON_CLI_DEPS: DaemonCliDeps = {
   defaultDaemonConfig,
   probeDaemonHealth,
   createDaemonClient,
+  checkMcpEndpoint,
 };
 
 function errorMessage(err: unknown): string {
@@ -727,6 +730,36 @@ function formatDaemonUninstall(entries: LaunchAgentUninstallEntry[]): string {
   return lines.join("\n");
 }
 
+function formatDaemonCheckMcp(result: McpCheckResult): string {
+  const initMeta: string[] = [];
+  if (result.initialize.serverName) {
+    initMeta.push(result.initialize.serverVersion ? `${result.initialize.serverName} v${result.initialize.serverVersion}` : result.initialize.serverName);
+  }
+  if (result.initialize.protocolVersion) initMeta.push(`protocol ${result.initialize.protocolVersion}`);
+  initMeta.push(result.initialize.sessionIdHeader ? "returned Mcp-Session-Id" : "no Mcp-Session-Id");
+
+  const initLine = result.initialize.ok
+    ? `ok (${initMeta.join(", ")})`
+    : `failed (${result.initialize.error ?? "unknown error"})`;
+  const toolsLine = result.toolsList.ok
+    ? `ok (${result.toolsList.toolCount ?? 0} tools${result.toolsList.sessionIdHeader ? ", returned Mcp-Session-Id" : ""})`
+    : result.toolsList.error === "skipped"
+      ? "skipped"
+      : `failed (${result.toolsList.error ?? "unknown error"})`;
+
+  const lines: string[] = [
+    `sdd daemon mcp: ${result.ok ? "ok (stateless)" : "failed"}`,
+    `  Endpoint:   ${result.endpoint}`,
+    `  Token:      ${result.tokenSource}`,
+    `  Initialize: ${initLine}`,
+    `  Tools:      ${toolsLine}`,
+  ];
+  if (!result.ok && result.error) {
+    lines.push(`  Error:      ${result.error}`);
+  }
+  return lines.join("\n");
+}
+
 function formatSessionTurn(result: SessionTurnResult): string {
   const { turn } = result;
   const target = turn.model ? `${turn.adapter}:${turn.model}` : turn.adapter;
@@ -818,6 +851,12 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
       const result = await deps.installLaunchAgents();
       io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonInstall(result, config.workerUrl)}\n`);
       return 0;
+    }
+    if (subcommand === "check-mcp") {
+      const config = deps.defaultDaemonConfig();
+      const result = await deps.checkMcpEndpoint({ workerUrl: config.workerUrl });
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonCheckMcp(result)}\n`);
+      return result.ok ? 0 : 1;
     }
     const entries = await deps.uninstallLaunchAgents();
     io.stdout(json ? `${JSON.stringify(entries, null, 2)}\n` : `${formatDaemonUninstall(entries)}\n`);

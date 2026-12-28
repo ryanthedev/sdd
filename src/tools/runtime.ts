@@ -31,8 +31,6 @@ export interface Runtime {
   /** Ledger / budget file overrides (tests). Undefined = the standard resolution in lib/ledger.ts. */
   ledgerPath?: string;
   budgetPath?: string;
-  /** Claude usage-governor state dir. Undefined = governor not reported (tests); the server passes the real dir. */
-  governorDir?: string;
   /** Cross-process quota cooldown store path. Undefined = in-memory only (tests). */
   cooldownPath?: string;
   /** Accounts config (`~/.config/sdd/accounts.json`). Undefined = no named accounts (tests); the server passes the real path. */
@@ -56,7 +54,6 @@ export interface Runtime {
 export interface RuntimeOptions {
   ledgerPath?: string;
   budgetPath?: string;
-  governorDir?: string;
   cooldownPath?: string;
   accountsConfigPath?: string;
   quotaSamplesPath?: string;
@@ -81,7 +78,6 @@ export function createRuntime(opts: RuntimeOptions = {}): Runtime {
     adaptersDir: opts.adaptersDir ?? DEFAULT_ADAPTERS_DIR,
     ledgerPath: opts.ledgerPath,
     budgetPath: opts.budgetPath,
-    governorDir: opts.governorDir,
     cooldownPath: opts.cooldownPath,
     quotaSamplesPath: opts.quotaSamplesPath,
     routerConfigPath: opts.routerConfigPath,
