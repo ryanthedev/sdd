@@ -213,6 +213,10 @@ export const inputShape = {
     .boolean()
     .optional()
     .describe('When adapter is "auto", allow routing to metered API-key adapters if no prepaid adapter is healthy. Default false.'),
+  contract: z.enum(["default", "none"]).optional()
+    .describe('Use the adapter contract by default. Set "none" for Claude or Codex text output without review markers.'),
+  strictMcpConfig: z.boolean().optional()
+    .describe("Run Claude with an empty MCP configuration and ignore ambient MCP servers."),
   outputSchema: z
     .record(z.string(), z.unknown())
     .optional()
@@ -542,6 +546,8 @@ export function createDispatchTool(
         ...(args.addDir !== undefined ? { addDir: args.addDir } : {}),
         ...(args.sleepRequests !== undefined ? { sleepRequests: args.sleepRequests } : {}),
         ...(args.isolation !== undefined ? { isolation: args.isolation } : {}),
+        ...(args.contract !== undefined ? { contract: args.contract } : {}),
+        ...(args.strictMcpConfig !== undefined ? { strictMcpConfig: args.strictMcpConfig } : {}),
         ...(args.outputSchema !== undefined ? { outputSchema: args.outputSchema } : {}),
         ...(args.images !== undefined ? { images: args.images } : {}),
         ...(args.audio !== undefined ? { audio: args.audio } : {}),

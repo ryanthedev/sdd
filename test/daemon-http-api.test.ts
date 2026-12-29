@@ -530,6 +530,67 @@ describe("POST /v1/decide", () => {
 // ── Dispatch / jobs ─────────────────────────────────────────────────────────
 
 describe("POST /v1/dispatch and /v1/jobs", () => {
+  test("dispatch rejects invalid contract and strictMcpConfig before spawning", async () => {
+    const env = newEnv();
+    const h = api(env);
+    for (const extra of [{ contract: "review" }, { contract: null }, { strictMcpConfig: "true" }, { strictMcpConfig: 1 }]) {
+      const response = await call(h, post("/v1/dispatch", { adapter: "plain", prompt: "x", cwd: env.dir, ...extra }));
+      expect(response.status).toBe(400);
+    }
+    expect(env.rt.jobStore.list()).toHaveLength(0);
+  });
+
+  for (const adapter of ["claude", "codex"]) {
+    test(`${adapter} dispatch keeps schema validation independent of review markers`, async () => {
+      const env = newEnv();
+      const text = 'SDD_JSON_BEGIN\n{"title":"spec"}\nSDD_JSON_END';
+      const output = adapter === "claude"
+        ? { session_id: "session", is_error: false, result: text }
+        : { type: "item.completed", item: { type: "agent_message", text } };
+      // Run the real adapter functions, replacing only the vendor executable.
+      const modulePath = join(import.meta.dir, "../src/adapters", adapter + ".ts");
+      const child = `require("node:fs").writeFileSync("argv.json", JSON.stringify(process.argv.slice(1)));
+        process.stdout.write(${JSON.stringify(JSON.stringify(output))});`;
+      writeFileSync(join(env.dir, "adapters", adapter + ".ts"), `
+        import * as vendor from ${JSON.stringify(modulePath)};
+        export const { name, injectContract, parseResult } = vendor;
+        export function buildArgs(prompt, opts) {
+          return [${JSON.stringify(BUN)}, "-e", ${JSON.stringify(child)}, ...vendor.buildArgs(prompt, opts)];
+        }
+      `);
+      const h = api(env);
+      const dispatch = async (extra: Record<string, unknown>) => {
+        const response = await call(h, post("/v1/dispatch", {
+          adapter, prompt: "write spec", cwd: env.dir, wait: true, outputSchema: { type: "object", required: ["title"] }, ...extra,
+        }));
+        expect(response.status).toBe(200);
+        return rec(response.body.job);
+      };
+      const argv = () => arr(JSON.parse(readFileSync(join(env.dir, "argv.json"), "utf8")));
+      const job = await dispatch({ contract: "none", strictMcpConfig: true });
+      expect(job.state).toBe("done");
+      expect(rec(job.result).structuredOutput).toEqual({ title: "spec" });
+      const args = argv();
+      expect(args.at(-1)).toContain("SDD_JSON_BEGIN");
+      expect(args.at(-1)).not.toContain("VERDICT:");
+      expect(args.at(-1)).not.toContain("## Findings");
+      if (adapter === "claude") {
+        const i = args.indexOf("--strict-mcp-config");
+        expect(args.slice(i, i + 3)).toEqual(["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']);
+      }
+      const invalid = await dispatch({ contract: "none", outputSchema: { type: "object", required: ["missing"] } });
+      expect(invalid.state).toBe("failed");
+      expect(rec(invalid.result).summary).toContain("outputSchema validation failed");
+      for (const defaults of [{}, { contract: "default", strictMcpConfig: false }]) {
+        const review = await dispatch(defaults);
+        expect(review.state).toBe("failed");
+        expect(rec(review.result).summary).toContain("missing the required contract");
+        expect(argv().at(-1)).toContain("VERDICT:");
+        expect(argv()).not.toContain("--strict-mcp-config");
+      }
+    });
+  }
+
   test("capability params are advertised, validated and kept nested", async () => {
     const env = newEnv();
     const schema = { required: ["cwd"], properties: { cwd: { type: "string" } } };

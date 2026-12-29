@@ -67,6 +67,9 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const addDir = resolveOptionalAddDir(name, opts);
 
   const argv: string[] = ["claude"];
+  if (opts.strictMcpConfig === true) {
+    argv.push("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}');
+  }
   if (readOnly) {
     argv.push("--permission-mode", "plan");
   } else {
@@ -126,14 +129,21 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  function parseText(text: string): AdapterResult {
+    if (ctx?.opts.contract === "none" && exitCode === 0) {
+      return { status: "done", summary: text.trim(), artifacts: [], raw: text };
+    }
+    return parseReviewResult(name, text, exitCode, stderr);
+  }
+
   if (stdout.trimStart().startsWith("{")) {
     let envelope: unknown;
     try {
       envelope = JSON.parse(stdout);
     } catch {
       // Plain-text reviews may start with a JSON example.
-      return parseReviewResult(name, stdout, exitCode, stderr);
+      return parseText(stdout);
     }
     if (
       envelope !== null && typeof envelope === "object" &&
@@ -141,7 +151,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
       "result" in envelope && typeof envelope.result === "string" &&
       "is_error" in envelope && typeof envelope.is_error === "boolean"
     ) {
-      const review = parseReviewResult(name, envelope.result, exitCode, stderr);
+      const review = parseText(envelope.result);
       if (envelope.is_error && exitCode === 0) {
         review.status = "failed";
         review.summary = envelope.result.trim() || "claude reported an error";
@@ -149,7 +159,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
       return { ...review, raw: stdout, text: envelope.result, vendorSessionId: envelope.session_id };
     }
   }
-  return parseReviewResult(name, stdout, exitCode, stderr);
+  return parseText(stdout);
 }
 
 export function parseUsage(stdout: string, _stderr: string, ctx?: RunContext): UsageRecord | null {

@@ -735,7 +735,7 @@ export class JobStore {
         `${JSON.stringify(opts.outputSchema)}\n` +
         `Format:\nSDD_JSON_BEGIN\n<valid JSON>\nSDD_JSON_END`;
     }
-    const contracted = adapter.injectContract(promptWithSchema);
+    const contracted = opts.contract === "none" ? promptWithSchema : adapter.injectContract(promptWithSchema);
     const argv = adapter.buildArgs(contracted, opts);
     if (!Array.isArray(argv) || argv.length === 0) {
       throw new TypeError(`dispatch: adapter "${adapter.name}" buildArgs must return a non-empty argv array`);

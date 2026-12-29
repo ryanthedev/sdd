@@ -374,7 +374,7 @@ function parseCodexJsonl(stdout: string): CodexJsonl | null {
 }
 
 /** Extract + validate the contract markers from stdout; `raw` is always stdout-only (see header). */
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   const jsonl = parseCodexJsonl(stdout);
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
@@ -389,7 +389,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   }
 
   const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
-  if (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text)) {
+  if (ctx?.opts.contract !== "none" && (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text))) {
     return {
       status: "failed",
       summary: "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
