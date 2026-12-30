@@ -2,7 +2,7 @@
 
 ![sdd hero](assets/hero.png)
 
-MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs (`claude`, `codex`, `agy`, media tools) with contract-checked results, quota routing, and optional git worktree isolation.
+MCP server, CLI, and skill pack for delegating bounded jobs to external AI CLIs (`claude`, `codex`, `agy`, media tools) with contract-checked results, quota routing, and optional git worktree isolation. Each harness enforces its own configured permissions and native sandbox (SDD emits no permission-bypass flags; the former `readOnly` mode was removed and obsolete requests fail with `read_only_removed`; failed permission denials name the denied tool/permission and available paths in the summary).
 
 Manage named accounts with `sdd account` (`add --login`, `set --plan/--capacity`, `status --view capacity|routing`), route by task profile (`fast`, `review`, `code`, …), attach images, audio, and video, ask metered decision models (`gemini-decision-2`, `gpt-6-luna`) typed questions with `decide`, make or edit pictures by API key with [`image-api`](docs/reference.md#pictures-by-api-key-image-api), make pictures and video clips with [`grok`](docs/reference.md#pictures-and-clips-from-xai-grok), and run multi-turn sessions on the optional standalone daemon.
 

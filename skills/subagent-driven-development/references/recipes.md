@@ -25,18 +25,18 @@ claude, codex, and agy run on accounts you already pay for, and their quota wind
 |---|---|
 | Headroom, and the window resets soon | Put codex on everything it can do (review, implement, image). That quota is gone at reset anyway |
 | Window nearly used up | Keep codex for the job that most needs it (the hard implementation, the `effort:"high"` review) and send breadth to the metered roster |
-| `limitReached` set | Don't dispatch codex. Route to agy or the metered roster. readOnly agy cannot run `git diff`, so paste the diff into the prompt |
+| `limitReached` set | Don't dispatch codex. Route to agy or the metered roster and reference files by path |
 
 3. **agy has a live meter and a legible wall.** `usage(adapter:"agy")` runs `agy usage` (no model call, zero tokens; verified agy 1.6.1, 2026-12-19) and reports four windows: `gemini-5h` and `gemini-weekly` for Gemini models, `third-party-5h` and `third-party-weekly` for agy's Claude and GPT models. Read the pool that matches the model you plan to send: a full third-party window does not stop Gemini work. A failed or unparsed `agy usage` reports an error, never `0%`; don't read a missing reading as "plenty left". The meter can lag, so the wall stays the backstop: when agy is out, the job fails within a few seconds with a summary that starts `agy: QUOTA_EXHAUSTED scope=<third-party|individual> resets_in=<time>` (same token for `kind:"image"` and `kind:"vision"`). Then:
 
 | `scope` | What's out | Re-dispatch the same prompt on |
 |---|---|---|
-| `third-party` | Non-Google models on agy: Claude, and probably GPT-OSS (inferred from the message, unverified). Gemini models on agy still run | `claude`, mapping the agy model id: `claude-opus-5-5-high` becomes `model:"claude-opus-5-5", effort:"high"` (same for `sonnet`). Keep `readOnly`, `cwd`, `addDir`. Or stay on agy with a Gemini model if the user doesn't need Claude |
+| `third-party` | Non-Google models on agy: Claude, and probably GPT-OSS (inferred from the message, unverified). Gemini models on agy still run | `claude`, mapping the agy model id: `claude-opus-5-5-high` becomes `model:"claude-opus-5-5", effort:"high"` (same for `sonnet`). Keep `cwd`, `addDir`. Or stay on agy with a Gemini model if the user doesn't need Claude |
 | `individual` | Every agy model | `claude` for a Claude model; `codex` for code, review, or an image |
 
    - **Stop dispatching agy until `resets_in` passes.** Don't let every job in a fan-out fail first: after the first `QUOTA_EXHAUSTED`, route the rest of the batch directly. `individual` walls have been seen with resets several days out (151 h on 2026-11-22).
    - **The fallback is not free.** agy runs on the subscription; `claude` runs on the user's Claude plan. A one-line Fable job measured $0.38 equivalent (2026-11-26), probably mostly Claude Code's startup context (unverified), so prefer fewer, larger jobs on `claude`, and say so when a fan-out moves there.
-   - **Only on `QUOTA_EXHAUSTED`.** Any other agy failure (a missing file, a refused tool under readOnly) fails the same way on `claude`; fix the input instead.
+   - **Only on `QUOTA_EXHAUSTED`.** Any other agy failure (a missing file, a permission denial) should be diagnosed from the failure summary rather than retried on another adapter.
 4. **Metered harnesses are cheap, not free.** A review costs cents. Fan them out on purpose, for the vendor diversity, not as a default.
 5. **Let a profile do the routing.** Instead of hand-picking a harness per job, dispatch with `adapter:"auto"` and a task profile. The router skips cooled-down, stopped, and missing adapters, keeps prepaid ahead of metered, and applies the winning target's model and effort:
 
@@ -96,7 +96,7 @@ Under ## Findings, one finding per line, exactly:
 - [critical|high|medium|low] path:line: <one-sentence claim>
 ```
 
-Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every distinct healthy target of the `review` profile (codex, claude, agy by default). The profile panel never includes metered adapters, so name grok, kimi, qwen, or mistral with `ensemble(adapters:[...])` and no profile when you want them. Each reviewer keeps its target's model and effort and runs readOnly. Pass `exclude` to drop one, or `adapters` to restrict the panel. readOnly agy reads files by exact path only, so paste the diff into the shared prompt.
+Shortcut: `ensemble(profile:"review", prompt)` fans the prompt across every distinct healthy target of the `review` profile (codex, claude, agy by default). The profile panel never includes metered adapters, so name grok, kimi, qwen, or mistral with `ensemble(adapters:[...])` and no profile when you want them. Each reviewer keeps its target's model and effort and receives the advisory review instruction (instruction, not enforcement). Pass `exclude` to drop one, or `adapters` to restrict the panel. Reference files by path so every harness can inspect them under its native permissions.
 
 **Step 2: cluster.** Read every result. Two findings are one cluster when they name the same file, lines within about 5 of each other, and the same defect. For each cluster record: the claim, `k` (how many reviewers raised it), `n` (how many reviewed), and the reviewers' severities.
 
@@ -117,7 +117,7 @@ Run `sdd daemon start` for persistent sessions. Workflow and signal execution is
 **A session that survives a quota wall.** Iterating on one change with the same harness:
 
 ```
-session(action:"turn", prompt:"Review src/lib/jobs.ts for races; list findings", profile:"review", readOnly:true, onQuota:"wait")
+session(action:"turn", prompt:"Review src/lib/jobs.ts for races; list findings", profile:"review", onQuota:"wait")
   → { sessionId: "…", turn: {...} }
 session(action:"turn", sessionId:"…", prompt:"Write a failing test for finding 1")
 session(action:"status", sessionId:"…")    # turns, current adapter, waiting_quota?
@@ -127,7 +127,7 @@ session(action:"close", sessionId:"…")
 - **`onQuota:"wait"`** parks the session until the harness's reset, then retries the turn once. It is the right call when only this harness will do, like a long codex conversation. A reset more than 6 h out is refused.
 - **`allowHandoff:true`** moves to another harness instead and sends it a transcript of the earlier turns. Use it when continuity matters more than the vendor.
 - **One turn at a time.** Turns of one session run one at a time. To try two directions, run two sessions (separate worktrees if they write). `fork` returns a snapshot seed of the turns so far, but no tool consumes a seed yet.
-- **From a script:** `sdd session turn <id> "<prompt>" --profile review --read-only --on-quota wait`, then `sdd session status <id>` and `sdd session close <id>`.
+- **From a script:** `sdd session turn <id> "<prompt>" --profile review --on-quota wait`, then `sdd session status <id>` and `sdd session close <id>`.
 
 ## 5. Typed decisions over a batch
 

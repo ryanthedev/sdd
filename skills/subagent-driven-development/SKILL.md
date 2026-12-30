@@ -50,7 +50,7 @@ Don't oversell it as "async that Bash can't do" — that claim doesn't survive s
 
 `dispatch` returns a `jobId` immediately; it never blocks, and it **never refuses a job for concurrency reasons**. Every dispatch runs, right now, in parallel with everything else already running. There is no write-write guard, no read-during-write interlock, no mode: the server does not model which jobs read the tree and which write it. **You do.**
 
-By default every agent harness runs permissively (so it can edit the tree you hand it). For reviews and read-only analysis, pass `readOnly: true` on `dispatch` — `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list), `grok` (`--sandbox read-only --permission-mode plan`), and `mistral` (`--agent plan`) enforce read-only natively (agy readOnly reads files by exact path only, so name the files or paste the diff into the prompt); `kimi` and `qwen` reject `readOnly: true` loudly rather than silently running permissively.
+Each agent harness enforces its own configured permissions and native sandbox (`codex` keeps `--sandbox workspace-write`; `agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval; SDD emits no permission-bypass flags). The former `readOnly` mode has been removed: any request or config carrying `readOnly` (or CLI `--read-only`) fails closed with `read_only_removed`. For reviews, use `profile: "review"` (or `visual`/`audio`/`video`) or `ensemble` — SDD prepends an **advisory review instruction** telling the harness to inspect files by path, make no edits, and report any denied action (this is an instruction, not enforcement). If a harness denies a tool or permission and the job fails, the first 300 characters of `summary` name the denied permission/tool (including `read_file`) and the paths SDD made available (`cwd`, `addDir`, media dirs) without repeating bypass-flag hints. Never retry around a denial by embedding files or bypassing permissions.
 
 What follows is orchestration discipline you must apply yourself — advice, not a guarantee:
 
@@ -81,15 +81,15 @@ What follows is orchestration discipline you must apply yourself — advice, not
 
 | Want | Call |
 |---|---|
-| Balanced review / second opinion | `dispatch(adapter:"codex", readOnly:true, prompt, cwd)` — default model (`gpt-6.3-astra`), `medium` effort |
+| Balanced review / second opinion | `dispatch(adapter:"codex", profile:"review", prompt, cwd)` — default model (`gpt-6.3-astra`), `high` effort |
 | Deep analysis, subtle correctness, security-sensitive code | add `effort:"high"` or `effort:"xhigh"` (up to `"max"` / `"ultra"` / `"persistent"` on `gpt-6.3-astra`) |
 | Fast/cheap spot-check | add `effort:"low"` (optionally `model:"gpt-6.2-sol"` or `serviceTier:"priority"` / `"fast"`) |
 | Hard coding on the flagship tier | `model:"gpt-6.3-astra", effort:"xhigh"` or `"persistent"` (call `list_models("codex")` for the live catalog) |
 
-**Per-call model, effort, readOnly, and serviceTier selection:**
+**Per-call model, effort, and serviceTier selection:**
 - Call `list_models` to inspect live model IDs, default efforts, supported effort levels, and service tiers without guessing.
-- Use `dispatch(adapter:"codex", model:"<name>", effort:"low|medium|high|xhigh|max|ultra|persistent", serviceTier?:"fast|flex|priority", readOnly?:true, ...)`.
-- Per-call `model`, `effort`, and `serviceTier` are **allowlisted** — NOT arbitrary `-c key=value` config. `readOnly:true` switches codex to `--sandbox read-only`; otherwise it runs `--sandbox workspace-write`. `danger-full-access` is structurally unreachable.
+- Use `dispatch(adapter:"codex", model:"<name>", effort:"low|medium|high|xhigh|max|ultra|persistent", serviceTier?:"fast|flex|priority", ...)`.
+- Per-call `model`, `effort`, and `serviceTier` are **allowlisted** — NOT arbitrary `-c key=value` config. Codex runs under `--sandbox workspace-write` (or `-c sandbox_mode=workspace-write` on resume); `danger-full-access` is structurally unreachable.
 
 **Checking quota before you spend it:**
 - `usage(adapter:"codex")` reports the plan tier, each metered window's percent used, when it resets, and credit state. It reads codex's own account endpoint over the app-server protocol — **no model call, no tokens, no work unit** — so it is cheap to call before a fan-out.
@@ -103,25 +103,18 @@ What follows is orchestration discipline you must apply yourself — advice, not
 
 ### claude — review / implement
 - Invokes `claude -p <prompt>` with `--no-session-persistence` (never clutters `/resume`).
-- Supports `model` (aliases `opus`, `sonnet`, `fable`, `haiku`, or any full model ID), `effort` (`low|medium|high|xhigh|max`, validated in the adapter because the CLI silently ignores unknown values), `addDir`, and `readOnly:true` (`--permission-mode plan` instead of `--dangerously-skip-permissions`).
+- Supports `model` (aliases `opus`, `sonnet`, `fable`, `haiku`, or any full model ID), `effort` (`low|medium|high|xhigh|max`, validated in the adapter because the CLI silently ignores unknown values), and `addDir`. Runs under Claude Code's native configured permissions (no bypass flags).
 - Shares the `VERDICT:` + `## Findings` output contract, so it plugs straight into ensemble reviews alongside `codex`, `grok`, `kimi`, `qwen`, and `mistral`.
 
 ### agy — review / implement
 - **Flag order:** all flags go before `--print`; the prompt is the single argv element immediately after it. The adapter enforces this structurally, and you should keep the order if you ever construct an agy call outside this MCP.
 - `opts.effort` reaches agy as `--effort low|medium|high|xhigh|max` (verified against agy 1.5.14; `ultra` is rejected loudly). Call `list_models("agy")` for the live model roster.
-- `opts.readOnly: true` runs agy with `--sandbox --mode plan` (no `--dangerously-skip-permissions`) **plus a `--settings` deny list**, and prepends a notice telling the model what is unavailable; the model reads files by exact path only (agy reports no listing or search tool). Without `readOnly: true`, agy runs with `--dangerously-skip-permissions` and may edit the tree. What readOnly agy can really do (verified on agy 1.5.14, 2026-11-22):
-  - **It reads files by exact path only.** agy's own tool list shows no list, glob or grep tool (reported by agy, not enforced by a deny rule), and `read_file` fails on directories. Name the exact files, or paste the diff or command output, into the prompt. A prompt like "review the most recent commit" or "list every TODO" cannot succeed.
-  - **Why the deny list exists:** without it, headless plan mode honours the user's own agy allow list (`~/.gemini/antigravity-cli/settings.json`), so `command(*)` and `mcp(*)` rules there let shell and MCP calls run under "read-only", and the OS sandbox still allows writes to temp dirs. Plan mode alone is not read-only.
-  - **Verified denied** (refused with a rule-match error the model can see; the turn continues): `command`, `write_file` (including `edit_file`), `mcp`, and `unsandboxed` (`run_workflow`), inherited by subagents. `read_url`, `execute_url` and `download_url` are denied by rule but were not exercised.
-  - **Unverified:** `search_web`, `send_message`, `schedule`, `swarm`, `ask_question`, `manage_task` and `list_resources`/`read_resource` under the deny list, and agy's other settings layers (project files, app settings, admin settings). Do not assume they are blocked.
-  - **Plan artifacts:** plan mode may still write plan documents into `~/.gemini/antigravity-cli/brain/<conversation>/`, outside your tree. Whether the `write_file` deny blocks that was not checked.
-  - **Failure summaries** (the cause is in the first 300 chars; `agy.ts` `parseResult` is the source of truth):
-    - `agy: stopped with no verdict: it auto-denied a tool needing the "<permission>" permission (headless mode cannot prompt)` is agy's own headless auto-deny line on stderr. The summary adds a clause: `command` says shell commands are blocked, `write_file` says file writes are blocked, any other permission says that tool is blocked. It is the expected shape when a tool outside the deny list defaults to ask. Every deny-listed permission (`command`, `write_file`, `mcp`, `unsandboxed`, `read_url`, `execute_url`, `download_url`) appearing here under readOnly is unexpected, so treat it as a sign the deny list was not applied.
-    - `agy: missing AGY_RESULT marker (exit N)` is the generic stop (stderr and stdout tails follow).
-    - `agy: exited with code N` is a marker with a non-zero exit.
-    - `agy: reported FAILED: <cause>` carries the model's own stated reason, usually a missing file or command output; a bare `agy: reported FAILED` means it said nothing before the marker.
-  - **If you must re-run writable agy** to get shell access: writable agy runs `--dangerously-skip-permissions`, so it auto-approves MCP calls and URL fetches, and the OS sandbox only limits shell file access to the workspace and temp dirs. A fresh worktree starts at HEAD, so uncommitted work is not in it. Prefer pasting the context into a readOnly prompt.
-  - Stamp: agy 1.5.14, 2026-11-22. Re-verify after an agy upgrade.
+- Runs under `--sandbox` with agy's own configured permissions (no permission-bypass flags, no injected `--settings`). Name the files to inspect by path.
+- **Reading failure & denial summaries** (the cause is in the first 300 chars; `agy.ts` `parseResult` and `src/lib/denial.ts` are the source of truth):
+  - `agy: permission denied for "<permission>" (headless mode cannot prompt); available paths: cwd=..., addDir=..., media=...` — agy auto-denied a tool needing `<permission>` (including `read_file`, `write_file`, `command`, or `"unknown"` if unparseable). Summaries never repeat bypass-flag hints.
+  - `agy: missing AGY_RESULT marker (exit N)` is the generic stop (stderr and stdout tails follow).
+  - `agy: exited with code N` is a marker with a non-zero exit.
+  - `agy: reported FAILED: <cause>` carries the model's own stated reason; a bare `agy: reported FAILED` means it said nothing before the marker.
 - Output contract: the last line of output must be exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsing takes the **last** matching line, not the first — a harness that echoes the instruction back before its real verdict would otherwise fool a first-match parse.
 
 ### image generation — `kind: "image"` on agy or codex
@@ -144,7 +137,7 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 
 | Job | Adapter |
 |---|---|
-| Code review, second opinion | `claude`, `codex`, or the review roster (`grok`, `kimi`, `qwen`, `mistral`); pass `readOnly:true` on harnesses that support it |
+| Code review, second opinion | `claude`, `codex`, or the review roster (`grok`, `kimi`, `qwen`, `mistral`); use `profile:"review"` for the advisory review instruction |
 | Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"`/`"persistent"` (`gpt-6.3-astra` default) or `claude` with `model:"opus"` (`claude-opus-5-5`) / `model:"fable"` (`claude-fable-5-2`), `effort:"high"` |
 | Fast/cheap spot-check | `dispatch(adapter:"auto", profile:"fast")` (claude `haiku`, codex `gpt-6-luna`, agy `gemini-helium-low`), or `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |
 | What models & effort levels exist right now? | `list_models` — live catalog, no tokens, no work unit |
@@ -161,19 +154,19 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 
 ### Task profiles: name the job shape, let the router pick the target
 
-A **profile** is a named, ordered list of targets (adapter + `model` + `effort` + `kind` + `readOnly` + `serviceTier` + `weight`). Pass `profile` instead of hand-picking a model, and `sdd` routes to the best healthy target and applies its defaults. Built-ins: `default`, `fast`, `spec`, `code`, `review` (readOnly), `deep`, `vision`, `image`, and the multimodal `visual`, `audio`, `video` (readOnly; pass `images`/`audio`/`video` paths — routing skips adapters lacking that modality) and `transcribe` (whisper). Run `sdd profiles` (or `bun run sdd profiles --json`) to see the merged roster, effective weights, and target shares before relying on one.
+A **profile** is a named, ordered list of targets (adapter + `model` + `effort` + `kind` + `serviceTier` + `weight`). Pass `profile` instead of hand-picking a model, and `sdd` routes to the best healthy target and applies its defaults. Built-ins: `default`, `fast`, `spec`, `code`, `review` (advisory review instruction), `deep`, `vision`, `image`, and the multimodal `visual`, `audio`, `video` (advisory review instruction; pass `images`/`audio`/`video` paths — routing skips adapters lacking that modality) and `transcribe` (whisper). Run `sdd profiles` (or `bun run sdd profiles --json`) to see the merged roster, effective weights, and target shares before relying on one.
 
 | Want | Call |
 |---|---|
-| Best healthy target for a job shape | `dispatch(adapter:"auto", profile:"fast"\|"code"\|"deep"\|..., prompt)`; the winner's model/effort/kind/readOnly/serviceTier apply |
+| Best healthy target for a job shape | `dispatch(adapter:"auto", profile:"fast"\|"code"\|"deep"\|..., prompt)`; the winner's model/effort/kind/serviceTier apply |
 | A specific harness, profile-calibrated | `dispatch(adapter:"codex", profile:"deep", prompt)`; codex's target in `deep` fills unset options (`gpt-6.3-astra`, `xhigh`) |
 | Route around a harness | add `exclude:["agy"]` (or `"adapter:model"`, or a full target key) |
-| Multi-vendor review panel | `ensemble(profile:"review", prompt)`; every distinct healthy target reviews, readOnly by default |
+| Multi-vendor review panel | `ensemble(profile:"review", prompt)`; every distinct healthy target reviews with the advisory review instruction |
 | Check routing without spending | `gate(profile:"review", panel:3)` or `sdd route --profile review --panel 3`; neither commits |
 
 Rules that keep routing honest:
 
-- **Explicit args win.** Caller `model`/`effort`/`kind`/`readOnly`/`serviceTier` beat the target's defaults, which beat the profile's. An unknown profile name is refused (`unknown_profile`), never replaced with `default`. `task` is a legacy alias; `profile` wins.
+- **Explicit args win.** Caller `model`/`effort`/`kind`/`serviceTier` beat the target's defaults, which beat the profile's. An unknown profile name is refused (`unknown_profile`), never replaced with `default`. `task` is a legacy alias; `profile` wins. Obsolete `readOnly` requests or config entries are refused (`read_only_removed`).
 - **Health beats weight.** The gate ranks by billing tier (prepaid first), then non-tight, then probe health, and only then by weight. Weights cannot move prepaid work onto a metered key.
 - **Fable only routes to accounts that have it.** With a Fable model, the gate stops a Claude account whose usage report shows no Fable limit (`no Fable limit on its plan, so Fable is not included`) and picks another account, or stops if none has it. An account whose usage could not be read stays eligible.
 - **Weighted-deficit routing is deterministic.** With `routingMode: "weighted"` (or `"auto"` plus any explicit weight), equally healthy targets are ordered by `targetShare - actualShare`, where `actualShare` comes from recent *committed* selections. Only `dispatch(adapter:"auto")` (after a successful spawn) `sdd route --commit`, and `POST /v1/gate` with `commit: true` commit; the `gate` tool and `ensemble` never do. Weight `0` takes a target out of auto-routing.
@@ -235,7 +228,7 @@ Full per-harness capability + auth table: [`references/harnesses.md`](references
 
 Use `accounts(action: "list")` to inspect named pools (allowlisted metadata: `kind`, `planTier`, `capacity`, `priority`, `explicitOnly`, `reservePct`). To see why an account is or isn't picked, run `sdd account status --view routing [--profile <p>] [--model <m>]` (dry run, never commits) or `--view capacity` for usable units per window; `insufficient history` under `--view pace` means pacing has too few samples to judge, not zero use. Pin a job with `account` or use `accounts(action: "use", adapter, account)` to change the shared default when requested. Keep credentials and login in the local CLI.
 
-`dispatch(adapter, prompt, account?, cwd?, timeoutMs?, model?, effort?, readOnly?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, readOnly?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, cwd?, onQuota?, signalName?, payload?)` (daemon-backed; see §7 and the reference), `decide(questions+items | requestPath, provider?, model?, dryRun?, outputPath?, imageResolution?, maxConcurrency?, allowFallback?, timeoutMs?)` (in-process typed decisions, returns when done), `accounts(action, adapter?, account?)` (metadata-only account listing and default switching). Seventeen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
+`dispatch(adapter, prompt, account?, cwd?, timeoutMs?, model?, effort?, isolation?, fallback?, profile?, exclude?, task?, allowMetered?, outputSchema?, serviceTier?, addDir?, images?, audio?, video?, ...) → jobId`, `ensemble(adapters? | profile?, prompt, exclude?, cwd?, ...)`, `status(jobId)`, `result(jobId)`, `wait(jobIds, timeoutMs?, mode?)`, `cancel(jobId)`, `list_adapters()`, `list_jobs(includeHistory?, limit?)`, `list_models(adapter?, refresh?)`, `check_adapter(adapter, timeoutMs?, cwd?)`, `usage(adapter?, refresh?)`, `gate(adapter?, profile?, task?, exclude?, panel?, candidates?, allowMetered?, refresh?)`, `preflight()`, `session(action, sessionId?, prompt?, adapter?, profile?, cwd?, model?, effort?, onQuota?, allowHandoff?, timeoutMs?)`, `workflow(action, runId?, steps?, cwd?, onQuota?, signalName?, payload?)` (retired), `decide(questions+items | requestPath, provider?, model?, dryRun?, outputPath?, imageResolution?, maxConcurrency?, allowFallback?, timeoutMs?)` (in-process typed decisions, returns when done), `accounts(action, adapter?, account?)` (metadata-only account listing and default switching). Seventeen tools total. Full parameter and return-shape reference: [`docs/reference.md`](../../docs/reference.md).
 
 ## 6. Recipes: running it at full strength
 

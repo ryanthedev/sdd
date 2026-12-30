@@ -6,19 +6,19 @@ The load-bearing distinction: **a harness that shows up in `list_adapters` with 
 
 ## Capability table
 
-By default every agent harness runs permissively (so it can act headlessly without blocking on TTY prompts). Pass `readOnly: true` on `dispatch` to run in native non-writing mode where supported: `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list; reads files by exact path only, so name the files or paste the diff or command output into the prompt; see the agy gotcha in SKILL.md), `grok` (`--sandbox read-only --permission-mode plan`; plan mode alone lets shell writes through, and temp dirs and the grok home folder stay writable), and `mistral` (`--agent plan`). `kimi` (whose CLI refuses `--plan` alongside `-p`) and `qwen` reject `readOnly: true` loudly rather than silently running permissively. Whether two writable jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
+SDD emits no permission-bypass flags (`--dangerously-skip-permissions`, `--yolo`, `--auto-approve`, `--always-approve`, etc.) and lets each harness enforce its own configured permissions and native sandbox (`codex` keeps `--sandbox workspace-write`; `agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval which SDD does not set). The former `readOnly` mode has been removed (`read_only_removed`). For reviews, use `profile: "review"` or `ensemble` (advisory instruction, not enforcement). Whether two jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
 
 ### Agent harnesses
 
 | Adapter | Provider / CLI | PATH binary | What it's for | Auth requirement |
 |---|---|---|---|---|
-| `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), `readOnly:true` (`--permission-mode plan`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
-| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); runs `--sandbox workspace-write` (or `--sandbox read-only` with `readOnly:true`); supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
-| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; supports `model` (live via `list_models`), `readOnly:true` (`--sandbox read-only --permission-mode plan`), and `addDir` | `XAI_API_KEY` env var |
-| `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; supports `model` (`-m`) and `addDir`; rejects `readOnly:true` (CLI refuses `--plan` with `-p`) | `MOONSHOT_API_KEY` env var |
-| `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; rejects `readOnly:true` | `DASHSCOPE_API_KEY` env var |
-| `mistral` | Mistral Vibe, `vibe -p` | `vibe` (name ≠ binary) | Review / second opinion; supports `readOnly:true` (`--agent plan`) and `addDir` | `MISTRAL_API_KEY` env var |
-| `agy` | General review/implement harness, `agy --print` | `agy` | Review AND implement; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max`), `readOnly:true` (`--sandbox --mode plan` plus a deny list; reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff; no shell, writes, MCP or URL fetches; plan files may land under `~/.gemini/antigravity-cli/brain/`, unverified under the deny list), and `addDir` | agy's own login flow; verify with `check_adapter` |
+| `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; native Claude permissions; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
+| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); runs `--sandbox workspace-write` (or `-c sandbox_mode=workspace-write` on resume); supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
+| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; native grok permissions; supports `model` (live via `list_models`) and `addDir` | `XAI_API_KEY` env var |
+| `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; `kimi -p` applies its own automatic approval (SDD sets no approval flag); supports `model` (`-m`) and `addDir` | `MOONSHOT_API_KEY` env var |
+| `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; native qwen permissions | `DASHSCOPE_API_KEY` env var |
+| `mistral` | Mistral Vibe, `vibe -p` | `vibe` (name ≠ binary) | Review / second opinion; native vibe permissions; supports `addDir` | `MISTRAL_API_KEY` env var |
+| `agy` | General review/implement harness, `agy --print --sandbox` | `agy` | Review AND implement; runs under `--sandbox` with native agy permissions; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | agy's own login flow; verify with `check_adapter` |
 
 ### Artifact producers
 
@@ -70,7 +70,7 @@ They differ along two axes:
 |---|---|---|
 | `claude` | `image`, `pdf` | `images[]` are listed in the prompt and their parent dirs added with `--add-dir` |
 | `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
-| `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own file reads, including under `readOnly` |
+| `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own `read_file` tool |
 | `agy` `image` / `vision`, `grok` (`default`) | none | Refused with `unsupported_modality` |
 | `grok` `image` | `image` | Up to 5 PNG, JPEG or WebP pictures |
 | `grok` `video` | `image`, `video` | Images as frames or references, or one MP4 to edit or extend |
@@ -124,7 +124,7 @@ A job's terminal state is decided by exit code **and** the adapter's `parseResul
 | Harness(es) | Required output contract |
 |---|---|
 | `claude`, `codex`, `grok`, `kimi`, `qwen`, `mistral` | A `VERDICT:` line **plus** a `## Findings` section (`src/lib/review-contract.ts`). Missing either → `failed`. `claude` checks the same markers inside its JSON envelope's `result` on a stateful turn. |
-| `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: stopped with no verdict: it auto-denied a tool needing the "<permission>" permission`, `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), and `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
+| `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: permission denied for "<permission>" (headless mode cannot prompt); available paths: ...` (never repeating bypass-flag hints), `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
 | `agy` `kind:"image"` | `AGY_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. A marker with no file on disk → `failed`. |
 | `codex` `kind:"image"` | `CODEX_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. Same shared contract (`src/lib/image-contract.ts`), same on-disk proof. |
 | `image-api` | `IMAGE_SAVED: <absolute path>` plus a `SDD_IMAGE_API_RESULT:` line, the PNG on disk, and the requested size (`nano-banana-3`: the requested aspect within 2%). A paid picture that misses this is `failed` but kept, and named in `artifacts`. |
