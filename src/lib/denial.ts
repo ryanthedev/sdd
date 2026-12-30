@@ -49,7 +49,7 @@ export function detectAgyDenial(stderr: string): string | undefined {
 }
 
 const GENERIC_DENIAL_LINE_RE =
-  /\bauto-denied\b|\bpermission\s+denied\b|\brequires?\s+(?:user\s+)?(?:approval|permission|confirmation)\b|\bapproval\s+required\b|\bcannot\s+prompt\s+for\s+(?:approval|permission)\b|\bblocked\s+by\s+(?:sandbox|policy|permissions?)\b|\boperation\s+not\s+permitted\b|\b(?:tool|action|command)\s+(?:["']?[A-Za-z0-9_.:-]+["']?\s+)?(?:was\s+)?(?:denied|blocked|refused|rejected)\b/i;
+  /\bauto-denied\b|\bpermission\s+denied\b|\brequires?\s+(?:user\s+)?(?:approval|permission|confirmation)\b|\bapproval\s+required\b|\bcannot\s+prompt\s+for\s+(?:approval|permission)\b|\bblocked\s+by\s+(?:(?:read-only\s+)?sandbox|policy|permissions?)\b|\boperation\s+not\s+permitted\b|\b(?:tool|action|command)\s+(?:["']?[A-Za-z0-9_.:-]+["']?\s+)?(?:was\s+)?(?:denied|blocked|refused|rejected)\b/i;
 
 const TOOL_NAME_EXTRACTORS: readonly RegExp[] = [
   /required the "([A-Za-z0-9_.:-]{1,40})" permission/i,

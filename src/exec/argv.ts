@@ -210,20 +210,19 @@ function buildCodexCommand(
   }
   for (const img of images) flags.push("-i", img);
 
-  const sandbox = "workspace-write";
   const useStdin = shouldUseStdin(prompt, opts.stdinPrompt);
   const promptArg = useStdin ? "-" : prompt;
 
   if (opts.resumeSessionId !== undefined) {
     const resumeId = assertCleanId("codex", "resumeSessionId", opts.resumeSessionId);
     return {
-      argv: [binary, "exec", "resume", ...flags, "-c", `sandbox_mode=${sandbox}`, resumeId, promptArg],
+      argv: [binary, "exec", "resume", ...flags, resumeId, promptArg],
       stdinText: useStdin ? prompt : null,
       finalPrompt: prompt,
     };
   }
   return {
-    argv: [binary, "exec", ...flags, "--sandbox", sandbox, promptArg],
+    argv: [binary, "exec", ...flags, promptArg],
     stdinText: useStdin ? prompt : null,
     finalPrompt: prompt,
   };
