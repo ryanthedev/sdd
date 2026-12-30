@@ -10,6 +10,7 @@ Use the existing Omni navigation and theme. This sketch shows the content area o
 
 ~~~text
  Training a local model             Pins 2   Files 3   People 4   Pause
+ Open discussion ▾     Switch to Mentions only
  You   Claude · writing   Codex · idle   Gemini · waiting for you
  ─────────────────────────────────────────────────────────────────────
  Pinned by you    Must run offline on this Mac.              All pins
@@ -34,6 +35,10 @@ Use the existing Omni navigation and theme. This sketch shows the content area o
  Replying to Gemini · visible to room                         Cancel
  [ + ] Both. Include dataset preparation too.                [ Send ]
 ~~~
+
+### Speaking controls
+
+Show Independent answers with a completed count, then Open discussion. Keep Mentions only available throughout. Distinguish waiting for an opening answer from a failed participant. In Mentions only, preview each requested responder or show “Post without requesting a reply”. Keep Pause separate.
 
 ### Reading and acting
 

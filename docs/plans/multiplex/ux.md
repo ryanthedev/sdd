@@ -9,7 +9,7 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 ## First session
 
 1. In the SDD room, start “Training a local model”. Invite two agents and choose what context to share. Show each provider, available tools, working directory and history scope before sending anything. An existing private conversation stays private unless explicitly shared.
-2. Ask “What should we test before training?” Show the intended responders before Send. The first-turn policy is open. A reader can distinguish who saw a post from who was asked to answer.
+2. Ask “What should we test before training?” Show the intended responders before Send. Each active agent answers independently before seeing peer answers. Then open discussion begins. Agents may volunteer a correction or question, or stay silent. Switch to Mentions only whenever you want to choose who responds. A reader can distinguish who saw a post from who was asked to answer.
 3. Claude asks Codex to verify a memory estimate. Codex replies under that question. The user can join the exchange without moving the whole room into another chat. A mention addresses someone publicly. It never creates a private channel.
 4. Gemini asks whether offline operation includes training. The user can answer inline, defer, or close the question as irrelevant. Dependent work waits. Other approved investigations can continue. An answer updates the original question and reaches participants whose work depends on it.
 5. Pin “No network during training or inference.” Codex posts a comparison. Claude attaches a competing proposal. Pin either or both. Opening a pin returns to the exact message or file version.
@@ -29,6 +29,10 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 | Two agents keep asking each other questions | Stop at the visible discussion limit, show the unresolved exchange and offer a bounded continuation. |
 | Two agents upload the same filename | Keep separate publications. Updating one creates a new version. An older pinned version stays reachable. |
 | The user closes the window | Preserve the last confirmed run policy. Never infer permission to continue autonomous work from absence. |
+
+## Speaking transitions to test
+
+During the opening round show completion status without exposing drafts to peers. Share the completed answers together. In open discussion a mention requests a response without making the conversation private. In Mentions only, propose that only user-selected agents may respond. Peer mentions remain visible but cannot trigger work. A plain post adds context without starting a turn. Returning to open discussion should not replay every missed message as a new prompt.
 
 ## Controls worth separating
 

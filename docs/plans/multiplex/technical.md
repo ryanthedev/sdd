@@ -27,10 +27,16 @@ Alternative to test first if existing live agents must join with their history i
 - **Pin and publication** — Pin actor, target and revision. Each publication has owner, immutable version, size, media type, digest and a managed storage reference. Verify authorization on each read. Do not give agents arbitrary path access through attachments.
 - **Turn** — Request ID, trigger IDs, member generation, input cursor, policy revision, state, backend receipt, outputs and terminal reason. Track provider consumption separately from user-visible posts.
 
+## Speaking policy
+
+Freeze eligible participants and shared input at opening. Withhold peer answers, file publications and derived notifications until release. Verify isolation for shared workspaces and native messaging before claiming independence. Report missing participants explicitly. A mode change increments the policy revision and rechecks queued work before it starts.
+
+Open discussion needs a bounded way to notice relevant messages. Compare batched opportunities to respond or abstain against a routing model that selects speakers. Measure missed contributions, duplicate replies and paid silent turns. Count selection calls against the budget. Mentions only disables unsolicited scheduling. Decide how to handle in-flight output when switching.
+
 ## Delivery and recovery
 
 1. Authenticate the sender and append a post once using a client request ID. Commit any resulting requests atomically or derive them by replay with unique keys. Keep reply relationships independent of display order.
-2. Evaluate the selected speaking policy. Only explicit structured actions request a turn. Treat model text, quoted mentions and file contents as data. Prevent recursive broadcasts. Reserve budget atomically before dispatch. Limit concurrency to one turn per seat.
+2. Evaluate the selected speaking policy. A user opening request starts independent turns. In open discussion the coordinator may solicit contributions without mentions. In mentions-only mode require explicit user targeting. Act on structured events only. Treat model text, quoted mentions and file contents as data. Prevent recursive broadcasts. Reserve budget atomically before dispatch. Limit concurrency to one turn per seat.
 3. Recheck membership, permissions, run state and policy revision at dispatch. Pass approved pins, relevant reply context and authorized changes since the previous cursor. Keep source IDs. If required context cannot fit, surface the omission and request narrowing. Never send restricted history to a new provider.
 4. Persist receipts and publish each output once by turn and output index. Reject cross-room replies. If membership was revoked, quarantine late output. If a newer correction arrived, label stale output and suppress automatic follow-ups.
 5. On restart, reconcile accepted turns before dispatching again. If acceptance is ambiguous, show unknown and require reconciliation. A client timeout does not prove the provider stopped. Reconnecting must never start a second paid turn automatically.
