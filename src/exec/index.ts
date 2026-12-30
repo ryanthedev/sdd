@@ -10,7 +10,6 @@ import { readVersion } from "../lib/version.ts";
 export const EXEC_VERSION: string = readVersion();
 
 export {
-  CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS,
   STDIN_AUTO_THRESHOLD_BYTES,
   buildExecArgv,
 } from "./argv.ts";

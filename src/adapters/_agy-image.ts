@@ -62,7 +62,6 @@ import {
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
 import { detectAgyDenial, formatDenialSummary } from "../lib/denial.ts";
-import { resolveReadOnly } from "../lib/path-barricade.ts";
 import type { Capability } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 
@@ -83,7 +82,6 @@ const HARNESS_LABEL = "agy-image";
 const SAVED_MARKER_RE = markerFor("AGY_IMAGE_SAVED");
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  resolveReadOnly(HARNESS_LABEL, opts, false);
   const outPath = resolveImageOutputPath(HARNESS_LABEL, opts);
   const flags = ["--sandbox"];
   pushAgyOptionalStringFlag(flags, opts, "model", "--model", HARNESS_LABEL);

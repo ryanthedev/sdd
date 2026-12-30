@@ -164,7 +164,7 @@ test("dispatch prioritizes pooled accounts, preserves pins and propagates across
 
 test("profile ensemble dispatches the account selected by the panel", async () => {
   recordCooldown("codex@work", "wait", 60_000, rt.cooldownPath);
-  const r = await createEnsembleTool(rt).handler({ profile: "review", prompt: "test", readOnly: false });
+  const r = await createEnsembleTool(rt).handler({ profile: "review", prompt: "test" });
   expect(r.structuredContent?.results).toContainEqual(expect.objectContaining({ adapter: "codex", account: "backup" }));
 });
 

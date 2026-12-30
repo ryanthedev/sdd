@@ -16,19 +16,16 @@
  */
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 import type { FlatAdapterModule, RunContext } from "./types.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "mistral";
 export const binary = "vibe";
-/** Verified against vibe 2.19.0: `--agent plan` selects the builtin non-writing plan agent. */
-export const supportsReadOnly = true;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element.
-  const argv = readOnly ? ["vibe", "--agent", "plan"] : ["vibe"];
+  const argv = ["vibe"];
   if (addDir !== undefined) argv.push("--add-dir", addDir);
   argv.push("-p", prompt);
   return argv;
@@ -42,5 +39,5 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
 
 export const envAllowlist: readonly string[] = ["MISTRAL_*", "VIBE_*"];
 
-const _check: FlatAdapterModule = { name, binary, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
+const _check: FlatAdapterModule = { name, binary, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

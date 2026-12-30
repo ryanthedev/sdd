@@ -8,6 +8,7 @@
  */
 import { z } from "zod";
 import { resolveWorkUnit } from "../adapters/types.ts";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { applyReviewInstruction } from "../lib/review-contract.ts";
 import { agyModelPinsEffort, applyExcludeFilter, EFFORT_LEVELS, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import type { DispatchOpts } from "../types.ts";
@@ -19,7 +20,7 @@ import { err, friendlyMessage, ok, type ToolExtra, type ToolModule } from "./sha
 export const name = "ensemble";
 export const title = "Run a parallel multi-adapter review or second-opinion ensemble";
 export const description =
-  "Fans out a prompt across named adapters or a healthy profile panel in parallel (defaulting to readOnly: true), " +
+  "Fans out a prompt across named adapters or a healthy profile panel in parallel (with an advisory review instruction), " +
   "waits for all jobs up to timeoutMs (default 180s), extracts VERDICT lines, and returns a unified " +
   "comparison summary plus per-adapter jobIds, statuses, verdicts, summaries, and logPaths.";
 
@@ -37,10 +38,6 @@ export const inputShape = {
   exclude: z.array(z.string().min(1)).optional().describe("Exclude by adapter name, adapter:model, or target key."),
   prompt: z.string().min(1).describe("The shared review or analysis prompt sent to every adapter."),
   cwd: z.string().optional().describe("Working directory for all jobs. Defaults to the server's cwd."),
-  readOnly: z
-    .boolean()
-    .optional()
-    .describe("Run adapters in native read-only mode (default: true). Set false only if write access is required."),
   effort: z
     .enum(EFFORT_LEVELS)
     .optional()
@@ -74,6 +71,9 @@ export function createEnsembleTool(rt: Runtime, callerDepth?: number): ToolModul
     description,
     inputShape,
     handler: async (args: EnsembleInput, extra?: ToolExtra) => {
+      if (containsReadOnlyKey(args)) {
+        return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+      }
       const backend = jobBackendOf(rt);
       if (backend.plane === "daemon") {
         if (!backend.ensemble) return err("daemon backend lacks ensemble support", { code: "daemon_unavailable" });
@@ -90,7 +90,8 @@ export function createEnsembleTool(rt: Runtime, callerDepth?: number): ToolModul
           cachedOnly: true,
         });
         if (!decision.allow || !decision.panel?.length) {
-          return err(`ensemble: ${decision.reason}`, { code: "ensemble_no_targets" });
+          const isReadOnlyProfile = decision.policyRefusal === true && decision.reason.includes('sets obsolete "readOnly"');
+          return err(`ensemble: ${decision.reason}`, { code: isReadOnlyProfile ? READ_ONLY_REMOVED_CODE : "ensemble_no_targets" });
         }
         targets = decision.panel;
       } else {
@@ -127,7 +128,6 @@ export function createEnsembleTool(rt: Runtime, callerDepth?: number): ToolModul
           ...(model !== undefined ? { model } : {}),
           ...(effort !== undefined ? { effort } : {}),
           ...(serviceTier !== undefined ? { serviceTier } : {}),
-          readOnly: args.readOnly ?? target.readOnly ?? true,
         };
         try {
           const jobId = rt.jobStore.dispatch(unit, applyReviewInstruction(args.prompt), opts);

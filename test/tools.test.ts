@@ -254,9 +254,7 @@ test("test_DW_1_5_out_of_enum_effort_rejected_at_tool_boundary", () => {
   expect(schema.safeParse({ adapter: "codex", prompt: "p", model: "" }).success).toBe(false);
   expect(schema.safeParse({ adapter: "codex", prompt: "p", model: "gpt-6.2-sol" }).success).toBe(true);
 
-  // readOnly and serviceTier schema validation
-  expect(schema.safeParse({ adapter: "codex", prompt: "p", readOnly: true }).success).toBe(true);
-  expect(schema.safeParse({ adapter: "codex", prompt: "p", readOnly: "yes" }).success).toBe(false);
+  // serviceTier schema validation
   for (const serviceTier of ["fast", "flex", "priority"]) {
     expect(schema.safeParse({ adapter: "codex", prompt: "p", serviceTier }).success).toBe(true);
   }
@@ -441,12 +439,13 @@ test("test_DW_3_3_list_adapters_reports_codex_from_real_adapters_dir", async () 
   const adapters = structured(res).adapters as { name: string; binaryPresent: boolean }[];
 
   const codexEntry = adapters.find((a) => a.name === "codex") as
-    | { name: string; binaryPresent: boolean; effortLevels?: string[]; supportsReadOnly?: boolean; supportsModels?: boolean }
+    | { name: string; binaryPresent: boolean; effortLevels?: string[]; supportsModels?: boolean }
     | undefined;
   expect(codexEntry).toBeDefined();
   expect(typeof codexEntry!.binaryPresent).toBe("boolean");
   expect(codexEntry!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
-  expect(codexEntry!.supportsReadOnly).toBe(true);
+  expect("supportsReadOnly" in codexEntry!).toBe(false);
+  expect("readOnlyNote" in codexEntry!).toBe(false);
   expect(codexEntry!.supportsModels).toBe(true);
   // The rendered line carries the name + PATH verdict prefix.
   expect(res.content[0]!.text).toContain(`codex — binary ${codexEntry!.binaryPresent ? "present" : "MISSING"} on PATH`);
@@ -500,19 +499,16 @@ test("status and result return a clean error for an unknown job id", async () =>
   expect(resultRes.isError).toBe(true);
 });
 
-test("test_DW_1_13_list_adapters_renders_readOnly_note_for_agy_and_plain_readOnly_for_others", async () => {
+test("list_adapters omits supportsReadOnly and readOnlyNote", async () => {
   const rt = createRuntime({ jobStoreOptions: { logDir: freshDir("sdd-tools-logs-") } });
   runtimes.push(rt);
   const res = await createListAdaptersTool(rt).handler({});
   const text = res.content[0]!.text;
-  const lineFor = (n: string) => text.split("\n").find((l) => l.startsWith(`${n} — `))!;
-  expect(lineFor("agy")).toContain("readOnly (reads files by exact path only; no shell, writes, MCP or URL fetches)");
-  for (const n of ["claude", "codex"]) {
-    expect(lineFor(n)).toMatch(/readOnly(?! \()/);
-    expect(lineFor(n)).not.toContain("readOnly (");
+  expect(text).not.toContain("readOnly");
+  for (const entry of structured(res).adapters as Record<string, unknown>[]) {
+    expect("supportsReadOnly" in entry).toBe(false);
+    expect("readOnlyNote" in entry).toBe(false);
   }
-  const agyEntry = (structured(res).adapters as { name: string; readOnlyNote?: string }[]).find((a) => a.name === "agy");
-  expect(agyEntry!.readOnlyNote).toContain("exact path");
 });
 
 test("list_adapters reports supportsSessions and renders 'sessions' only when true", async () => {

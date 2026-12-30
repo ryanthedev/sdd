@@ -11,12 +11,19 @@ import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
+import {
+  containsReadOnlyKey,
+  READ_ONLY_REMOVED_CODE,
+  READ_ONLY_REMOVED_MESSAGE,
+  ReadOnlyRemovedError,
+  readOnlyProfileError,
+} from "../lib/read-only-removed.ts";
 import { applyReviewInstruction, isReviewInstructionProfile } from "../lib/review-contract.ts";
 import { InvalidParamsError, type DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
-import { accountRankingFor, appendRouteSelection, loadRouterConfig, rankAccountEvaluations, tierRankOf } from "../lib/credit-policy.ts";
+import { accountRankingFor, appendRouteSelection, defaultRouterConfigPath, loadRouterConfig, rankAccountEvaluations, tierRankOf } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
   applyExcludeFilter,
@@ -81,13 +88,6 @@ export const inputShape = {
     .describe(
       "Adapter-specific: reasoning-effort level. Accepted values vary by harness (codex: low..persistent; agy and claude: low..max) — " +
         "each adapter enforces its own allowlist and rejects unsupported values loudly. Ignored by adapters that don't read it.",
-    ),
-  readOnly: z
-    .boolean()
-    .optional()
-    .describe(
-      "Run in native read-only / plan mode where supported (claude --permission-mode plan, codex --sandbox read-only, " +
-        "agy --mode plan plus a deny list, grok --sandbox read-only --permission-mode plan, mistral --agent plan). Adapters that cannot enforce read-only reject it loudly.",
     ),
   serviceTier: z
     .enum(["fast", "flex", "priority"])
@@ -202,7 +202,7 @@ export const inputShape = {
     .optional()
     .describe(
       'Task profile name (built-in: default, fast, spec, code, review, deep, vision, image, visual, audio, video, transcribe; or router.json `profiles`). Wins over `task`. ' +
-        'With adapter "auto" the winning target supplies model/effort/kind/readOnly/serviceTier defaults; with an explicit adapter, ' +
+        'With adapter "auto" the winning target supplies model/effort/kind/serviceTier defaults; with an explicit adapter, ' +
         "that adapter's target in the profile fills unset options. Explicit args always win for the primary choice. Unknown names are refused.",
     ),
   exclude: z
@@ -253,6 +253,9 @@ export function createDispatchTool(
     description,
     inputShape,
     handler: async (args: Input) => {
+      if (containsReadOnlyKey(args)) {
+        return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+      }
       const backend = jobBackendOf(rt);
       // Daemon plane: the daemon runs this same handler (routing, gate, route-history
       // commit) against its own JobStore. Hand the raw args over before any local
@@ -279,6 +282,10 @@ export function createDispatchTool(
       const explicitProfile = args.profile ?? args.task;
       const profileName = explicitProfile ?? "default";
       const routerConfig = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs)));
+      if (routerConfig.obsoleteReadOnlyProfiles?.has(profileName)) {
+        const cfgPath = routerConfig.configPath ?? rt.routerConfigPath ?? defaultRouterConfigPath();
+        return err(readOnlyProfileError(profileName, cfgPath), { code: READ_ONLY_REMOVED_CODE });
+      }
       const profiles = routerConfig.profiles;
       const profile: TaskProfile | undefined = getTaskProfile(profiles, profileName);
       if (explicitProfile !== undefined && !profile) {
@@ -313,7 +320,6 @@ export function createDispatchTool(
         const unit = resolveWorkUnit(candidate, kindFor(candidate.name));
         if ("error" in unit) return false;
         if (missingModalities(unit, wantedModalities).length > 0) return false;
-        if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
         if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
           return false;
         }
@@ -325,7 +331,6 @@ export function createDispatchTool(
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
         ...(args.kind !== undefined ? { kind: args.kind } : {}),
-        ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
         ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
       };
       // Options applied to the final dispatch. Without a profile this stays the
@@ -504,15 +509,14 @@ export function createDispatchTool(
             adapter = picked;
             // Switch to the fallback's OWN spec — the exact healthy target the
             // gate evaluated: the primary's model / serviceTier never cross
-            // harnesses. kind + readOnly are caller requirements and carry
-            // over; a caller effort carries over only when the fallback accepts
+            // harnesses. kind is a caller requirement and carries over;
+            // a caller effort carries over only when the fallback accepts
             // it (compatible() checked) and its model doesn't pin a tier.
             const own = targetPinsOptions(pickedTarget) ? pickedTarget : { adapter: chosenName };
             const { adapter: _a, ...spec } = resolveTargetOptions(
               own,
               {
                 ...(args.kind !== undefined ? { kind: args.kind } : {}),
-                ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
               },
               explicitProfile !== undefined ? profile : undefined,
             );
@@ -535,7 +539,6 @@ export function createDispatchTool(
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         ...(resolved.model !== undefined ? { model: resolved.model } : {}),
         ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
-        ...(resolved.readOnly !== undefined ? { readOnly: resolved.readOnly } : {}),
         ...(resolved.serviceTier !== undefined ? { serviceTier: resolved.serviceTier } : {}),
         ...(args.outputPath !== undefined ? { outputPath: args.outputPath } : {}),
         ...(args.outputDir !== undefined ? { outputDir: args.outputDir } : {}),
@@ -591,7 +594,12 @@ export function createDispatchTool(
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
-        const code = e instanceof BudgetRefused || e instanceof InvalidParamsError ? e.code : e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
+        const code =
+          e instanceof ReadOnlyRemovedError || e instanceof BudgetRefused || e instanceof InvalidParamsError
+            ? e.code
+            : e instanceof IdempotencyConflictError
+              ? "idempotency_conflict"
+              : "dispatch_failed";
         return err(`dispatch failed: ${friendlyMessage(e)}`, { code });
       }
     },

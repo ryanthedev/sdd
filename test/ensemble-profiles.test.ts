@@ -15,7 +15,7 @@ beforeEach(() => {
     billingTier: { second: "prepaid", offline: "prepaid" },
     profiles: { custom: { targets: [
       { adapter: "agy", model: "gemini-4-neon-high" },
-      { adapter: "second", model: "other", effort: "low", readOnly: false, serviceTier: "fast" },
+      { adapter: "second", model: "other", effort: "low", serviceTier: "fast" },
       { adapter: "offline" },
     ] } },
   }));
@@ -45,16 +45,16 @@ test("profile dispatches calibrated healthy targets and protects pinned agy effo
   const result = await run({ profile: "custom", effort: "persistent" });
   expect(result.isError).toBeUndefined();
   expect(dispatch.mock.calls.map(([unit, , opts]) => [unit.name, opts])).toEqual([
-    ["agy", { model: "gemini-4-neon-high", readOnly: true }],
-    ["second", { model: "other", effort: "low", readOnly: false, serviceTier: "fast" }],
+    ["agy", { model: "gemini-4-neon-high" }],
+    ["second", { model: "other", effort: "low", serviceTier: "fast" }],
   ]);
 });
 
 test("explicit candidates narrow a profile and one healthy reviewer suffices", async () => {
   const dispatch = spyOn(rt.jobStore, "dispatch");
-  await run({ profile: "custom", adapters: ["second", "offline"], readOnly: true });
+  await run({ profile: "custom", adapters: ["second", "offline"] });
   expect(dispatch).toHaveBeenCalledTimes(1);
-  expect(dispatch.mock.calls[0]?.[2]).toMatchObject({ model: "other", readOnly: true });
+  expect(dispatch.mock.calls[0]?.[2]).toMatchObject({ model: "other" });
 });
 
 test("profile excludes named reviewers", async () => {
@@ -82,5 +82,5 @@ test("built-in review can run a single agy reviewer after exclusions", async () 
   const dispatch = spyOn(rt.jobStore, "dispatch");
   const result = await run({ profile: "review", exclude: ["claude", "codex"], effort: "low" });
   expect(result.structuredContent?.results).toMatchObject([{ adapter: "agy", verdict: "OK" }]);
-  expect(dispatch.mock.calls[0]?.[2]).toEqual({ model: "gemini-4-neon-high", readOnly: true });
+  expect(dispatch.mock.calls[0]?.[2]).toEqual({ model: "gemini-4-neon-high" });
 });

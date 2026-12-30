@@ -98,7 +98,6 @@ export interface DispatchOpts {
   idempotencyKey?: string;
   cwd?: string;
   timeoutMs?: number;
-  readOnly?: boolean;
   serviceTier?: string;
   isolation?: "worktree";
   outputSchema?: Record<string, unknown>;

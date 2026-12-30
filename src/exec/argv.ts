@@ -14,48 +14,17 @@
 import { tmpdir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
+import { READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { applyReviewInstruction, injectReviewContract } from "../lib/review-contract.ts";
 import type { BuiltExecCommand, ExecOptions } from "./types.ts";
 
 /** 64 KiB threshold for `"auto"` stdin prompt delivery (well below Linux 128 KiB MAX_ARG_STRLEN). */
 export const STDIN_AUTO_THRESHOLD_BYTES = 64 * 1024;
 
-/**
- * Haiku-safe read-only flags for Claude Code.
- * `--permission-mode plan` silently swaps Haiku to Sonnet; restricting tools +
- * disabling MCP servers under `--permission-mode default` keeps Haiku pinned
- * while enforcing strict read-only access.
- */
-export const CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS = [
-  "--permission-mode",
-  "default",
-  "--tools",
-  "Read,Grep,Glob",
-  "--allowedTools",
-  "Read,Grep,Glob",
-  "--strict-mcp-config",
-  "--mcp-config",
-  '{"mcpServers":{}}',
-] as const;
-
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
 const CODEX_EFFORT_LEVELS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 const CODEX_SERVICE_TIERS: ReadonlySet<string> = new Set(["fast", "flex", "priority"]);
 const AGY_EFFORT_LEVELS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
-
-const AGY_READ_ONLY_SETTINGS = JSON.stringify({
-  permissions: {
-    deny: [
-      "command(*)",
-      "write_file(*)",
-      "mcp(*)",
-      "read_url(*)",
-      "execute_url(*)",
-      "download_url(*)",
-      "unsandboxed(*)",
-    ],
-  },
-});
 
 const AGY_CONTRACT_SUFFIX =
   "\n\nWhen you have completed the review/implementation above, end your response " +
@@ -95,6 +64,9 @@ function shouldUseStdin(prompt: string, mode: ExecOptions["stdinPrompt"]): boole
  * `agy` execution. Pure function (except path-barricade symlink resolution).
  */
 export function buildExecArgv(opts: ExecOptions): BuiltExecCommand {
+  if (Object.hasOwn(opts, "readOnly") || Object.hasOwn(opts, "haikuSafeReadOnly")) {
+    throw new TypeError(`${opts.harness}: ${READ_ONLY_REMOVED_MESSAGE}`);
+  }
   const { harness } = opts;
   if (typeof opts.prompt !== "string") {
     throw new TypeError(`${harness}: opts.prompt must be a string`);
@@ -109,7 +81,6 @@ export function buildExecArgv(opts: ExecOptions): BuiltExecCommand {
   }
 
   const stream = opts.stream !== false;
-  const readOnly = opts.readOnly === true;
   const binary = opts.binary !== undefined ? assertNonEmptyString(harness, "binary", opts.binary) : harness;
   const addDir = resolveOptionalAddDir(harness, { addDir: opts.addDir, cwd: opts.cwd });
 
@@ -121,11 +92,11 @@ export function buildExecArgv(opts: ExecOptions): BuiltExecCommand {
 
   switch (harness) {
     case "claude":
-      return buildClaudeCommand(binary, finalPrompt, opts, { stream, readOnly, addDir });
+      return buildClaudeCommand(binary, finalPrompt, opts, { stream, addDir });
     case "codex":
-      return buildCodexCommand(binary, finalPrompt, opts, { stream, readOnly, addDir });
+      return buildCodexCommand(binary, finalPrompt, opts, { stream, addDir });
     case "agy":
-      return buildAgyCommand(binary, finalPrompt, opts, { stream, readOnly, addDir });
+      return buildAgyCommand(binary, finalPrompt, opts, { stream, addDir });
   }
 }
 
@@ -133,7 +104,7 @@ function buildClaudeCommand(
   binary: string,
   prompt: string,
   opts: ExecOptions,
-  ctx: { stream: boolean; readOnly: boolean; addDir: string | undefined },
+  ctx: { stream: boolean; addDir: string | undefined },
 ): BuiltExecCommand {
   for (const key of ["audio", "video"] as const) {
     const files = opts[key];
@@ -143,14 +114,6 @@ function buildClaudeCommand(
   }
   const images = resolveMediaPaths("claude", opts.images, opts.cwd, "images") ?? [];
   const argv: string[] = [binary];
-
-  if (ctx.readOnly) {
-    if (opts.haikuSafeReadOnly === false) {
-      argv.push("--permission-mode", "plan");
-    } else {
-      argv.push(...CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS);
-    }
-  }
 
   const { stateful, sessionId, resumeSessionId, forkSession } = opts;
   if (stateful === true || sessionId !== undefined || resumeSessionId !== undefined) {
@@ -209,7 +172,7 @@ function buildCodexCommand(
   binary: string,
   prompt: string,
   opts: ExecOptions,
-  ctx: { stream: boolean; readOnly: boolean; addDir: string | undefined },
+  ctx: { stream: boolean; addDir: string | undefined },
 ): BuiltExecCommand {
   for (const key of ["audio", "video"] as const) {
     const files = opts[key];
@@ -247,7 +210,7 @@ function buildCodexCommand(
   }
   for (const img of images) flags.push("-i", img);
 
-  const sandbox = ctx.readOnly ? "read-only" : "workspace-write";
+  const sandbox = "workspace-write";
   const useStdin = shouldUseStdin(prompt, opts.stdinPrompt);
   const promptArg = useStdin ? "-" : prompt;
 
@@ -270,7 +233,7 @@ function buildAgyCommand(
   binary: string,
   prompt: string,
   opts: ExecOptions,
-  ctx: { stream: boolean; readOnly: boolean; addDir: string | undefined },
+  ctx: { stream: boolean; addDir: string | undefined },
 ): BuiltExecCommand {
   if (opts.forkSession === true) {
     throw new TypeError("agy: opts.forkSession is not supported");
@@ -286,12 +249,7 @@ function buildAgyCommand(
 
   const argv: string[] = [binary];
   if (opts.noServer === true) argv.push("--no-server");
-
-  if (ctx.readOnly) {
-    argv.push("--sandbox", "--mode", "plan", "--settings", AGY_READ_ONLY_SETTINGS);
-  } else {
-    argv.push("--sandbox");
-  }
+  argv.push("--sandbox");
 
   if (opts.model !== undefined) {
     argv.push("--model", assertNonEmptyString("agy", "model", opts.model));

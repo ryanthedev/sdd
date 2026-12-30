@@ -22,21 +22,6 @@ test("claude default buildArgs emits --no-session-persistence, --output-format j
   expect(argv.at(-1)).toBe("review this diff");
 });
 
-test("claude readOnly:true emits --permission-mode plan and omits --dangerously-skip-permissions", () => {
-  const argv = claude.buildArgs("review this diff", { readOnly: true });
-  expect(argv).toEqual([
-    "claude",
-    "--permission-mode",
-    "plan",
-    "--no-session-persistence",
-    "--output-format",
-    "json",
-    "-p",
-    "review this diff",
-  ]);
-  expect(argv).not.toContain("--dangerously-skip-permissions");
-});
-
 test("claude threads model, effort (low..max), and addDir before -p", () => {
   for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
     const argv = claude.buildArgs("do it", { model: "opus", effort, addDir: "/abs/extra" });
@@ -57,12 +42,11 @@ test("claude threads model, effort (low..max), and addDir before -p", () => {
   }
 });
 
-test("claude rejects unsupported effort (including ultra), bad model, bad readOnly, and escaping addDir", () => {
+test("claude rejects unsupported effort (including ultra), bad model, and escaping addDir", () => {
   expect(() => claude.buildArgs("p", { effort: "ultra" })).toThrow(TypeError);
   expect(() => claude.buildArgs("p", { effort: "bogus" })).toThrow(TypeError);
   expect(() => claude.buildArgs("p", { model: "" })).toThrow(TypeError);
   expect(() => claude.buildArgs("p", { model: 42 })).toThrow(TypeError);
-  expect(() => claude.buildArgs("p", { readOnly: "yes" as unknown as boolean })).toThrow(TypeError);
   expect(() => claude.buildArgs("p", { addDir: "../escape", cwd: "/tmp/work" })).toThrow(TypeError);
 });
 
@@ -76,11 +60,10 @@ test("claude uses the shared VERDICT:/## Findings review contract", () => {
   expect(claude.parseResult("VERDICT: ok\n## Findings\nNone.", "", 0).status).toBe("done");
 });
 
-test("claude is discovered via directory scan with effortLevels, supportsReadOnly, static models, and cli-stdout readLimits", () => {
+test("claude is discovered via directory scan with effortLevels, static models, and cli-stdout readLimits", () => {
   const found = discoverAdapters(join(import.meta.dir, "..", "src", "adapters")).find((a) => a.name === "claude");
   expect(found).toBeDefined();
   expect(found!.effortLevels).toEqual(["low", "medium", "high", "xhigh", "max"]);
-  expect(found!.supportsReadOnly).toBe(true);
   expect(found!.supportsSessions).toBe(true);
   expect(found!.modalities).toEqual({ image: true, pdf: true });
   expect(found!.models?.map((m) => m.id)).toEqual(["opus", "sonnet", "fable", "haiku"]);

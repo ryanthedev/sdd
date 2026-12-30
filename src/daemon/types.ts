@@ -106,7 +106,6 @@ export interface HarnessDispatchInput extends DispatchMedia {
   model?: string;
   effort?: DaemonEffort;
   cwd?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   timeoutMs?: number;
   maxCostUsd?: number;
@@ -166,7 +165,6 @@ export interface RouteTarget {
   model?: string;
   effort?: DaemonEffort;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
 }
 
@@ -204,7 +202,6 @@ export interface AdapterSummary {
   defaultKind?: string;
   binaryPresent: boolean;
   supportsLimits: boolean;
-  supportsReadOnly?: boolean;
   supportsSessions?: boolean;
   effortLevels?: string[];
 }
@@ -273,7 +270,6 @@ export interface SessionTurnRequest {
   effort?: DaemonEffort;
   kind?: string;
   cwd?: string;
-  readOnly?: boolean;
   timeoutMs?: number;
   quotaPolicy?: QuotaPolicy;
   /** Adapters to try, in order, under `quotaPolicy: "fallback"`. */
@@ -304,8 +300,6 @@ export interface EnsembleInput {
   profile?: string;
   exclude?: string[];
   cwd?: string;
-  /** Defaults to true, like the `ensemble` MCP tool. */
-  readOnly?: boolean;
   effort?: DaemonEffort;
   timeoutMs?: number;
   quotaPolicy?: QuotaPolicy;

@@ -49,6 +49,7 @@ import { listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { ToolResult } from "../tools/shared.ts";
 import { createWaitTool, inputShape as waitInputShape } from "../tools/wait.ts";
 import { stepSchema } from "../tools/workflow.ts";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { SessionError } from "./session.ts";
 import { DAEMON_SERVICE_NAMES, defaultDaemonConfig, trimBase, type DaemonClient } from "./client.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "./types.ts";
@@ -173,8 +174,6 @@ export interface AdapterReport {
   defaultKind?: string;
   capabilities: AdapterCapabilityReport[];
   modalities: AdapterModalities;
-  supportsReadOnly: boolean;
-  readOnlyNote?: string;
   supportsSessions: boolean;
   supportsLimits: boolean;
   supportsModels: boolean;
@@ -192,7 +191,6 @@ export interface ProfileTargetReport {
   model?: string;
   effort?: string;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   effectiveWeight: number;
   targetShare: number;
@@ -201,7 +199,6 @@ export interface ProfileTargetReport {
 export interface ProfileReport {
   name: string;
   description?: string;
-  readOnly?: boolean;
   kind?: string;
   targets: ProfileTargetReport[];
 }
@@ -330,7 +327,6 @@ export const sessionTurnRequestSchema = z
     effort: effortSchema.optional(),
     kind: z.string().min(1).optional(),
     cwd: z.string().min(1).optional(),
-    readOnly: z.boolean().optional(),
     timeoutMs: z.number().int().positive().max(24 * 60 * 60 * 1000).optional(),
     onQuota: quotaPolicySchema.optional(),
     quotaPolicy: quotaPolicySchema.optional(),
@@ -347,8 +343,8 @@ export type SessionTurnHttpRequest = z.output<typeof sessionTurnRequestSchema>;
  */
 const [dispatchStepVariant, sessionTurnStepVariant, sleepStepVariant, waitSignalStepVariant, decideStepVariant] = stepSchema.options;
 export const strictStepSchema = z.discriminatedUnion("kind", [
-  dispatchStepVariant.strict(),
-  sessionTurnStepVariant.strict(),
+  z.strictObject(dispatchStepVariant.shape),
+  z.strictObject(sessionTurnStepVariant.shape),
   sleepStepVariant.strict(),
   waitSignalStepVariant.strict(),
   decideStepVariant.strict(),
@@ -609,6 +605,7 @@ async function readJsonObject(request: Request, maxBytes: number): Promise<Recor
     throw new HttpError(400, "invalid_json", "request body is not valid JSON");
   }
   if (!isRecord(parsed)) throw new HttpError(400, "invalid_json", "request body must be a JSON object");
+  if (containsReadOnlyKey(parsed)) throw new HttpError(400, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE);
   return parsed;
 }
 
@@ -747,7 +744,6 @@ function profilesReport(rt: Runtime): ProfilesResponse {
         ...(t.model !== undefined ? { model: t.model } : {}),
         ...(t.effort !== undefined ? { effort: t.effort } : {}),
         ...(t.kind !== undefined ? { kind: t.kind } : {}),
-        ...(t.readOnly !== undefined ? { readOnly: t.readOnly } : {}),
         ...(t.serviceTier !== undefined ? { serviceTier: t.serviceTier } : {}),
         effectiveWeight: w,
         targetShare: w > 0 && total > 0 ? w / total : 0,
@@ -756,7 +752,6 @@ function profilesReport(rt: Runtime): ProfilesResponse {
     return {
       name: p.name,
       ...(p.description !== undefined ? { description: p.description } : {}),
-      ...(p.readOnly !== undefined ? { readOnly: p.readOnly } : {}),
       ...(p.kind !== undefined ? { kind: p.kind } : {}),
       targets,
     };
@@ -773,7 +768,7 @@ async function daemonCall<T>(label: string, call: () => Promise<T>): Promise<T> 
   try {
     return await call();
   } catch (e) {
-    if (e instanceof SessionError) throw new HttpError(e.code, "session_failed", e.message);
+    if (e instanceof SessionError) throw new HttpError(e.code, e.reasonCode ?? "session_failed", e.message);
     log(redactSecrets(`http-api: daemon ${label} unreachable: ${e instanceof Error ? e.message : String(e)}`));
     throw new HttpError(503, "daemon_unavailable", `sdd daemon is unreachable for ${label}`);
   }
@@ -959,8 +954,6 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
         ...(a.defaultKind !== undefined ? { defaultKind: a.defaultKind } : {}),
         capabilities: capabilityReports(a),
         modalities: { ...(a.modalities ?? {}) },
-        supportsReadOnly: a.supportsReadOnly === true,
-        ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
         supportsSessions: a.supportsSessions === true,
         supportsLimits: a.readLimits !== undefined && a.parseLimits !== undefined,
         supportsModels: hasModelDiscovery(a),
@@ -1107,8 +1100,16 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   };
 
 
-  const unsupported: RouteHandler = async () =>
-    fail(501, "unsupported", "Workflow and signal execution has been retired");
+  const unsupported: RouteHandler = async (ctx) => {
+    if (ctx.request.method === "POST") {
+      try {
+        await body(ctx);
+      } catch (e) {
+        if (e instanceof HttpError && e.code === READ_ONLY_REMOVED_CODE) throw e;
+      }
+    }
+    return fail(501, "unsupported", "Workflow and signal execution has been retired");
+  };
 
   const routes: Route[] = [
     compileRoute("/v1/health", { GET: health }),

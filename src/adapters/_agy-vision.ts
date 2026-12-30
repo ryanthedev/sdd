@@ -51,7 +51,6 @@ import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag } from "./_agy-shared.ts";
 import { detectAgyDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
-import { resolveReadOnly } from "../lib/path-barricade.ts";
 import type { Capability, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
@@ -70,7 +69,6 @@ const DEFAULT_VISION_MODEL = "gemini-4-carbon-high";
 const SAVED_MARKER_RE = /^AGY_VISION_SAVED:\s*(.+)$/gm;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  resolveReadOnly(name, opts, false);
   const addDir = resolveRequiredContainedPath(opts, "addDir");
   const outPath = resolveOutputPath(opts);
   const model = validateOptionalModel(opts) ?? DEFAULT_VISION_MODEL;

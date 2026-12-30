@@ -31,7 +31,7 @@ import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot
 import type { FlatAdapterModule, LimitsProbe, RunContext } from "./types.ts";
 import { parseClaudeUsage, toUsageRecord } from "../exec/usage.ts";
 import { detectClaudeEnvelopeDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
-import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "claude";
@@ -40,7 +40,6 @@ export const name = "claude";
 export const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
-export const supportsReadOnly = true;
 export const supportsSessions = true;
 export const modalities = { image: true, pdf: true } as const;
 
@@ -64,15 +63,11 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     }
   }
   const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
 
   const argv: string[] = ["claude"];
   if (opts.strictMcpConfig === true) {
     argv.push("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}');
-  }
-  if (readOnly) {
-    argv.push("--permission-mode", "plan");
   }
   const { stateful, sessionId, resumeSessionId, forkSession } = opts;
   if (stateful === true || sessionId !== undefined || resumeSessionId !== undefined) {
@@ -402,7 +397,6 @@ export const envAllowlist: readonly string[] = [
 const _check: FlatAdapterModule = {
   name,
   effortLevels,
-  supportsReadOnly,
   supportsSessions,
   modalities,
   models,

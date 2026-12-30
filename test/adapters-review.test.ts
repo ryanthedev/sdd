@@ -111,21 +111,14 @@ test("grok still ignores effort — it does not validate the value, so a passthr
   expect(grok.buildArgs("p", { effort: "high" })).toEqual(grok.buildArgs("p", {}));
 });
 
-test("grok supports readOnly, addDir, and parseModels", () => {
-  expect(grok.buildArgs("review", { readOnly: true, addDir: "/abs/d" })).toEqual([
+test("grok supports addDir and parseModels", () => {
+  expect(grok.buildArgs("review", { addDir: "/abs/d" })).toEqual([
     "grok",
-    "--sandbox",
-    "read-only",
-    "--permission-mode",
-    "plan",
     "--add-dir",
     "/abs/d",
     "-p",
     "review",
   ]);
-  expect(discoverAdapters(join(import.meta.dir, "../src/adapters")).find((a) => a.name === "grok")?.readOnlyNote).toBe(
-    "temp dirs and the grok home folder stay writable",
-  );
 
   const sample = [
     "You are using XAI_API_KEY.",
@@ -144,7 +137,7 @@ test("grok supports readOnly, addDir, and parseModels", () => {
   ]);
 });
 
-test("kimi honors model and addDir, and rejects readOnly loudly", () => {
+test("kimi honors model and addDir", () => {
   expect(kimi.buildArgs("p", { model: "kimi-k2", addDir: "/abs/d" })).toEqual([
     "kimi",
     "-m",
@@ -155,18 +148,15 @@ test("kimi honors model and addDir, and rejects readOnly loudly", () => {
     "p",
   ]);
   expect(() => kimi.buildArgs("p", { model: "" })).toThrow(TypeError);
-  expect(() => kimi.buildArgs("p", { readOnly: true })).toThrow(TypeError);
 });
 
-test("mistral supports readOnly (--agent plan) and addDir; qwen rejects readOnly loudly", () => {
-  expect(mistral.buildArgs("review", { readOnly: true, addDir: "/abs/d" })).toEqual([
+test("mistral supports addDir; qwen emits clean argv", () => {
+  expect(mistral.buildArgs("review", { addDir: "/abs/d" })).toEqual([
     "vibe",
-    "--agent",
-    "plan",
     "--add-dir",
     "/abs/d",
     "-p",
     "review",
   ]);
-  expect(() => qwen.buildArgs("review", { readOnly: true })).toThrow(TypeError);
+  expect(qwen.buildArgs("review", {})).toEqual(["qwen", "-p", "review"]);
 });

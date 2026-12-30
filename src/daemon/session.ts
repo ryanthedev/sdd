@@ -1,3 +1,9 @@
+import {
+  containsReadOnlyKey,
+  READ_ONLY_REMOVED_CODE,
+  READ_ONLY_REMOVED_MESSAGE,
+  READ_ONLY_REMOVED_SESSION_MESSAGE,
+} from "../lib/read-only-removed.ts";
 import { applyReviewInstruction, isReviewInstructionProfile } from "../lib/review-contract.ts";
 import { remainingBudgetUsd, settledHarnessCostUsd, turnBudgetError } from "../lib/spend-guard.ts";
 import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, targetFromDecision, type DaemonExecutor } from "./executor.ts";
@@ -9,9 +15,11 @@ import {
 
 export class SessionError extends Error {
   readonly code: number;
-  constructor(message: string, options?: { errorCode: number }) {
+  readonly reasonCode?: string;
+  constructor(message: string, options?: { errorCode?: number; reasonCode?: string }) {
     super(message);
     this.code = options?.errorCode ?? 400;
+    this.reasonCode = options?.reasonCode;
   }
 }
 
@@ -74,7 +82,14 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
   }
 
   async function turn(ctx: Writer, req: SessionTurnRequest): Promise<SessionTurnResult> {
-    const state = await getState(ctx) ?? await initialState(ctx, req.cwd);
+    if (containsReadOnlyKey(req)) {
+      throw new SessionError(READ_ONLY_REMOVED_MESSAGE, { errorCode: 400, reasonCode: READ_ONLY_REMOVED_CODE });
+    }
+    const existing = await getState(ctx);
+    if (existing?.target && Object.hasOwn(existing.target, "readOnly")) {
+      throw new SessionError(READ_ONLY_REMOVED_SESSION_MESSAGE, { errorCode: 400, reasonCode: READ_ONLY_REMOVED_CODE });
+    }
+    const state = existing ?? await initialState(ctx, req.cwd);
     if (state.status === "closed") throw new SessionError("Session is closed");
     if (req.cwd !== undefined && req.cwd !== state.cwd) throw new SessionError("Session cwd mismatch");
 
@@ -104,7 +119,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
     }
     target = {
       ...target, model: req.model ?? target.model, effort: req.effort ?? target.effort,
-      kind: req.kind ?? target.kind, readOnly: req.readOnly ?? target.readOnly,
+      kind: req.kind ?? target.kind,
     };
 
     // A legacy ambient session may predate a newly configured active account.
@@ -177,7 +192,7 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
         handedOffFrom = target.adapter;
         quotaShifts.push(output.poolKey ?? targetKey({ ...target, account: output.account ?? target.account }));
         const alternate = await route({ profile, exclude: quotaShifts, excludePoolsOnly: true, candidates: req.fallback, kind: req.kind });
-        target = { ...alternate, readOnly: target.readOnly ?? alternate.readOnly, kind: req.kind ?? alternate.kind };
+        target = { ...alternate, kind: req.kind ?? alternate.kind };
         input = dispatchInput(target);
         output = await dispatch(`turn-${index}-handoff`);
       }
