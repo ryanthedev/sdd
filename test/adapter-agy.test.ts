@@ -243,21 +243,27 @@ test("test_DW_1_2_notice_is_byte_exact_first_and_contract_last", () => {
   expect(last.endsWith("Do not include this line unless it reflects the true outcome.")).toBe(true);
 });
 
-test("test_DW_1_3_auto_deny_command_log_names_permission_and_workaround", () => {
-  const r = agy.parseResult("", fixture("agy-auto-deny-command.log"), 0);
+test("test_DW_1_3_auto_deny_command_log_names_permission_and_paths_without_bypass_hint", () => {
+  const r = agy.parseResult("", fixture("agy-auto-deny-command.log"), 0, {
+    cwd: "/repo",
+    opts: { addDir: "/extra" },
+    startedAtMs: 0,
+  });
   expect(r.status).toBe("failed");
   const view = waitView(r.summary);
-  expect(view).toContain('"command" permission');
-  expect(view).toContain("If this job ran readOnly");
-  expect(view).toContain("exact files");
+  expect(view).toContain('"command"');
+  expect(view).toContain("cwd=/repo");
+  expect(view).toContain("addDir=/extra");
+  expect(r.summary).not.toContain("--dangerously-skip-permissions");
+  expect(r.summary).not.toContain("paste");
   expect(r.summary).not.toContain("flag-order");
   expect(r.summary.length).toBeLessThanOrEqual(300);
 });
 
 test("test_DW_1_4_auto_deny_write_file", () => {
   const r = agy.parseResult("", fixture("agy-auto-deny-write_file.stderr"), 0);
-  expect(r.summary).toContain('"write_file" permission');
-  expect(r.summary).toContain("file writes are blocked");
+  expect(r.summary).toContain('"write_file"');
+  expect(r.summary).not.toContain("--dangerously-skip-permissions");
 });
 
 test("test_DW_1_5_jetski_sentence_quoted_at_end_of_stdout_is_not_an_auto_deny", () => {
@@ -287,10 +293,10 @@ test("test_DW_1_5_jetski_sentence_quoted_at_end_of_stdout_is_not_an_auto_deny", 
 });
 
 test("last auto-deny line decides: an overlong or non-[a-z_] name there gives unknown, not an earlier permission", () => {
-  expect(agy.parseResult("", JETSKI("command") + JETSKI("a".repeat(21)), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("command") + JETSKI("Read-URL"), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("Read-URL"), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("Read-URL") + JETSKI("command"), 0).summary).toContain('"command" permission');
+  expect(agy.parseResult("", JETSKI("command") + JETSKI("a".repeat(21)), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("command") + JETSKI("Read-URL"), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("Read-URL"), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("Read-URL") + JETSKI("command"), 0).summary).toContain('"command"');
 });
 
 test("excerpt and tails never split a surrogate pair", () => {
@@ -306,27 +312,26 @@ test("excerpt and tails never split a surrogate pair", () => {
 
 test("test_DW_1_5b_other_permission_clause_and_overlong_name_fallback", () => {
   const url = agy.parseResult("", JETSKI("read_url"), 0);
-  expect(url.summary).toContain('"read_url" permission');
-  expect(url.summary).toContain("that tool is blocked there");
+  expect(url.summary).toContain('"read_url"');
   const long = agy.parseResult("", JETSKI("a".repeat(21)), 0);
-  expect(long.summary).toContain('"unknown" permission');
+  expect(long.summary).toContain('"unknown"');
   const longest = agy.parseResult("", JETSKI("a".repeat(20)), 0);
   for (const r of [url, long, longest]) expect(r.summary.length).toBeLessThanOrEqual(300);
   // Bare "auto-denied" with no recognizable permission also falls back to unknown.
-  expect(agy.parseResult("", "tool was auto-denied", 0).summary).toContain('"unknown" permission');
+  expect(agy.parseResult("", "tool was auto-denied", 0).summary).toContain('"unknown"');
 });
 
 test("test_DW_1_6_last_auto_deny_line_wins", () => {
   const r = agy.parseResult("", JETSKI("command") + JETSKI("write_file"), 0);
-  expect(r.summary).toContain('"write_file" permission');
-  expect(r.summary).not.toContain('"command" permission');
+  expect(r.summary).toContain('"write_file"');
+  expect(r.summary).not.toContain('"command"');
 });
 
 test("test_DW_1_7_narration_only_no_marker_is_generic_failure_with_stdout_tail", () => {
   const r = agy.parseResult("I will now look at the files and think about it.", "", 0);
   expect(r.status).toBe("failed");
   expect(r.summary).toContain("missing AGY_RESULT marker (exit 0)");
-  expect(r.summary).toContain("If this job ran readOnly");
+  expect(r.summary).not.toContain("paste");
   expect(r.summary).toContain("stdout: I will now look at the files and think about it.");
   expect(r.summary).not.toContain("flag-order");
 });
@@ -401,8 +406,9 @@ test("test_DW_1_14_comment_block_has_no_stale_claims", () => {
   expect(src).toContain("agy 1.5.14, 2026-11-22");
 });
 
-test("auto-deny summary says shell commands are blocked for the command permission", () => {
-  expect(agy.parseResult("", JETSKI("command"), 0).summary).toContain("shell commands are blocked there");
+test("auto-deny summary names the denied permission for command and read_file", () => {
+  expect(agy.parseResult("", JETSKI("command"), 0).summary).toContain('"command"');
+  expect(agy.parseResult("", JETSKI("read_file"), 0).summary).toContain('"read_file"');
 });
 
 test("narration stdout without permission wording keeps its tail; a quoting tail is replaced by a placeholder", () => {

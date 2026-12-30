@@ -11,6 +11,7 @@ import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
+import { applyReviewInstruction, isReviewInstructionProfile } from "../lib/review-contract.ts";
 import { InvalidParamsError, type DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
@@ -86,8 +87,7 @@ export const inputShape = {
     .optional()
     .describe(
       "Run in native read-only / plan mode where supported (claude --permission-mode plan, codex --sandbox read-only, " +
-        "agy --mode plan plus a deny list, grok --sandbox read-only --permission-mode plan, mistral --agent plan). Adapters that cannot enforce read-only reject it loudly. " +
-        "agy readOnly reads files by exact path only; shell, writes, MCP and URL fetches are denied, so name the files or paste the diff into the prompt.",
+        "agy --mode plan plus a deny list, grok --sandbox read-only --permission-mode plan, mistral --agent plan). Adapters that cannot enforce read-only reject it loudly.",
     ),
   serviceTier: z
     .enum(["fast", "flex", "priority"])
@@ -567,12 +567,16 @@ export function createDispatchTool(
       const unitMissing = missingModalities(unit, wantedModalities);
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 
+      const effectivePrompt = isReviewInstructionProfile(explicitProfile)
+        ? applyReviewInstruction(args.prompt)
+        : args.prompt;
+
       try {
         if (args.dryRun) {
-          const preview = assessSpend(rt, unit, args.prompt, opts);
+          const preview = assessSpend(rt, unit, effectivePrompt, opts);
           return ok(`dry run for "${adapter.name}"`, { dryRun: true, ...account, adapter: adapter.name, kind: unit.kind, ...preview });
         }
-        const jobId = backend.spawn(unit, args.prompt, opts);
+        const jobId = backend.spawn(unit, effectivePrompt, opts);
         // Route-history commit only after a successful spawn of an auto-routed target.
         if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";

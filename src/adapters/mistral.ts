@@ -15,7 +15,7 @@
  * adapter's. No `danger-full-access`/full-access knob is ever emitted.
  */
 import type { AdapterResult, DispatchOpts } from "../types.ts";
-import type { FlatAdapterModule } from "./types.ts";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
 import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
@@ -36,8 +36,8 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 export const envAllowlist: readonly string[] = ["MISTRAL_*", "VIBE_*"];

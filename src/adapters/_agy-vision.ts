@@ -50,8 +50,9 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { agyQuotaError, agyQuotaSummary, buildAgyArgv, lastMarkerMatch, pushAgyEffortFlag } from "./_agy-shared.ts";
+import { detectAgyDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
 import { resolveReadOnly } from "../lib/path-barricade.ts";
-import type { Capability } from "./types.ts";
+import type { Capability, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 import { resolveContainedPath } from "../lib/path-barricade.ts";
 
@@ -117,10 +118,16 @@ export function injectContract(prompt: string): string {
   );
 }
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   const match = lastMarkerMatch(SAVED_MARKER_RE, stdout);
   const quota = match ? undefined : agyQuotaError(stdout, stderr, exitCode);
   if (quota) return { status: "failed", summary: agyQuotaSummary("agy-vision", quota), artifacts: [], raw: stdout };
+  if (!match || exitCode !== 0) {
+    const denied = detectAgyDenial(stderr);
+    if (denied !== undefined) {
+      return { status: "failed", summary: formatDenialSummary("agy-vision", denied, ctx), artifacts: [], raw: stdout };
+    }
+  }
   if (!match && exitCode !== 0) {
     // agy rejects bad startup input (e.g. a model name missing from its
     // roster) on STDERR with a non-zero exit and an empty stdout. Reporting
@@ -165,7 +172,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
  *  the last non-empty line. Capped so a noisy stderr can't flood the summary. */
 function stderrReason(stderr: string): string {
   const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-  const line = lines.find((l) => /^error\b/i.test(l)) ?? lines.at(-1) ?? "(no stderr output)";
+  const line = scrubBypassHints(lines.find((l) => /^error\b/i.test(l)) ?? lines.at(-1) ?? "(no stderr output)");
   return line.length > 300 ? `${line.slice(0, 300)}…` : line;
 }
 

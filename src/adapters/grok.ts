@@ -19,7 +19,7 @@
  */
 import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { Capability, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { image, video } from "./_grok-media.ts";
@@ -63,8 +63,8 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 /**

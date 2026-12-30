@@ -36,6 +36,7 @@ import {
   parseImageResult,
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
+import { detectStderrDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
 import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "codex";
@@ -287,8 +288,8 @@ function codexFailureSummary(stderr: string, exitCode: number, jsonlError?: stri
       "dispatch codex with a git-repo cwd, or dispatch it in a folder under /tmp (where the check is skipped)."
     );
   }
-  const tail = stderrTail(stripContractEcho(stderr), 600);
-  const jsonlDetail = jsonlError ? stderrTail(jsonlError, 600) : "";
+  const tail = scrubBypassHints(stderrTail(stripContractEcho(stderr), 600));
+  const jsonlDetail = jsonlError ? scrubBypassHints(stderrTail(jsonlError, 600)) : "";
   if (jsonlDetail && tail && !tail.includes(jsonlDetail)) {
     const combined = stderrTail(`${jsonlDetail} (${tail})`, 600);
     return `codex exited ${exitCode}: ${combined}`;
@@ -379,9 +380,10 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
   if (exitCode !== 0) {
+    const denied = detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr);
     return {
       status: "failed",
-      summary: codexFailureSummary(stderr, exitCode, jsonl?.lastError),
+      summary: denied !== undefined ? formatDenialSummary(name, denied, ctx) : codexFailureSummary(stderr, exitCode, jsonl?.lastError),
       artifacts: [],
       raw: stdout,
       ...session,
@@ -390,9 +392,13 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
 
   const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
   if (ctx?.opts.contract !== "none" && (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text))) {
+    const denied = detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr);
     return {
       status: "failed",
-      summary: "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
+      summary:
+        denied !== undefined
+          ? formatDenialSummary(name, denied, ctx)
+          : "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
       artifacts: [],
       raw: stdout,
       ...session,

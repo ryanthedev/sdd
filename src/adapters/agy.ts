@@ -46,6 +46,7 @@ import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, LimitsProbe, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
 import { parseAgyUsage, toUsageRecord } from "../exec/usage.ts";
+import { detectAgyDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
 import { resolveContainedPath, resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 
 export const name = "agy";
@@ -257,33 +258,6 @@ const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
 /** Last `n` chars of the whitespace-collapsed text. */
 const tail = (text: string, n: number): string => dropLoneLow(collapse(text).slice(-n)).trimStart();
 
-/** agy's headless auto-deny diagnostic, e.g. `... required the "command" permission that headless mode cannot prompt for ...`. */
-const AUTO_DENY_RE = /required the "([a-z_]{1,20})" permission that headless mode cannot prompt for/;
-/**
- * Matches any stderr line containing "auto-denied": the loose test that a line is
- * an auto-deny diagnostic at all, even when AUTO_DENY_RE cannot read a permission
- * name from it (then the permission is reported as `unknown`).
- */
-const AUTO_DENY_FALLBACK_RE = /\bauto-denied\b/;
-
-/** Why a permission is refused under readOnly, for the auto-deny summary. */
-function blockedClause(permission: string): string {
-  if (permission === "command") return "shell commands are blocked there";
-  if (permission === "write_file") return "file writes are blocked there";
-  return "that tool is blocked there";
-}
-
-/**
- * Permission named by the LAST auto-deny line on stderr. That line alone
- * decides: if its name is overlong or outside [a-z_] the answer is `unknown`,
- * never an earlier line's permission. Undefined when stderr has no auto-deny line.
- */
-function autoDeniedPermission(stderr: string): string | undefined {
-  const lastLine = stderr.split("\n").findLast((line) => AUTO_DENY_FALLBACK_RE.test(line));
-  if (lastLine === undefined) return undefined;
-  return AUTO_DENY_RE.exec(lastLine)?.[1] ?? "unknown";
-}
-
 /** Drop a UTF-16 surrogate half left dangling at a cut edge, so a pair is never split. */
 const dropLoneHigh = (t: string): string => (/[\ud800-\udbff]$/.test(t) ? t.slice(0, -1) : t);
 const dropLoneLow = (t: string): string => (/^[\udc00-\udfff]/.test(t) ? t.slice(1) : t);
@@ -328,10 +302,10 @@ function safeStdoutTail(stdout: string, n: number): string {
  * non-zero exit is `failed`, a FAILED marker is `failed` with the model's
  * excerpt (the third cause-bearing shape), and DONE on exit 0 is `done`.
  */
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   const envelope = parseSessionEnvelope(stdout);
-  if (envelope === undefined) return parseText(stdout, stdout, stderr, exitCode);
-  const result = parseText(envelope.response, stdout, stderr, exitCode, envelope.error);
+  if (envelope === undefined) return parseText(stdout, stdout, stderr, exitCode, undefined, ctx);
+  const result = parseText(envelope.response, stdout, stderr, exitCode, envelope.error, ctx);
   return {
     ...result,
     text: envelope.response,
@@ -378,38 +352,46 @@ function parseSessionEnvelope(stdout: string): SessionEnvelope | undefined {
  * envelope's `response` for a session run). `raw` is always the full stdout.
  * `envelopeError` is set when a JSON envelope reported `status: "ERROR"`.
  */
-function parseText(text: string, raw: string, stderr: string, exitCode: number, envelopeError?: string): AdapterResult {
+function parseText(
+  text: string,
+  raw: string,
+  stderr: string,
+  exitCode: number,
+  envelopeError?: string,
+  ctx?: RunContext,
+): AdapterResult {
   const stdout = text;
   const match = lastMarkerMatch(RESULT_MARKER_RE, stdout);
   const failed = (summary: string): AdapterResult => ({ status: "failed", summary, artifacts: [], raw });
   if (envelopeError !== undefined && !match) {
     const quota = agyQuotaError(stdout, stderr, exitCode);
     if (quota) return failed(agyQuotaSummary("agy", quota));
-    return failed(`agy: session run failed (exit ${exitCode}): ${tail(envelopeError, 200)}`);
+    const permission = detectAgyDenial(stderr);
+    if (permission !== undefined) return failed(formatDenialSummary("agy", permission, ctx));
+    return failed(`agy: session run failed (exit ${exitCode}): ${tail(scrubBypassHints(envelopeError), 200)}`);
   }
   if (!match) {
     const quota = agyQuotaError(stdout, stderr, exitCode);
     if (quota) return failed(agyQuotaSummary("agy", quota));
     // stderr only: a model may quote the auto-deny sentence in stdout.
-    const permission = autoDeniedPermission(stderr);
+    const permission = detectAgyDenial(stderr);
     if (permission !== undefined) {
-      return failed(
-        `agy: stopped with no verdict: it auto-denied a tool needing the "${permission}" permission (headless mode cannot prompt). ` +
-          `If this job ran readOnly, ${blockedClause(permission)}. ` +
-          "Name the exact files to read, or paste the diff or command output, into the prompt. (missing AGY_RESULT marker)",
-      );
+      return failed(formatDenialSummary("agy", permission, ctx));
     }
-    const err = tail(stderr, 130);
+    const err = tail(scrubBypassHints(stderr), 130);
     const out = safeStdoutTail(stdout, 70);
     return failed(
       `agy: missing AGY_RESULT marker (exit ${exitCode})` +
         (err ? `: ${err}` : "") +
-        ". If this job ran readOnly, name the exact files, or paste the diff or command output, into the prompt." +
         (out ? ` stdout: ${out}` : ""),
     );
   }
-  if (exitCode !== 0) return failed(`agy: exited with code ${exitCode}`);
-  if (envelopeError !== undefined) return failed(`agy: session run failed: ${tail(envelopeError, 200)}`);
+  if (exitCode !== 0) {
+    const permission = detectAgyDenial(stderr);
+    if (permission !== undefined) return failed(formatDenialSummary("agy", permission, ctx));
+    return failed(`agy: exited with code ${exitCode}`);
+  }
+  if (envelopeError !== undefined) return failed(`agy: session run failed: ${tail(scrubBypassHints(envelopeError), 200)}`);
   if (match[1] === "FAILED") {
     const cause = excerpt(collapse(stdout.slice(0, match.index)));
     return failed(cause ? `agy: reported FAILED: ${cause}` : "agy: reported FAILED");

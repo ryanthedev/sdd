@@ -14,7 +14,7 @@
 import { tmpdir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
-import { injectReviewContract } from "../lib/review-contract.ts";
+import { applyReviewInstruction, injectReviewContract } from "../lib/review-contract.ts";
 import type { BuiltExecCommand, ExecOptions } from "./types.ts";
 
 /** 64 KiB threshold for `"auto"` stdin prompt delivery (well below Linux 128 KiB MAX_ARG_STRLEN). */
@@ -115,7 +115,8 @@ export function buildExecArgv(opts: ExecOptions): BuiltExecCommand {
 
   let finalPrompt = opts.prompt;
   if (contract === "review") {
-    finalPrompt = harness === "agy" ? `${finalPrompt}${AGY_CONTRACT_SUFFIX}` : injectReviewContract(finalPrompt);
+    const withInstruction = applyReviewInstruction(finalPrompt);
+    finalPrompt = harness === "agy" ? `${withInstruction}${AGY_CONTRACT_SUFFIX}` : injectReviewContract(withInstruction);
   }
 
   switch (harness) {

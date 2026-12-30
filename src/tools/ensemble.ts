@@ -8,6 +8,7 @@
  */
 import { z } from "zod";
 import { resolveWorkUnit } from "../adapters/types.ts";
+import { applyReviewInstruction } from "../lib/review-contract.ts";
 import { agyModelPinsEffort, applyExcludeFilter, EFFORT_LEVELS, type ResolvedTargetOptions } from "../lib/task-profiles.ts";
 import type { DispatchOpts } from "../types.ts";
 import { jobBackendOf } from "./job-backend.ts";
@@ -129,7 +130,7 @@ export function createEnsembleTool(rt: Runtime, callerDepth?: number): ToolModul
           readOnly: args.readOnly ?? target.readOnly ?? true,
         };
         try {
-          const jobId = rt.jobStore.dispatch(unit, args.prompt, opts);
+          const jobId = rt.jobStore.dispatch(unit, applyReviewInstruction(args.prompt), opts);
           dispatched.push({ adapter: adapter.name, jobId });
         } catch (e) {
           dispatchErrors.push({ adapter: adapter.name, error: friendlyMessage(e) });

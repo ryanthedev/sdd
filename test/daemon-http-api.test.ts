@@ -759,7 +759,7 @@ describe("POST /v1/ensemble", () => {
     expect(status).toBe(200);
     const results = arr(body.results).map(rec);
     expect(results.map((r) => r.adapter).sort()).toEqual(["plain", "plain2"]);
-    expect(results.every((r) => r.verdict === "ok review")).toBe(true);
+    expect(results.every((r) => typeof r.verdict === "string" && r.verdict.startsWith("ok ") && String(r.summary).includes("review"))).toBe(true);
   });
 
   test("validation errors are 400", async () => {

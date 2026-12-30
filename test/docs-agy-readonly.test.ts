@@ -27,7 +27,6 @@ test("DW-2.1 every agy readOnly mention states the exact-path limit", () => {
   }
   // SKILL's agy gotcha states the limit on its bullets below the anchor line.
   expect(read(SKILL)).toContain("It reads files by exact path only.");
-  expect(read("src/tools/dispatch.ts")).toContain("agy readOnly reads files by exact path only");
 });
 
 test("DW-2.1 recipes tells readers to paste the diff", () => {

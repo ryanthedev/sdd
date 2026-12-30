@@ -1,3 +1,4 @@
+import { applyReviewInstruction, isReviewInstructionProfile } from "../lib/review-contract.ts";
 import { remainingBudgetUsd, settledHarnessCostUsd, turnBudgetError } from "../lib/spend-guard.ts";
 import { buildHandoffPrompt, DaemonExecutorError, parseQuotaWaitMs, targetFromDecision, type DaemonExecutor } from "./executor.ts";
 import {
@@ -119,10 +120,12 @@ export function createSessionHandlers(exec: DaemonExecutor, options: Partial<Dae
       const resuming = !handedOffFrom && sameDestination(destination);
       const resume = resuming ? state.vendorSessionId : undefined;
       if (resuming && !resume) throw new SessionError("Cannot resume session without a vendor session id");
+      const rawPrompt = handedOffFrom ? buildHandoffPrompt(state.turns, req.prompt) : req.prompt;
+      const prompt = isReviewInstructionProfile(profile) ? applyReviewInstruction(rawPrompt) : rawPrompt;
       return {
         ...(req.callerDepth !== undefined && { callerDepth: req.callerDepth }),
         ...destination, cwd: state.cwd, timeoutMs: req.timeoutMs, stateful: true,
-        prompt: handedOffFrom ? buildHandoffPrompt(state.turns, req.prompt) : req.prompt,
+        prompt,
         ...(resume ? { resumeSessionId: resume } : destination.adapter === "claude" ? { sessionId: ctx.rand.uuidv4() } : {}),
       };
     }

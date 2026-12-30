@@ -61,6 +61,7 @@ import {
   parseImageResult,
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
+import { detectAgyDenial, formatDenialSummary } from "../lib/denial.ts";
 import { resolveReadOnly } from "../lib/path-barricade.ts";
 import type { Capability } from "./types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
@@ -105,8 +106,15 @@ export function parseResult(
   exitCode: number,
   ctx?: import("./types.ts").RunContext,
 ): AdapterResult {
-  const quota = lastMarkerMatch(SAVED_MARKER_RE, stdout) ? undefined : agyQuotaError(stdout, stderr, exitCode);
+  const hasMarker = lastMarkerMatch(SAVED_MARKER_RE, stdout) !== undefined;
+  const quota = hasMarker ? undefined : agyQuotaError(stdout, stderr, exitCode);
   if (quota) return { status: "failed", summary: agyQuotaSummary("agy-image", quota), artifacts: [], raw: stdout };
+  if (!hasMarker || exitCode !== 0) {
+    const denied = detectAgyDenial(stderr);
+    if (denied !== undefined) {
+      return { status: "failed", summary: formatDenialSummary(HARNESS_LABEL, denied, ctx), artifacts: [], raw: stdout };
+    }
+  }
   return parseImageResult(HARNESS_LABEL, SAVED_MARKER_RE, stdout, exitCode, stderr, ctx);
 }
 

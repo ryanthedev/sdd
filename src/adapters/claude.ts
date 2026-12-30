@@ -30,6 +30,7 @@ import { dirname, resolve } from "node:path";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
 import type { FlatAdapterModule, LimitsProbe, RunContext } from "./types.ts";
 import { parseClaudeUsage, toUsageRecord } from "../exec/usage.ts";
+import { detectClaudeEnvelopeDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
 import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
@@ -132,7 +133,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
     if (ctx?.opts.contract === "none" && exitCode === 0) {
       return { status: "done", summary: text.trim(), artifacts: [], raw: text };
     }
-    return parseReviewResult(name, text, exitCode, stderr);
+    return parseReviewResult(name, text, exitCode, stderr, ctx);
   }
 
   if (stdout.trimStart().startsWith("{")) {
@@ -152,7 +153,13 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
       const review = parseText(envelope.result);
       if (envelope.is_error && exitCode === 0) {
         review.status = "failed";
-        review.summary = envelope.result.trim() || "claude reported an error";
+        review.summary = scrubBypassHints(envelope.result.trim()) || "claude reported an error";
+      }
+      if (review.status !== "done") {
+        const denied = detectClaudeEnvelopeDenial(envelope as Record<string, unknown>);
+        if (denied !== undefined) {
+          review.summary = formatDenialSummary(name, denied, ctx);
+        }
       }
       return { ...review, raw: stdout, text: envelope.result, vendorSessionId: envelope.session_id };
     }
