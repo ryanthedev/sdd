@@ -26,6 +26,7 @@ const DEFAULT_ADAPTERS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..",
 
 export interface Runtime {
   jobStore: JobStore;
+  prepareWake?: () => Promise<import("../lib/wake.ts").WakeBinding>;
   adaptersDir: string;
   pluginDirs?: readonly string[];
   /** Ledger / budget file overrides (tests). Undefined = the standard resolution in lib/ledger.ts. */

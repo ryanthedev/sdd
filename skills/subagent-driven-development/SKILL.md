@@ -64,13 +64,14 @@ What follows is orchestration discipline you must apply yourself — advice, not
 `wait(jobIds, timeoutMs?)` defaults to a short poll (~30s) and returns `{done, stillRunning, unknown}` — never partial results mistaken for complete ones.
 
 - **Short jobs:** poll `wait` in a loop, making other useful tool calls in between.
-- **Long jobs: don't block your turn on MCP `wait`** ([recipe 6](references/recipes.md#6-wake-dont-block)). A long `timeoutMs` (capped at 10 min a call) holds the turn, so you can't react to anything else while the job runs. Use the non-blocking wake pattern instead:
+- **Omni.** Omni native threads do not wake when a background `sdd wait` exits. Use a LaunchAgent worker and set `SDD_JOB_PLANE=daemon` on the native thread's MCP server. Request `wakeOrigin: true` on dispatch, or run `sdd wake add <jobId...>` from that thread for existing jobs. Each wake can start a paid turn. Check `sdd wake list --json` for a confirmed turn ID and use `sdd wake retry <notificationId>` from the same thread after fixing a delivery failure.
+- **Long jobs: don't block your turn on MCP `wait`** ([recipe 6](references/recipes.md#6-wake-dont-block)). A long `timeoutMs` (capped at 10 min a call) holds the turn, so you can't react to anything else while the job runs. On hosts that support wake on background exit, follow these steps.
   1. `dispatch` × N in one turn and collect the job ids.
   2. Start `sdd wait --json <id> [<id>...]` as a **background** command (`sdd` is the plugin's CLI; from an sdd checkout, `bun run sdd wait …`) (`--any` to wake on the first finished job). Optionally add a safety timer: `--timeout-ms N`, or a separate background `sleep`, so a hung job still wakes you.
-  3. End your turn. The host re-invokes you when the background command exits; then read its JSON (`outcome`, `done`, `stillRunning`, `results`) and act on the exit code: `0` every returned job done (with `--any`, the rest are in `stillRunning`: re-arm on them), `1` at least one failed (read `results`), `2` usage error, unknown id, daemon down or restarted (branch on `outcome`), `124` safety timeout with jobs still running (re-arm `sdd wait` on `stillRunning`). Any other exit code (e.g. `127`) means the waiter never ran.
+  3. End your turn only if the host supports this callback. When it runs, read its JSON (`outcome`, `done`, `stillRunning`, `results`) and act on the exit code: `0` every returned job done (with `--any`, the rest are in `stillRunning`: re-arm on them), `1` at least one failed (read `results`), `2` usage error, unknown id, daemon down or restarted (branch on `outcome`), `124` safety timeout with jobs still running (re-arm `sdd wait` on `stillRunning`). Any other exit code (e.g. `127`) means the waiter never ran.
 - **Or subscribe instead of waiting.** A host with a streaming HTTP client can open `GET /v1/events?jobIds=<a>,<b>` (Server-Sent Events) and wake the agent on `job.completed`. Events carry metadata only (`jobId`, `status`, `errorCode`, `seq`, `instanceId`), so fetch `GET /v1/jobs/:id` for the result. Resume with `afterSeq` + `instanceId`; on `reconcile`, refresh job state from `/v1/jobs`.
 - **Precondition: the jobs must live in the daemon.** `sdd wait` and `/v1/events` only see jobs held by the sdd daemon worker (`sdd daemon start`). Get them there by running the MCP server with `SDD_JOB_PLANE=daemon` (the six job tools then forward to the daemon) or by dispatching through `POST /v1/dispatch`. A default local-plane MCP job id is unknown to the daemon: `sdd wait` exits `2` with `outcome: "unknown_job"`. `ensemble` jobs stay local on either plane.
-- **Wake needs a host that re-invokes.** Ending the turn only works if your host wakes you when a background command exits. Without that, or on the local job plane (no daemon), loop the short-poll `wait` for long jobs too.
+- **Background wait requires host support.** Check the callback before relying on it. Without that, or on the local job plane (no daemon), loop the short-poll `wait` for long jobs too.
 - **No fallback after send.** On the daemon plane a dispatch is never retried or run locally. `daemon_unavailable` means no job started. `dispatch_outcome_unknown` means the job may be running: check `list_jobs` before dispatching again, because a re-dispatch gets a fresh `idempotencyKey`.
 
 ## 3. Per-harness gotchas
@@ -241,7 +242,7 @@ Use `accounts(action: "list")` to inspect named pools (allowlisted metadata: `ki
 | **Ensemble review, ranked** | Five vendors, one fixed finding format, findings clustered and ranked by agreement, then reviewer severity, then (as an experiment) the decision model |
 | **Durable sessions** | Run `sdd daemon start` for session resumption. |
 | **Typed decisions over a batch** | One `decide` batch on `gemini-decision-2` or `gpt-6-luna`: typed questions, dry-run for cost, then rank the items by probability. `sdd:decision-judge` runs it end to end |
-| **Wake, don't block** | Daemon job plane, `dispatch` × N, background `sdd wait --json <ids>` (plus an optional safety timer), end the turn; the host wakes you on exit. Or subscribe to `GET /v1/events` |
+| **Wake, don't block** | Daemon job plane, `dispatch` × N, background `sdd wait --json <ids>` (plus an optional safety timer), end the turn; only on hosts with exit callbacks. Or subscribe to `GET /v1/events` |
 
 Two decision-model rules hold everywhere: **rank by its probabilities, never threshold them** (`decide` reports `calibration: "native"`, but that calibration is unmeasured on your data), and **never use it to judge whether a finding is true** (untested; the reviewer's own severity and agreement outrank it).
 
@@ -252,7 +253,7 @@ Run `sdd daemon start` for persistent sessions. See the [multi-turn session reci
 | Want | Use |
 |---|---|
 | One bounded task, result now | `dispatch` + `wait` (no daemon needed) |
-| Long jobs you shouldn't block a turn on | `SDD_JOB_PLANE=daemon` `dispatch`, then background `sdd wait --json <ids>` and end the turn ([§2](#2-waiting-poll-short-wake-on-long-jobs)) |
+| Long jobs you shouldn't block a turn on | `SDD_JOB_PLANE=daemon` `dispatch`, then use `wakeOrigin: true` at dispatch in Omni or a supported host callback ([§2](#2-waiting-poll-short-wake-on-long-jobs)) |
 | A conversation: follow-ups that need the harness to remember earlier turns | `session(action:"turn", sessionId?, prompt, adapter\|profile, ...)`; pass the returned `sessionId` back on each turn |
 
 **Sessions.**

@@ -118,6 +118,7 @@ Commands:
   status [--json] [--refresh] [--url <url>]
                                Show quota, jobs, spend and plugin health
   plugin list | doctor | inspect <name> | init <name> [--dir <path>]  [--json]
+  wake add <jobId...> | wake list [--json] | wake retry <notificationId>
   wait ${WAIT_ARGS}
                                Block on daemon jobs via /v1/jobs/wait (exit 0 done, 1 failed, 2 usage/unknown/daemon down, 124 timeout)
   --help, -h                   Show this help
@@ -966,6 +967,7 @@ export async function runCliCommand(
   if (cmd === "account") return runAccount(rest, io);
   if (cmd === "status") return runStatus(rest, io);
   if (cmd === "plugin") return runPlugin(rest, io);
+  if (cmd === "wake") return (await import("./wake.ts")).runWake(rest, io);
   if (cmd === "wait") return runWait(rest, io, opts.wait);
 
   if (cmd === "preflight") {

@@ -453,7 +453,10 @@ The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`sr
 | `/v1/profiles` | `GET` | `sdd profiles` (each profile's targets with effective weight and target share) |
 | `/v1/gate` | `POST` | `gate`, plus optional `cachedOnly` and `commit`. Read-only by default; `commit: true` appends the chosen route to `route-history.jsonl` when the decision allows (unlike the MCP `gate` tool, which never commits) |
 | `/v1/decide` | `POST` | `decide` (in-process, fail-closed budget). A body that names a local path (`requestPath`, `outputPath`, a media `path`) must give an absolute `cwd` |
-| `/v1/dispatch` | `POST` | `dispatch` requires absolute `cwd`. Accepts optional `callerDepth`, `idempotencyKey`, `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
+| `/v1/wake/add` | `POST` | Bind `{jobIds}` with the native token header |
+| `/v1/wake/list` | `GET` | List bindings and notifications |
+| `/v1/wake/retry` | `POST` | Retry `{notificationId}` with the native token header |
+| `/v1/dispatch` | `POST` | `dispatch` requires absolute `cwd`. Accepts optional `wakeOrigin`, `callerDepth`, `idempotencyKey`, `wait: true` and `waitTimeoutMs` (max `600000`) to block until the job settles |
 | `/v1/events` | `GET` | Server-sent job events with optional `jobIds`, `afterSeq` and `instanceId` query parameters |
 | `/v1/jobs` | `GET` | `list_jobs` (the worker's live jobs plus settled history it loaded from `sdd.db` at startup; jobs another process spawned after that are not seen); optional `?state=running\|done\|failed` |
 | `/v1/jobs/wait` | `POST` | `{jobIds, mode?, timeoutMs?}` waits for `all` (default) or `any`, up to 600000 ms. Returns `done`, `stillRunning`, `unknown` and terminal `results` |
@@ -496,6 +499,7 @@ const done = await sdd.waitJob(jobId, { timeoutMs: 600_000 });
 | `overview()`, `plugins()` | `GET /v1/overview`, `GET /v1/plugins` |
 | `accounts()`, `useAccount(adapter, account)` | `GET /v1/accounts`, `POST /v1/accounts/:adapter/use` |
 | `health()`, `adapters()`, `profiles()` | `GET /v1/health`, `/v1/adapters`, `/v1/profiles` |
+| `wakeAdd(jobIds, token)`, `wakeList()`, `wakeRetry(notificationId, token)` | Native wake bindings and delivery. For opt-in dispatch use `dispatch(req, token)` |
 | `gate(req)`, `decide(req)`, `dispatch(req)`, `ensemble(req)` | `POST /v1/gate`, `/v1/decide`, `/v1/dispatch`, `/v1/ensemble` |
 | `eventsUrl(opts?)`, `waitJobs(req)` | `GET /v1/events` (URL only), `POST /v1/jobs/wait` |
 | `listJobs()`, `getJob(id)`, `waitJob(id, opts?)`, `cancelJob(id)` | `/v1/jobs`, `/v1/jobs/:id`, `.../wait`, `.../cancel` |
@@ -589,7 +593,30 @@ The daemon, session, workflow, and signal commands are covered in [Standalone da
 
 `sdd wait [--any] [--timeout-ms N] [--json] [--url <url>] <jobId...>` blocks on daemon jobs through `POST /v1/jobs/wait`. It repeats bounded server waits until the jobs finish (all, or one with `--any`) or the overall `--timeout-ms` passes; without `--timeout-ms` it waits until they finish. It reads the daemon `instanceId` from `/v1/health` first and checks it again before treating an unknown id or a failed request, so a restarted daemon is reported as `daemon_restarted`. Each chunk request is aborted 5 s past its own timeout, so a daemon that stops answering cannot hold the command past `--timeout-ms`. Exit codes: `0` all returned jobs done, `1` at least one failed, `2` usage error, unknown job id, or daemon unavailable or restarted, `124` overall timeout with jobs still running. `--json` prints one object: `{ok, outcome, exitCode, instanceId?, error?, done, stillRunning, unknown, results}`, where `outcome` is `done`, `failed`, `timeout`, `unknown_job`, `daemon_unavailable`, `daemon_restarted` or `invalid_request`. It sees only jobs the daemon worker holds: ids from `/v1/dispatch` or from an MCP server running with `SDD_JOB_PLANE=daemon`. A default local-plane MCP job id is `unknown_job`. A worker started from code that predates `/v1/jobs/wait` (no `instanceId` in `/v1/health`) answers `405`, reported as `invalid_request`; restart it with `sdd daemon stop` and `sdd daemon start`.
 
-**Wake, don't block.** For long jobs, run `sdd wait --json <ids>` as a background command (optionally with `--timeout-ms` as a safety timer) and end the agent's turn; the host re-invokes the agent when it exits. A host with a streaming HTTP client can instead subscribe to `GET /v1/events` and wake on `job.completed`. Full recipe: [`recipes.md` §6](../skills/subagent-driven-development/references/recipes.md#6-wake-dont-block).
+### Wake an Omni native conversation
+
+Omni native threads do not wake when a background `sdd wait` exits. Use a LaunchAgent worker and set `SDD_JOB_PLANE=daemon` on the native thread's MCP server. Request `wakeOrigin: true` on dispatch, or run `sdd wake add <jobId...>` from that thread for existing jobs. Each wake can start a paid turn. Check `sdd wake list --json` for a confirmed turn ID and use `sdd wake retry <notificationId>` from the same thread after fixing a delivery failure.
+
+On macOS run `sdd daemon install` with `omni` on PATH. Ensure the native agent runtime is attached and the worker can identify callers, send nudges, and read Omni history and daemon info. Drain running jobs before restarting the LaunchAgent onto updated code. A restart interrupts active jobs. Never copy the thread's credentials into the LaunchAgent.
+
+The default is off. A real daemon dispatch with `wakeOrigin: true` returns `origin` (`conv:<id>`) and `notificationId` alongside `jobId`. Dry runs start nothing and create no binding. For `/v1/dispatch` or authenticated `/mcp`, pass the native caller's `OMNI_CONV_TOKEN` in the `X-Omni-Conv-Token` header. Stdio MCP and the CLI do this automatically. Never put tokens or target IDs in the request body. The worker resolves the token through `caller.identify` and sends independently. A thread cannot nudge itself. No wake option applies to ensemble or session turns.
+
+`sdd wake add A B` returns immediately after binding. Repeating the same binding preserves its notification ID. An already finished job is queued immediately. Each job carries only the two IDs and its outcome, one of `done`, `failed`, `cancelled`, `timeout` (the job's own `timeoutMs`), or `interrupted` (worker stopped with the result unknown). A wait deadline exits `124` and leaves the job running without a wake. A failed job exits `1`, so `sdd wait && notify` skips the notification.
+
+A `wake_unavailable` dispatch refusal starts no job. Check the reason before trying again.
+
+| Reason | Recovery |
+|---|---|
+| `local_plane` | Set the daemon job plane and restart the MCP server. |
+| `missing_token`, `invalid_token` | Run inside the originating native thread with its current credential. Forged, revoked and pane credentials cannot bind jobs. |
+| `omni_unreachable` | Restore Omni and check the worker's executable search path and socket access. |
+| `worker_unavailable`, `storage_failure` | Check the LaunchAgent version, worker logs and writable state directory. |
+| `origin_conflict` | Return to the thread that owns the binding. |
+| `unknown_job`, `unknown_notification` | Check daemon job IDs and `sdd wake list` on the same worker. |
+
+`sdd wake list` shows attempts, last error and turn ID. A `pending` binding waits for completion or delivery. A `sent` nudge may still be queued while the thread is busy or limited to six nudges per ten minutes. Only a matching nudge in a started native turn is `confirmed`. The worker checks history before resending and respects held messages until Omni restarts. It backs off from one second to one minute and marks delivery `expired` after 24 hours. Closed conversations and denied sends become `failed`. Restore access before retrying. Retry renews the delivery window, checks for prior delivery and leaves confirmed notifications alone. Check worker logs for outbox storage errors even if the job succeeded.
+
+On hosts that explicitly wake on process exit, run `sdd wait --json <ids>` in the background. A host can also subscribe to `GET /v1/events` and wake on `job.completed`. See [recipe 6](../skills/subagent-driven-development/references/recipes.md#6-wake-dont-block).
 
 Profile and routing flags on `sdd gate` and `sdd route`:
 

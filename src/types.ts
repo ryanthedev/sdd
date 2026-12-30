@@ -308,6 +308,8 @@ export interface UsageSnapshot {
  * its per-job log. `exitCode` and `result` are populated once the child exits.
  */
 export interface Job {
+  /** Set only by JobStore, independently of adapter-reported error codes. */
+  termination?: "cancelled" | "timeout" | "interrupted";
   account?: string;
   id: string;
   adapter: string;

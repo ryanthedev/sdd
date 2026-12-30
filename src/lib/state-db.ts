@@ -38,6 +38,12 @@ export function openStateDb(path: string): Database {
       CREATE TABLE IF NOT EXISTS route_history(source TEXT, t INTEGER, target TEXT, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS route_time ON route_history(source,t,target);
       CREATE TABLE IF NOT EXISTS jobs(source TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY(source,id));
+      CREATE TABLE IF NOT EXISTS wakes(
+        jobId TEXT PRIMARY KEY, origin TEXT NOT NULL, notificationId TEXT UNIQUE NOT NULL,
+        outcome TEXT, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        checks INTEGER NOT NULL DEFAULT 0, nextAt INTEGER, expiresAt INTEGER, lastError TEXT, turnId TEXT, boot TEXT, baseline INTEGER
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS wakes_due ON wakes(nextAt);
       CREATE TABLE IF NOT EXISTS cooldowns(source TEXT, adapter TEXT, untilMs INTEGER, reason TEXT, PRIMARY KEY(source,adapter));
       CREATE TABLE IF NOT EXISTS spend_holds(
         id TEXT PRIMARY KEY, adapter TEXT NOT NULL, usd REAL NOT NULL CHECK(usd >= 0), expires INTEGER NOT NULL

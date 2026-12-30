@@ -37,6 +37,8 @@ import { hasModelDiscovery } from "../lib/models.ts";
 import { effectiveWeight, targetKey } from "../lib/task-profiles.ts";
 import { timingSafeEqual } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { WakeError } from "../lib/wake.ts";
+import { verifyOrigin, type WakeOutbox } from "./wakes.ts";
 import { createHttpMcpServer, readVersion } from "../register.ts";
 import { createCancelTool } from "../tools/cancel.ts";
 import { createDecideTool, inputShape as decideInputShape, type DecideToolDeps } from "../tools/decide.ts";
@@ -90,6 +92,7 @@ export interface HttpApiDeps {
   mcpToken?: string;
   /** The Runtime every job-shaped route delegates to (JobStore, adapters dir, state paths). */
   runtime: Runtime;
+  wakes?: WakeOutbox;
   /** Session store. Undefined = not configured → 503 on those routes. */
   daemon?: HttpApiDaemonClient;
   /** Version reported by GET /v1/health. Defaults to the plugin manifest version. */
@@ -848,6 +851,13 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   // Every route executes on the daemon's own JobStore, whatever job plane the
   // injected runtime carries: an HTTP request is never forwarded to HTTP again.
   const rt = withLocalJobBackend(deps.runtime);
+  const requestRuntime = (request: Request): Runtime => ({
+    ...rt,
+    prepareWake: async () => {
+      if (!deps.wakes) throw new WakeError("worker_unavailable");
+      return deps.wakes.binding(await verifyOrigin(request.headers.get("x-omni-conv-token")));
+    },
+  });
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new RangeError(`maxBodyBytes must be a positive integer, got ${maxBodyBytes}`);
@@ -994,10 +1004,29 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     return toolResponse(await tool.handler(toolArgs), { fallbackCode: "decide_failed" });
   };
 
+  const wakeList: RouteHandler = async () => {
+    if (!deps.wakes) return fail(503, "wake_unavailable", "worker_unavailable");
+    return json(200, { ok: true, ...deps.wakes.list() });
+  };
+  const wakeMutation = (op: "add" | "retry"): RouteHandler => async ctx => {
+    try {
+      if (!deps.wakes) throw new WakeError("worker_unavailable");
+      const origin = await verifyOrigin(ctx.request.headers.get("x-omni-conv-token"));
+      const input = await body(ctx);
+      const notifications = op === "add"
+        ? deps.wakes.add(parseWith(z.strictObject({ jobIds: z.array(z.string().min(1)).min(1) }), input).jobIds, origin)
+        : [deps.wakes.retry(parseWith(z.strictObject({ notificationId: z.string().min(1) }), input).notificationId, origin)];
+      return json(200, { ok: true, notifications });
+    } catch (e) {
+      if (!(e instanceof WakeError)) throw e;
+      return fail(422, "wake_unavailable", e.message, { details: { reason: e.reason } });
+    }
+  };
+
   const dispatch: RouteHandler = async (ctx) => {
     const args: DispatchRequest = parseWith(dispatchRequestSchema, await body(ctx));
     const { wait, waitTimeoutMs, callerDepth, idempotencyKey, ...toolArgs } = args;
-    const dispatchTool = createDispatchTool(rt, { callerDepth, idempotencyKey });
+    const dispatchTool = createDispatchTool(requestRuntime(ctx.request), { callerDepth, idempotencyKey });
     const r = await dispatchTool.handler(toolArgs);
     if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: args.dryRun ? 200 : 202, fallbackCode: "dispatch_failed" });
     const started = r.structuredContent ?? {};
@@ -1121,6 +1150,9 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/profiles", { GET: profiles }),
     compileRoute("/v1/gate", { POST: gate }),
     compileRoute("/v1/decide", { POST: decide }),
+    compileRoute("/v1/wake/add", { POST: wakeMutation("add") }),
+    compileRoute("/v1/wake/list", { GET: wakeList }),
+    compileRoute("/v1/wake/retry", { POST: wakeMutation("retry") }),
     compileRoute("/v1/dispatch", { POST: dispatch }),
     compileRoute("/v1/events", { GET: events }),
     compileRoute("/v1/jobs", { GET: jobsList }),
@@ -1175,7 +1207,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
           }
           if (request.method !== "POST") return fail(405, "method_not_allowed", "POST required", { headers: { allow: "POST" } });
           const parsedBody = await readJsonObject(request, maxBodyBytes);
-          const server = createHttpMcpServer(rt, parsedBody);
+          const server = createHttpMcpServer(requestRuntime(request), parsedBody);
           const transport = new WebStandardStreamableHTTPServerTransport({
             sessionIdGenerator: undefined, enableJsonResponse: true,
           });

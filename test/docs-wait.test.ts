@@ -55,3 +55,17 @@ test("CLAUDE.md documents the Host/Origin guard and no fallback after send", () 
     expect(claude, t).toContain(t);
   }
 });
+
+test("Omni native wakes are explicit, verified and recoverable", () => {
+  for (const p of [REF, SKILL, RECIPES, "CLAUDE.md"]) {
+    for (const term of ["Omni native threads do not wake when a background `sdd wait` exits", "LaunchAgent",
+      "wakeOrigin: true", "paid turn", "sdd wake add", "sdd wake list", "sdd wake retry"]) {
+      expect(read(p), p).toContain(term);
+    }
+  }
+  for (const term of ["wake_unavailable", "local_plane", "missing_token", "invalid_token", "omni_unreachable",
+    "storage_failure", "worker_unavailable", "origin_conflict", "unknown_notification", "X-Omni-Conv-Token",
+    "pending", "sent", "confirmed", "failed", "expired", "interrupted", "24 hours"]) {
+    expect(read(REF)).toContain(term);
+  }
+});

@@ -35,6 +35,7 @@ import {
   type TaskProfile,
 } from "../lib/task-profiles.ts";
 import { runGate } from "./gate.ts";
+import { WakeError } from "../lib/wake.ts";
 import { jobBackendOf } from "./job-backend.ts";
 import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
@@ -48,6 +49,7 @@ export const description =
   "is given, so deciding which jobs can safely share a cwd — and serializing the ones that can't — is YOUR job.";
 
 export const inputShape = {
+  wakeOrigin: z.boolean().optional().describe("Start a paid Omni turn in the verified native origin when this daemon job ends."),
   account: z.string().min(1).optional(),
   adapter: z
     .string()
@@ -261,6 +263,9 @@ export function createDispatchTool(
       // commit) against its own JobStore. Hand the raw args over before any local
       // routing so nothing is gated or committed twice.
       if (backend.plane === "daemon") return backend.dispatch(args, { callerDepth, idempotencyKey });
+      if (args.wakeOrigin && !args.dryRun && !rt.prepareWake) {
+        return err("wake unavailable (local_plane)", { code: "wake_unavailable", reason: "local_plane" });
+      }
       const wantedModalities = requestedModalities(args);
       const refuseModality = (unit: WorkUnit, missing: readonly MediaModality[]) => {
         const supporting = supportingTargets(listAdapters(rt), wantedModalities);
@@ -580,12 +585,14 @@ export function createDispatchTool(
           const preview = assessSpend(rt, unit, effectivePrompt, opts);
           return ok(`dry run for "${adapter.name}"`, { dryRun: true, ...account, adapter: adapter.name, kind: unit.kind, ...preview });
         }
-        const jobId = backend.spawn(unit, effectivePrompt, opts);
+        const binding = args.wakeOrigin ? await rt.prepareWake?.() : undefined;
+        const jobId = backend.spawn(unit, effectivePrompt, opts, binding);
         // Route-history commit only after a successful spawn of an auto-routed target.
         if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";
         return ok(`dispatched "${adapter.name}" as ${jobId}${note}`, {
           jobId,
+          ...binding?.receipt(jobId),
           ...account,
           adapter: adapter.name,
           ...(explicitProfile !== undefined ? { profile: profileName } : {}),
@@ -595,6 +602,7 @@ export function createDispatchTool(
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
+        if (e instanceof WakeError) return err(e.message, { code: "wake_unavailable", reason: e.reason });
         const code =
           e instanceof ReadOnlyRemovedError || e instanceof BudgetRefused || e instanceof InvalidParamsError
             ? e.code

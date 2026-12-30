@@ -38,7 +38,7 @@ import { type AccountEnvironment, type ResolvedAccount, isolationKeys, loadAccou
 import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
-import { appendJobHistory, loadJobHistory } from "./job-history.ts";
+import { appendJobHistory, historicalJob, loadJobHistory } from "./job-history.ts";
 import type { LedgerInput } from "./ledger.ts";
 import { log } from "./log.ts";
 import { ReadOnlyRemovedError } from "./read-only-removed.ts";
@@ -201,7 +201,7 @@ export function buildChildEnv(
   // A string is the legacy shared dotenv path. Account files always use strict validation.
   const account = typeof options === "string" ? undefined : options;
   if (!allowlist && !account?.envOverrides && account?.envFile === undefined) {
-    const { SDD_MCP_TOKEN: _token, ...env } = sourceEnv;
+    const { SDD_MCP_TOKEN: _token, OMNI_CONV_TOKEN: _conv, OMNI_TOKEN: _omni, OMNI_PANE: _pane, ...env } = sourceEnv;
     return { ...env, SDD_DEPTH: String(nextDepth) };
   }
   const extraRaw = sourceEnv.SDD_EXTRA_ENV ?? "";
@@ -245,8 +245,18 @@ export function buildChildEnv(
     if (isolationKeys.has(k) || envKeyMatches(k, allowlist ?? [])) out[k] = v;
   }
   delete out.SDD_MCP_TOKEN;
+  delete out.OMNI_CONV_TOKEN;
+  delete out.OMNI_TOKEN;
+  delete out.OMNI_PANE;
   out.SDD_DEPTH = String(nextDepth);
   return out;
+}
+
+/** Per-request hook, kept out of adapter options and child environments. */
+export interface DispatchBinding {
+  origin: string;
+  bind(jobId: string): void;
+  rollback(jobId: string): void;
 }
 
 /** Tunables for a JobStore instance. All optional; sane defaults for production. */
@@ -354,8 +364,8 @@ export type JobEvent = Readonly<{
 
 // Canonicalize JSON object keys recursively, preserving array order. Retain only
 // the digest so long prompts and adapter-specific options do not fill the cache.
-function fingerprint(adapter: WorkUnit, prompt: string, opts: DispatchOpts): string {
-  const request = [adapter.name, adapter.kind ?? "default", prompt, opts];
+function fingerprint(adapter: WorkUnit, prompt: string, opts: DispatchOpts, origin?: string): string {
+  const request = [adapter.name, adapter.kind ?? "default", prompt, opts, origin];
   const json = JSON.stringify(request, (_, value: unknown) => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
@@ -477,7 +487,7 @@ export class JobStore {
    * concurrency reasons: serializing jobs that would collide is the caller's
    * call, not the store's.
    */
-  dispatch(adapter: WorkUnit, prompt: string, opts: DispatchOpts = {}): string {
+  dispatch(adapter: WorkUnit, prompt: string, opts: DispatchOpts = {}, binding?: DispatchBinding): string {
     if (Object.hasOwn(opts, "readOnly")) {
       throw new ReadOnlyRemovedError();
     }
@@ -518,7 +528,7 @@ export class JobStore {
     let evict: string | undefined;
     if (key !== undefined) {
       if (typeof key !== "string") throw new TypeError("dispatch: idempotencyKey must be a string");
-      digest = fingerprint(adapter, prompt, { ...opts, cwd: baseCwd });
+      digest = fingerprint(adapter, prompt, { ...opts, cwd: baseCwd }, binding?.origin);
       const prior = this.#keys.get(key);
       if (prior) {
         if (prior.fingerprint !== digest) throw new IdempotencyConflictError("dispatch: idempotencyKey conflict");
@@ -556,13 +566,17 @@ export class JobStore {
       kind: adapter.kind ?? "default",
     };
     let admitted = false;
+    let bound = false;
     try {
       const argv = this.#buildArgv(adapter, prompt, effectiveOpts);
       this.#admit?.({ id, adapter, prompt, opts: effectiveOpts });
       admitted = this.#admit !== undefined;
       this.#openLogPath(job.logPath);
+      binding?.bind(id);
+      bound = binding !== undefined;
       this.#spawnAndTrack(job, adapter, argv, effectiveOpts, currentDepth + 1, account, worktree);
     } catch (e) {
+      if (bound) binding?.rollback(id);
       if (admitted) {
         job.state = "failed";
         job.finishedAt = Date.now();
@@ -586,6 +600,10 @@ export class JobStore {
     }
     this.#publish(tracked.job);
     return id;
+  }
+
+  historicalJob(jobId: string): Job | undefined {
+    return this.#historyPath ? historicalJob(this.#historyPath, jobId) : undefined;
   }
 
   /** Snapshot of a job's public state, or undefined for an unknown id. */
@@ -673,6 +691,7 @@ export class JobStore {
       return false;
     }
     if (tracked.job.state !== "running") return false;
+    if (!tracked.settled) tracked.job.termination ??= "cancelled";
     this.#killGroup(tracked);
     await tracked.done;
     return true;
@@ -689,7 +708,10 @@ export class JobStore {
     this.#removeSignalHandlers();
 
     const running = [...this.#jobs.values()].filter((t) => t.job.state === "running");
-    for (const tracked of running) this.#killGroup(tracked);
+    for (const tracked of running) {
+      if (!tracked.terminated && !tracked.settled) tracked.job.termination = "interrupted";
+      this.#killGroup(tracked);
+    }
     this.#shutdownPromise = Promise.all(running.map((t) => t.done)).then(() => undefined);
     return this.#shutdownPromise;
   }
@@ -893,6 +915,7 @@ export class JobStore {
       tracked.timeoutMs = clampedTimeout;
       tracked.jobTimer = setTimeout(() => {
         if (tracked.settled || exited) return;
+        tracked.job.termination ??= "timeout";
         tracked.timedOut = true;
         this.#killGroup(tracked);
       }, clampedTimeout);

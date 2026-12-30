@@ -11,6 +11,12 @@ import type {
 
 export type { AdapterCapabilityReport, AdapterReport, AdaptersResponse, DispatchRequest, WorkflowDispatchStepRequest, WorkflowStartRequest, WorkflowStatusResponse } from "./http-api.ts";
 
+export interface WakeResponse {
+  ok: true;
+  notifications: import("./wakes.ts").Wake[];
+  error?: string | null;
+}
+
 interface ToolResponse {
   ok: true;
   message: string;
@@ -25,6 +31,8 @@ export type DispatchResponse = ToolResponse & { account?: string } & (
   | ({ dryRun: true; adapter: string; kind?: string } & SpendPreview)
   | {
       dryRun?: false;
+      origin?: string;
+      notificationId?: string;
       jobId: string;
       adapter: string;
       profile?: string;
@@ -106,7 +114,10 @@ export interface SddHttpClient {
   profiles(): Promise<ProfilesResponse>;
   gate(req: GateRequest): Promise<GateResponse>;
   decide(req: DecideRequest): Promise<DecideResponse>;
-  dispatch(req: DispatchRequest): Promise<DispatchResponse>;
+  dispatch(req: DispatchRequest, originToken?: string): Promise<DispatchResponse>;
+  wakeAdd(jobIds: string[], originToken?: string): Promise<WakeResponse>;
+  wakeList(): Promise<WakeResponse>;
+  wakeRetry(notificationId: string, originToken?: string): Promise<WakeResponse>;
   listJobs(opts?: ListJobsOptions): Promise<JobsResponse>;
   getJob(id: string): Promise<JobResponse>;
   waitJob(id: string, opts?: JobWaitRequest): Promise<JobWaitResponse>;
@@ -185,14 +196,14 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     throw new RangeError("timeoutMs must be an integer between 1 and 2147483647");
   }
 
-  async function request<T>(method: HttpMethod, path: string, body?: object, opts: RequestOptions = {}): Promise<T> {
+  async function request<T>(method: HttpMethod, path: string, body?: object, opts: RequestOptions = {}, token?: string): Promise<T> {
     const deadline = AbortSignal.timeout(timeoutMs);
     const response = await send(`${origin}/v1/${path}`, {
       method,
       redirect: "manual",
       signal: opts.signal === undefined ? deadline : AbortSignal.any([deadline, opts.signal]),
       ...(body === undefined ? {} : {
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...(token && { "x-omni-conv-token": token }) },
         body: JSON.stringify(body),
       }),
     });
@@ -212,7 +223,10 @@ export function createSddHttpClient(opts: SddHttpClientOptions = {}): SddHttpCli
     profiles: () => request("GET", "profiles"),
     gate: req => request("POST", "gate", req),
     decide: req => request("POST", "decide", req),
-    dispatch: req => request("POST", "dispatch", req),
+    dispatch: (req, token) => request("POST", "dispatch", req, {}, req.wakeOrigin ? token : undefined),
+    wakeAdd: (jobIds, token) => request("POST", "wake/add", { jobIds }, {}, token),
+    wakeList: () => request("GET", "wake/list"),
+    wakeRetry: (notificationId, token) => request("POST", "wake/retry", { notificationId }, {}, token),
     eventsUrl({ jobIds, afterSeq, instanceId } = {}) {
       const url = new URL("/v1/events", origin);
       if (jobIds !== undefined) url.searchParams.set("jobIds", jobIds.join(","));

@@ -11,7 +11,7 @@ Seven recipes that combine the sdd tools into bigger moves. Each one stays hones
 | [3. Ensemble review, ranked](#3-ensemble-review-ranked) | A diff that matters enough for more than one reviewer | Multiple vendors, findings clustered and ranked by agreement |
 | [4. Durable sessions and workflows](#4-durable-sessions-and-workflows) | Multi-turn work and quota waits | `session` on the standalone daemon |
 | [5. Typed decisions over a batch](#5-typed-decisions-over-a-batch) | Many items to rank, filter, dedupe, or classify | One `decide` batch, dry-run first, ranked by probability |
-| [6. Wake, don't block](#6-wake-dont-block) | Jobs that run for minutes, or a fan-out you shouldn't sit on | Background `sdd wait --json <ids>` (or `GET /v1/events`), end the turn, wake on exit |
+| [6. Wake, don't block](#6-wake-dont-block) | Jobs that run for minutes, or a fan-out you shouldn't sit on | Background `sdd wait --json <ids>` (or `GET /v1/events`), use a host callback or Omni native wake |
 | [7. Make a clip with grok](#7-make-a-clip-with-grok) | A short video from a prompt, from pictures, or from another clip | One paid `grok#video` job, priced first with `dryRun` |
 
 ## 1. Quota-first routing
@@ -155,7 +155,7 @@ Gotchas:
 
 ## 6. Wake, don't block
 
-An implementation job can run for many minutes. Blocking your turn on MCP `wait` for that long holds the turn and leaves you unable to react to anything else. Instead, hand the wait to a background process and end the turn: the host wakes you when it exits.
+Omni native threads do not wake when a background `sdd wait` exits. Use a LaunchAgent worker and set `SDD_JOB_PLANE=daemon` on the native thread's MCP server. Request `wakeOrigin: true` on dispatch, or run `sdd wake add <jobId...>` from that thread for existing jobs. Each wake can start a paid turn. Check `sdd wake list --json` for a confirmed turn ID and use `sdd wake retry <notificationId>` from the same thread after fixing a delivery failure. The background waiter steps below apply only to hosts that explicitly re-invoke the agent on exit.
 
 **Step 0: put the jobs in the daemon.** `sdd wait` and `/v1/events` see only jobs held by the sdd daemon worker.
 
@@ -179,7 +179,7 @@ bun run sdd wait --json A B                       # all done; --any wakes on the
 bun run sdd wait --json --timeout-ms 3600000 A B  # with a safety timer
 ```
 
-Run it as a background command (your host's "run in background" option), not a foreground call. `sdd` is the plugin's CLI (`bin` in `package.json`); from an sdd checkout use `bun run sdd`. Without `--timeout-ms` it waits until the jobs finish. A safety timer, either `--timeout-ms` or a separate background `sleep`, guarantees a wake even if a job hangs.
+Run it as a background command (your host's "run in background" option), not a foreground call. `sdd` is the plugin's CLI (`bin` in `package.json`); from an sdd checkout use `bun run sdd`. Without `--timeout-ms` it waits until the jobs finish. A safety timer bounds the wait. It cannot start a native Omni turn.
 
 **Step 3: on wake, read the JSON and branch on the exit code.** stdout is `{ok, outcome, exitCode, instanceId?, error?, done, stillRunning, unknown, results}`.
 
@@ -196,7 +196,7 @@ Run it as a background command (your host's "run in background" option), not a f
 Gotchas:
 
 - **Local job ids are invisible.** With the default local plane, MCP `dispatch` ids live in the MCP server process; `sdd wait` exits `2` (`unknown_job`). `ensemble` jobs stay local even on the daemon plane, so wait on them with MCP `wait`.
-- **The host must re-invoke you.** Ending the turn is only safe when the host wakes you on background exit. Otherwise, or on the local plane, loop the short-poll `wait`.
+- **Background wait requires a callback.** Check that the host wakes you on exit. Otherwise, or on the local plane, loop the short-poll `wait`.
 - **A stale daemon lacks the routes.** A worker started from older code has no `instanceId` in `GET /v1/health` and answers `POST /v1/jobs/wait` with `405` (`sdd wait` reports `invalid_request`). Restart it: `sdd daemon stop`, then `sdd daemon start`.
 - **No fallback after send.** A daemon-plane `dispatch` is never retried or run locally. `daemon_unavailable` means nothing started. `dispatch_outcome_unknown` means it may be running: check `list_jobs` first, because a second `dispatch` gets a fresh `idempotencyKey` and would start a duplicate.
 - **Loopback only.** `/v1/*` answers loopback peers whose `Host` (and `Origin`, when sent) is `127.0.0.1`, `localhost` or `[::1]`; anything else gets `403 forbidden_remote_client`. Point `--url` and SSE clients at `http://127.0.0.1:9080`.
