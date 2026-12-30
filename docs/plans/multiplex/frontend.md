@@ -38,7 +38,7 @@ Use the existing Omni navigation and theme. This sketch shows the content area o
 
 ### Speaking controls
 
-Show Independent answers with a completed count, then Open discussion. Keep Mentions only available throughout. Distinguish waiting for an opening answer from a failed participant. In Mentions only, preview each requested responder or show “Post without requesting a reply”. Keep Pause separate.
+Show Independent answers with a completed count, then Open discussion. Keep Mentions only available throughout. Distinguish waiting for an opening answer from a failed participant. In Mentions only, preview each requested responder or show “Post without requesting a reply”. Keep Pause separate. Offer Ask independently in the composer for subsequent questions. Add a Questions filter that opens unresolved replies directly. Mark posts and file versions based on superseded premises.
 
 ### Reading and acting
 

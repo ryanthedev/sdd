@@ -33,6 +33,14 @@ Freeze eligible participants and shared input at opening. Withhold peer answers,
 
 Open discussion needs a bounded way to notice relevant messages. Compare batched opportunities to respond or abstain against a routing model that selects speakers. Measure missed contributions, duplicate replies and paid silent turns. Count selection calls against the budget. Mentions only disables unsolicited scheduling. Decide how to handle in-flight output when switching.
 
+## Review requirements
+
+- Validate typed agent actions for posting, replying to a post, addressing seat IDs, asking the user, publishing a file and abstaining. Check membership, parent visibility and grants server-side. Plain text cannot request work.
+- Keep independent outputs outside shared history until release. Assign public sequence numbers at release. Later independent rounds require an explicit user action. Recheck policy at publication and hold conflicting late results for review.
+- Record input cursor and sharing scope on posts and file versions. Apply visibility checks to replies, pins, previews and downloads. Filtering new prompts cannot erase earlier session memory. Require an approved shared context boundary before mixing audiences. Explain retention of prior copies.
+- Test the 16 KiB channel limit before publishing. Preserve oversized output privately with a visible delivery error until an authorized file publication path exists. Never truncate silently.
+- Require durable execution, pinned provider, quota failure without handoff, and verified stop semantics. Test a dropped completion alert separately from a failed turn. Cap unsolicited work per trigger and count abstentions.
+
 ## Delivery and recovery
 
 1. Authenticate the sender and append a post once using a client request ID. Commit any resulting requests atomically or derive them by replay with unique keys. Keep reply relationships independent of display order.
