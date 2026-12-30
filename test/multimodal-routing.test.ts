@@ -106,9 +106,8 @@ function text(r: { content: { type: string; text?: string }[] }): string {
 }
 
 describe("built-in multimodal profiles", () => {
-  test("visual is read-only and spans claude/codex/agy with medium tiers", () => {
+  test("visual spans claude/codex/agy with medium tiers", () => {
     const p = DEFAULT_TASK_PROFILES.visual;
-    expect(p?.readOnly).toBe(true);
     expect(p?.kind).toBeUndefined();
     expect(p?.targets).toEqual([
       { adapter: "claude", model: "sonnet", effort: "medium" },
@@ -117,11 +116,10 @@ describe("built-in multimodal profiles", () => {
     ]);
   });
 
-  test("audio and video are read-only agy gemini-4-carbon-high with no kind and no redundant effort", () => {
+  test("audio and video route to agy gemini-4-carbon-high with no kind and no redundant effort", () => {
     for (const n of ["audio", "video"]) {
       const p = DEFAULT_TASK_PROFILES[n];
       expect(p?.name).toBe(n);
-      expect(p?.readOnly).toBe(true);
       expect(p?.kind).toBeUndefined();
       expect(p?.targets).toEqual([{ adapter: "agy", model: "gemini-4-carbon-high" }]);
     }
@@ -176,7 +174,7 @@ describe("dispatch media inputs", () => {
     expect(["claude", "codex"]).toContain(String(payload(ok).adapter));
   });
 
-  test("auto with the audio profile applies its target defaults and readOnly", async () => {
+  test("auto with the audio profile applies its target defaults", async () => {
     const f = setup();
     const r = await createDispatchTool(f.rt).handler({
       adapter: "auto",
@@ -187,15 +185,15 @@ describe("dispatch media inputs", () => {
     });
     expect(r.isError).toBeUndefined();
     expect(payload(r).adapter).toBe("agy");
-    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "gemini-4-carbon-high", readOnly: true, audio: ["a.wav"] });
+    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "gemini-4-carbon-high", audio: ["a.wav"] });
   });
 
-  test("auto with the video profile forwards video[] to agy read-only", async () => {
+  test("auto with the video profile forwards video[] to agy", async () => {
     const f = setup();
     const r = await createDispatchTool(f.rt).handler({ adapter: "auto", profile: "video", prompt: "p", cwd: f.dir, video: ["v.mp4"] });
     expect(r.isError).toBeUndefined();
     expect(f.calls[0]?.adapter).toBe("agy");
-    expect(f.calls[0]?.opts).toMatchObject({ model: "gemini-4-carbon-high", readOnly: true, video: ["v.mp4"] });
+    expect(f.calls[0]?.opts).toMatchObject({ model: "gemini-4-carbon-high", video: ["v.mp4"] });
   });
 
   test("auto with images[] on the visual profile routes to an image-capable target and applies its spec", async () => {
@@ -216,7 +214,6 @@ describe("dispatch media inputs", () => {
       cwd: f.dir,
       model: "sonnet",
       effort: "medium",
-      readOnly: true,
       images: ["shot.png"],
     });
   });
@@ -363,7 +360,6 @@ describe("profile specs are dispatchable on the REAL adapters", () => {
         const adapter = adapters.find((a) => a.name === target.adapter);
         if (!adapter) throw new Error(`real adapter ${target.adapter} not discovered`);
         const { adapter: _a, kind, ...spec } = resolveTargetOptions(target, {}, profile);
-        expect(spec.readOnly).toBe(true);
         const unit = resolveWorkUnit(adapter, kind);
         if ("error" in unit) throw new Error(unit.error);
         const argv = unit.buildArgs(unit.injectContract("describe the attachment"), { cwd, ...spec, ...extra });

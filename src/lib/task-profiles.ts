@@ -32,7 +32,6 @@ export interface ProfileTarget {
   model?: string;
   effort?: EffortLevel;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   /** Non-negative finite routing weight. 0 disables auto-routing for this target. */
   weight?: number;
@@ -41,8 +40,6 @@ export interface ProfileTarget {
 export interface TaskProfile {
   name: string;
   description?: string;
-  /** Profile-wide readOnly default; a target's own `readOnly` wins. */
-  readOnly?: boolean;
   /** Profile-wide kind default; a target's own `kind` wins. */
   kind?: string;
   targets: ProfileTarget[];
@@ -102,7 +99,6 @@ export function normalizeTarget(t: ProfileTarget): ProfileTarget {
   if (t.model !== undefined) out.model = t.model;
   if (t.effort !== undefined && !agyModelPinsEffort(t.adapter, t.model)) out.effort = t.effort;
   if (t.kind !== undefined) out.kind = t.kind;
-  if (t.readOnly !== undefined) out.readOnly = t.readOnly;
   if (t.serviceTier !== undefined) out.serviceTier = t.serviceTier;
   if (t.weight !== undefined) out.weight = t.weight;
   return out;
@@ -155,8 +151,7 @@ export const DEFAULT_TASK_PROFILES: Readonly<Record<string, TaskProfile>> = {
   }),
   review: profile({
     name: "review",
-    description: "Read-only review and second opinions.",
-    readOnly: true,
+    description: "Code review and second opinions (advisory review instruction).",
     targets: [
       { adapter: "codex", model: "gpt-6.3-astra", effort: "high" },
       { adapter: "claude", model: "opus", effort: "high" },
@@ -189,8 +184,7 @@ export const DEFAULT_TASK_PROFILES: Readonly<Record<string, TaskProfile>> = {
   }),
   visual: profile({
     name: "visual",
-    description: "Read-only understanding of attached images (pass `images`).",
-    readOnly: true,
+    description: "Understanding of attached images (pass `images`; advisory review instruction).",
     targets: [
       { adapter: "claude", model: "sonnet", effort: "medium" },
       { adapter: "codex", model: "gpt-6.3-astra", effort: "medium" },
@@ -199,14 +193,12 @@ export const DEFAULT_TASK_PROFILES: Readonly<Record<string, TaskProfile>> = {
   }),
   audio: profile({
     name: "audio",
-    description: "Read-only understanding of attached audio (pass `audio`).",
-    readOnly: true,
+    description: "Understanding of attached audio (pass `audio`; advisory review instruction).",
     targets: [{ adapter: "agy", model: "gemini-4-carbon-high" }],
   }),
   video: profile({
     name: "video",
-    description: "Read-only understanding of attached video (pass `video`).",
-    readOnly: true,
+    description: "Understanding of attached video (pass `video`; advisory review instruction).",
     targets: [{ adapter: "agy", model: "gemini-4-carbon-high" }],
   }),
   transcribe: profile({
@@ -259,7 +251,6 @@ function parseTarget(raw: unknown, where: string, warnings: string[]): ProfileTa
   }
   const kind = nonEmptyString(raw.kind);
   if (kind !== undefined) t.kind = kind;
-  if (typeof raw.readOnly === "boolean") t.readOnly = raw.readOnly;
   const serviceTier = nonEmptyString(raw.serviceTier);
   if (serviceTier !== undefined) t.serviceTier = serviceTier;
   if (raw.weight !== undefined) {
@@ -316,6 +307,23 @@ export function mergeTaskProfiles(
   return parseTaskProfiles(raw.profiles, warnings, out);
 }
 
+/**
+ * Return profile names in a raw `router.json` object that still declare the
+ * removed `readOnly` field (on the profile itself or on any target).
+ */
+export function findObsoleteReadOnlyProfiles(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!isRecord(raw) || !isRecord(raw.profiles)) return out;
+  for (const [name, rp] of Object.entries(raw.profiles)) {
+    if (!isRecord(rp)) continue;
+    const hasProfileReadOnly = Object.hasOwn(rp, "readOnly");
+    const hasTargetReadOnly =
+      Array.isArray(rp.targets) && rp.targets.some((t) => isRecord(t) && Object.hasOwn(t, "readOnly"));
+    if (hasProfileReadOnly || hasTargetReadOnly) out.add(name);
+  }
+  return out;
+}
+
 /** Parse standalone profile definitions or merge them onto existing defaults. */
 export function parseTaskProfiles(
   profiles: unknown,
@@ -349,7 +357,6 @@ export function parseTaskProfiles(
       if (targets) merged.targets = targets;
       const description = nonEmptyString(rp.description);
       if (description !== undefined) merged.description = description;
-      if (typeof rp.readOnly === "boolean") merged.readOnly = rp.readOnly;
       const kind = nonEmptyString(rp.kind);
       if (kind !== undefined) merged.kind = kind;
       merged.name = name;
@@ -517,7 +524,6 @@ export interface TargetOverrides {
   model?: string;
   effort?: EffortLevel;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
 }
 
@@ -528,7 +534,6 @@ export interface ResolvedTargetOptions {
   model?: string;
   effort?: EffortLevel;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
 }
 
@@ -544,7 +549,7 @@ export interface ResolvedTargetOptions {
 export function resolveTargetOptions(
   target: ProfileTarget,
   overrides: TargetOverrides = {},
-  profile?: Pick<TaskProfile, "readOnly" | "kind">,
+  profile?: Pick<TaskProfile, "kind">,
 ): ResolvedTargetOptions {
   const model = overrides.model ?? target.model;
   if (overrides.effort !== undefined && agyModelPinsEffort(target.adapter, model)) {
@@ -560,8 +565,6 @@ export function resolveTargetOptions(
   if (effort !== undefined) t.effort = effort;
   const kind = overrides.kind ?? target.kind ?? profile?.kind;
   if (kind !== undefined) t.kind = kind;
-  const readOnly = overrides.readOnly ?? target.readOnly ?? profile?.readOnly;
-  if (readOnly !== undefined) t.readOnly = readOnly;
   const serviceTier = overrides.serviceTier ?? target.serviceTier;
   if (serviceTier !== undefined) t.serviceTier = serviceTier;
   const merged = normalizeTarget(t);

@@ -30,7 +30,9 @@ import { dirname, resolve } from "node:path";
 import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot, UsageWindow } from "../types.ts";
 import type { FlatAdapterModule, LimitsProbe, RunContext } from "./types.ts";
 import { parseClaudeUsage, toUsageRecord } from "../exec/usage.ts";
-import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { detectClaudeEnvelopeDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
+import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "claude";
@@ -39,7 +41,6 @@ export const name = "claude";
 export const effortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 const CLAUDE_EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 
-export const supportsReadOnly = true;
 export const supportsSessions = true;
 export const modalities = { image: true, pdf: true } as const;
 
@@ -63,17 +64,11 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
     }
   }
   const images = resolveMediaPaths(name, opts.images, opts.cwd, "images") ?? [];
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
 
   const argv: string[] = ["claude"];
   if (opts.strictMcpConfig === true) {
     argv.push("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}');
-  }
-  if (readOnly) {
-    argv.push("--permission-mode", "plan");
-  } else {
-    argv.push("--dangerously-skip-permissions");
   }
   const { stateful, sessionId, resumeSessionId, forkSession } = opts;
   if (stateful === true || sessionId !== undefined || resumeSessionId !== undefined) {
@@ -134,7 +129,7 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
     if (ctx?.opts.contract === "none" && exitCode === 0) {
       return { status: "done", summary: text.trim(), artifacts: [], raw: text };
     }
-    return parseReviewResult(name, text, exitCode, stderr);
+    return parseReviewResult(name, text, exitCode, stderr, ctx);
   }
 
   if (stdout.trimStart().startsWith("{")) {
@@ -154,7 +149,16 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
       const review = parseText(envelope.result);
       if (envelope.is_error && exitCode === 0) {
         review.status = "failed";
-        review.summary = envelope.result.trim() || "claude reported an error";
+        review.summary = scrubBypassHints(envelope.result.trim()) || "claude reported an error";
+      }
+      if (review.status !== "done") {
+        const failureCode = classifyFailure(review.summary, stderr);
+        if (failureCode !== "quota" && failureCode !== "rate_limit") {
+          const denied = detectClaudeEnvelopeDenial(envelope as Record<string, unknown>);
+          if (denied !== undefined) {
+            review.summary = formatDenialSummary(name, denied, ctx);
+          }
+        }
       }
       return { ...review, raw: stdout, text: envelope.result, vendorSessionId: envelope.session_id };
     }
@@ -397,7 +401,6 @@ export const envAllowlist: readonly string[] = [
 const _check: FlatAdapterModule = {
   name,
   effortLevels,
-  supportsReadOnly,
   supportsSessions,
   modalities,
   models,

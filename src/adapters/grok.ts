@@ -19,24 +19,18 @@
  */
 import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { Capability, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { image, video } from "./_grok-media.ts";
 
 export const name = "grok";
-export const supportsReadOnly = true;
-export const readOnlyNote = "temp dirs and the grok home folder stay writable";
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element (a flag
   // placed after the prompt is absorbed as prompt text).
-  // Plan mode alone does not stop a shell write (measured: `touch` succeeded); the sandbox does.
-  const argv = readOnly
-    ? ["grok", "--sandbox", "read-only", "--permission-mode", "plan"]
-    : ["grok", "--always-approve"];
+  const argv = ["grok"];
   const { model } = opts;
   if (model !== undefined) {
     if (typeof model !== "string" || model.length === 0) {
@@ -63,8 +57,8 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 /**
@@ -114,8 +108,6 @@ const _check: MultiAdapterModule = {
   name,
   capabilities,
   defaultKind,
-  supportsReadOnly,
-  readOnlyNote,
   envAllowlist,
   readModels,
   parseModels,

@@ -14,7 +14,7 @@
  *   sdd route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
  *   sdd daemon start|stop|status|install|uninstall|check-mcp [--json]
- *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+ *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
  *   sdd session status <sessionId> [--json]
  *   sdd session close <sessionId> [--json]
  *   sdd workflow status <runId> [--json]
@@ -57,6 +57,7 @@ import {
   type RouterConfig,
   type TaskKind,
 } from "../lib/credit-policy.ts";
+import { READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { preflight } from "../lib/preflight.ts";
 import {
   EFFORT_LEVELS,
@@ -104,7 +105,7 @@ Commands:
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
   daemon start|stop|status|install|uninstall|check-mcp [--json]
                                Manage the standalone sdd daemon, LaunchAgents, and HTTP /mcp health
-  session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+  session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
                                Show durable session state from the running sdd daemon
@@ -136,7 +137,6 @@ interface ProfileTargetReport {
   model?: string;
   effort?: EffortLevel;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   key: string;
   effectiveWeight: number;
@@ -146,7 +146,6 @@ interface ProfileTargetReport {
 interface ProfileReport {
   name: string;
   description?: string;
-  readOnly?: boolean;
   kind?: string;
   targets: ProfileTargetReport[];
 }
@@ -196,13 +195,11 @@ function buildProfilesOutput(config: RouterConfig, configPath: string): Profiles
       if (t.model !== undefined) entry.model = t.model;
       if (t.effort !== undefined) entry.effort = t.effort;
       if (t.kind !== undefined) entry.kind = t.kind;
-      if (t.readOnly !== undefined) entry.readOnly = t.readOnly;
       if (t.serviceTier !== undefined) entry.serviceTier = t.serviceTier;
       return entry;
     });
     const report: ProfileReport = { name: p.name, targets };
     if (p.description !== undefined) report.description = p.description;
-    if (p.readOnly !== undefined) report.readOnly = p.readOnly;
     if (p.kind !== undefined) report.kind = p.kind;
     return report;
   });
@@ -219,7 +216,6 @@ function formatProfilesOutput(out: ProfilesOutput): string {
   const lines: string[] = [`routingMode: ${out.routingMode}`];
   for (const p of out.profiles) {
     const tags: string[] = [];
-    if (p.readOnly) tags.push("readOnly");
     if (p.kind) tags.push(`kind=${p.kind}`);
     const tagStr = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
     const descStr = p.description ? ` — ${p.description}` : "";
@@ -229,7 +225,6 @@ function formatProfilesOutput(out: ProfilesOutput): string {
       const opts: string[] = [];
       if (t.effort) opts.push(`effort=${t.effort}`);
       if (t.kind) opts.push(`kind=${t.kind}`);
-      if (t.readOnly) opts.push("readOnly");
       if (t.serviceTier) opts.push(`tier=${t.serviceTier}`);
       const optStr = opts.length > 0 ? ` ${opts.join(" ")}` : "";
       const pct = `${Math.round(t.targetShare * 100)}%`;
@@ -244,7 +239,6 @@ function formatPanelTargetLine(t: ResolvedTargetOptions): string {
   const parts = [t.model ? `${t.adapter}:${t.model}` : t.adapter];
   if (t.effort) parts.push(`effort=${t.effort}`);
   if (t.kind) parts.push(`kind=${t.kind}`);
-  if (t.readOnly) parts.push("readOnly");
   if (t.serviceTier) parts.push(`tier=${t.serviceTier}`);
   return parts.join(" ");
 }
@@ -490,7 +484,6 @@ interface ParsedSessionTurnArgs {
   cwd?: string;
   model?: string;
   effort?: DaemonEffort;
-  readOnly: boolean;
   onQuota?: QuotaPolicy;
   handoff: boolean;
   json: boolean;
@@ -504,7 +497,6 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
   let cwd: string | undefined;
   let model: string | undefined;
   let effort: DaemonEffort | undefined;
-  let readOnly = false;
   let onQuota: QuotaPolicy | undefined;
   let handoff = false;
   let json = false;
@@ -544,12 +536,14 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
     const flag = eqIdx >= 0 ? cur.slice(0, eqIdx) : cur;
     const inlineVal = eqIdx >= 0 ? cur.slice(eqIdx + 1) : undefined;
 
-    if (flag === "--read-only" || flag === "--handoff" || flag === "--json") {
+    if (flag === "--read-only") {
+      return { ok: false, error: `--read-only is no longer supported: ${READ_ONLY_REMOVED_MESSAGE}` };
+    }
+    if (flag === "--handoff" || flag === "--json") {
       if (inlineVal !== undefined) {
         return { ok: false, error: `${flag} does not take a value` };
       }
-      if (flag === "--read-only") readOnly = true;
-      else if (flag === "--handoff") handoff = true;
+      if (flag === "--handoff") handoff = true;
       else json = true;
       continue;
     }
@@ -624,7 +618,6 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
       ...(cwd !== undefined ? { cwd } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
-      readOnly,
       ...(onQuota !== undefined ? { onQuota } : {}),
       handoff,
       json,
@@ -891,7 +884,6 @@ async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps
       ...(v.cwd !== undefined ? { cwd: resolve(v.cwd) } : {}),
       ...(v.model !== undefined ? { model: v.model } : {}),
       ...(v.effort !== undefined ? { effort: v.effort } : {}),
-      ...(v.readOnly ? { readOnly: true } : {}),
       ...(v.onQuota !== undefined ? { onQuota: v.onQuota } : {}),
       ...(v.handoff ? { allowHandoff: true } : {}),
     };

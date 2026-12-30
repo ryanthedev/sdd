@@ -28,18 +28,13 @@
  * `danger-full-access`/full-access knob is ever emitted.
  */
 import type { AdapterResult, DispatchOpts } from "../types.ts";
-import type { FlatAdapterModule } from "./types.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
+import { resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "kimi";
-/** Verified against kimi-code 0.22.3: `kimi --plan -p` exits 1 ("Cannot combine --prompt with --plan."). */
-export const supportsReadOnly = false;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  // Reject readOnly loudly: kimi refuses `--plan` alongside `-p`, so silently
-  // dropping it would run permissively when the caller asked for read-only.
-  resolveReadOnly(name, opts, false);
   const addDir = resolveOptionalAddDir(name, opts);
 
   // No approval flag: kimi refuses `--yolo`/`--auto` alongside `-p` (see header).
@@ -59,11 +54,11 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 export const envAllowlist: readonly string[] = ["MOONSHOT_*", "KIMI_*"];
 
-const _check: FlatAdapterModule = { name, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
+const _check: FlatAdapterModule = { name, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

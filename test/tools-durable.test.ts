@@ -179,13 +179,13 @@ test("session turn routes through the durable Session object with every option, 
   const r = await tool.handler(
     sessionArgs.parse({
       action: "turn", sessionId: "s1", prompt: "hello", adapter: "claude", profile: "code", cwd: "/repo",
-      model: "opus", effort: "high", readOnly: true, onQuota: "wait", allowHandoff: true, timeoutMs: 5000,
+      model: "opus", effort: "high", onQuota: "wait", allowHandoff: true, timeoutMs: 5000,
     }),
   );
   expect(r.isError).toBeUndefined();
   expect(calls.sessionIds).toEqual(["s1"]);
   expect(calls.turns).toEqual([
-    { prompt: "hello", adapter: "claude", profile: "code", cwd: "/repo", model: "opus", effort: "high", readOnly: true, onQuota: "wait", allowHandoff: true, timeoutMs: 5000 },
+    { prompt: "hello", adapter: "claude", profile: "code", cwd: "/repo", model: "opus", effort: "high", onQuota: "wait", allowHandoff: true, timeoutMs: 5000 },
   ]);
   expect(structured(r)).toMatchObject({ mode: "durable", sessionId: "s1", handoff: false, turn: { status: "done", summary: "durable done" } });
   expect(text(r)).toContain("durable done");

@@ -39,8 +39,6 @@ export interface CodexArgvConfig {
   configOverrides?: Record<string, string>;
   /** Additional directory granted to the sandbox (`--add-dir <dir>`). */
   addDir?: string;
-  /** Run under `--sandbox read-only` instead of `--sandbox workspace-write`. */
-  readOnly?: boolean;
   /** Emit `--skip-git-repo-check`. Set only by the caller that has decided the cwd is disposable. */
   skipGitRepoCheck?: boolean;
   /** Emit `--json` so codex streams JSONL events (including `thread.started` / `agent_message`) to stdout. */
@@ -82,7 +80,7 @@ export function buildCodexArgv(prompt: string, cfg: CodexArgvConfig = {}): strin
   if (cfg.skipGitRepoCheck) flags.push("--skip-git-repo-check");
   if (cfg.json) flags.push("--json");
   for (const image of cfg.images ?? []) flags.push("-i", image);
-  const sandbox = cfg.readOnly ? "read-only" : "workspace-write";
+  const sandbox = "workspace-write";
   if (cfg.resumeSessionId) {
     return ["codex", "exec", "resume", ...flags, "-c", `sandbox_mode=${sandbox}`, cfg.resumeSessionId, prompt];
   }

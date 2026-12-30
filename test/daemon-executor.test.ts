@@ -333,7 +333,6 @@ describe("createRuntimeExecutor", () => {
     expect(await codeOf(ex.executeHarness({ adapter: "nope", prompt: "p" }))).toBe("unknown_adapter");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "video" }))).toBe("unknown_kind");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", resumeSessionId: "x" }))).toBe("unsupported_session");
-    expect(await codeOf(ex.executeHarness({ adapter: "dx-quota", prompt: "p", readOnly: true }))).toBe("unsupported_read_only");
     expect(await codeOf(ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "image", audio: ["a.wav"] }))).toBe("unsupported_modality");
     const img = await ex.executeHarness({ adapter: "dx-multi", prompt: "p", kind: "image" });
     expect(img.kind).toBe("image");
@@ -343,7 +342,7 @@ describe("createRuntimeExecutor", () => {
     const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER });
     const ex = createRuntimeExecutor(rt);
     await expect(ex.executeHarness({ adapter: "dx-ok", prompt: "p", effort: "max" })).rejects.toMatchObject({ code: "unsupported_effort" });
-    expect((await ex.executeHarness({ adapter: "dx-ok", prompt: "p", effort: "high", readOnly: true })).status).toBe("done");
+    expect((await ex.executeHarness({ adapter: "dx-ok", prompt: "p", effort: "high" })).status).toBe("done");
   });
 
   test("explicit effort on a tier-pinned agy model is refused before any spawn", async () => {
@@ -428,7 +427,7 @@ describe("createRuntimeExecutor", () => {
     const routeHistoryPath = join(freshDir("sdd-daemon-rh-"), "route-history.jsonl");
     const rt = newRuntime({ "dx-ok.ts": OK_ADAPTER }, { routeHistoryPath });
     const ex = createRuntimeExecutor(rt, { now: () => 5_000_000 });
-    await ex.recordRouteCommit({ profile: "code", target: { adapter: "dx-ok", model: "m1", effort: "high", readOnly: true } });
+    await ex.recordRouteCommit({ profile: "code", target: { adapter: "dx-ok", model: "m1", effort: "high" } });
     const lines = readFileSync(routeHistoryPath, "utf8").trim().split("\n");
     expect(lines).toHaveLength(1);
     const entry = JSON.parse(lines[0] ?? "{}");
@@ -462,7 +461,6 @@ describe("createRuntimeExecutor", () => {
       kinds: ["default"],
       binaryPresent: true,
       supportsLimits: false,
-      supportsReadOnly: true,
       supportsSessions: true,
       effortLevels: ["low", "high"],
     });

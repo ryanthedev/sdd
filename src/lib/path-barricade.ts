@@ -226,21 +226,3 @@ export function resolveOptionalAddDir(adapterName: string, opts: DispatchOpts): 
   if (raw === undefined) return undefined;
   return resolveContainedPath(adapterName, raw, opts.cwd, "opts.addDir");
 }
-
-/**
- * Validate `opts.readOnly` at an adapter's trust boundary. Absent → false;
- * non-boolean → TypeError. For adapters that cannot enforce read-only mode
- * natively, pass `supported: false` so `readOnly: true` throws loudly instead
- * of silently running permissively.
- */
-export function resolveReadOnly(adapterName: string, opts: DispatchOpts, supported: boolean): boolean {
-  const raw = opts.readOnly;
-  if (raw === undefined) return false;
-  if (typeof raw !== "boolean") {
-    throw new TypeError(`${adapterName}: opts.readOnly must be a boolean if provided, got: ${typeof raw}`);
-  }
-  if (raw && !supported) {
-    throw new TypeError(`${adapterName}: opts.readOnly is not supported by this adapter`);
-  }
-  return raw;
-}

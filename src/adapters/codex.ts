@@ -36,7 +36,9 @@ import {
   parseImageResult,
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
-import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { detectStderrDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
+import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 
 export const name = "codex";
 
@@ -53,7 +55,6 @@ const EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 /** Per-call service tier allowlist (`-c service_tier=<tier>`). */
 const SERVICE_TIERS: ReadonlySet<string> = new Set(["fast", "flex", "priority"]);
 
-export const supportsReadOnly = true;
 export const supportsSessions = true;
 
 const CONTRACT_SUFFIX =
@@ -90,7 +91,7 @@ export function injectContract(prompt: string): string {
  * surfaces the throw as a clean MCP error.
  */
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  return buildCodexArgv(prompt, toArgvConfig(opts, true));
+  return buildCodexArgv(prompt, toArgvConfig(opts));
 }
 
 /**
@@ -100,11 +101,9 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
  * boundary described above, and two copies means one of them eventually stops
  * rejecting `sandbox_mode=danger-full-access`.
  */
-function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConfig {
+function toArgvConfig(opts: DispatchOpts): CodexArgvConfig {
   const cfg: CodexArgvConfig = {};
   if (inTempDir(opts.cwd)) cfg.skipGitRepoCheck = true;
-  const readOnly = resolveReadOnly(name, opts, allowReadOnly);
-  if (readOnly) cfg.readOnly = true;
   const addDir = resolveOptionalAddDir(name, opts);
   if (addDir !== undefined) cfg.addDir = addDir;
   rejectUnsupportedMedia(opts);
@@ -287,8 +286,8 @@ function codexFailureSummary(stderr: string, exitCode: number, jsonlError?: stri
       "dispatch codex with a git-repo cwd, or dispatch it in a folder under /tmp (where the check is skipped)."
     );
   }
-  const tail = stderrTail(stripContractEcho(stderr), 600);
-  const jsonlDetail = jsonlError ? stderrTail(jsonlError, 600) : "";
+  const tail = scrubBypassHints(stderrTail(stripContractEcho(stderr), 600));
+  const jsonlDetail = jsonlError ? scrubBypassHints(stderrTail(jsonlError, 600)) : "";
   if (jsonlDetail && tail && !tail.includes(jsonlDetail)) {
     const combined = stderrTail(`${jsonlDetail} (${tail})`, 600);
     return `codex exited ${exitCode}: ${combined}`;
@@ -379,9 +378,14 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
   if (exitCode !== 0) {
+    const failureCode = classifyFailure(jsonl?.lastError ?? "", stderr);
+    const denied =
+      failureCode === "quota" || failureCode === "rate_limit"
+        ? undefined
+        : (detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr));
     return {
       status: "failed",
-      summary: codexFailureSummary(stderr, exitCode, jsonl?.lastError),
+      summary: denied !== undefined ? formatDenialSummary(name, denied, ctx) : codexFailureSummary(stderr, exitCode, jsonl?.lastError),
       artifacts: [],
       raw: stdout,
       ...session,
@@ -390,9 +394,13 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
 
   const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
   if (ctx?.opts.contract !== "none" && (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text))) {
+    const denied = detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr);
     return {
       status: "failed",
-      summary: "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
+      summary:
+        denied !== undefined
+          ? formatDenialSummary(name, denied, ctx)
+          : "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
       artifacts: [],
       raw: stdout,
       ...session,
@@ -690,9 +698,7 @@ export function parseModels(raw: unknown): ModelInfo[] {
 
 function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
   const outPath = resolveImageOutputPath(name, opts);
-  // Model/effort/serviceTier still apply; readOnly is rejected because image
-  // generation must write the PNG.
-  return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts, false));
+  return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts));
 }
 
 export function parseUsage(stdout: string, _stderr: string, ctx?: RunContext): UsageRecord | null {
@@ -736,7 +742,6 @@ const _check: MultiAdapterModule = {
   capabilities,
   defaultKind,
   effortLevels,
-  supportsReadOnly,
   supportsSessions,
   envAllowlist,
   modalities,

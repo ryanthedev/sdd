@@ -94,7 +94,6 @@ describe("buildArgs", () => {
   test("refuses bad values, options that would waste money, and more than 10 pictures", () => {
     for (const aspect of ["21x9", "0:1", "wide", "1:2:3"]) expect(() => args({ params: { aspect } })).toThrow(/aspect/);
     expect(() => args({ params: { resolution: "8K" } })).toThrow(/resolution must be one of/);
-    expect(() => args({ readOnly: true })).toThrow(/readOnly/);
     expect(() => args({ outputSchema: { type: "object" } })).toThrow(/outputSchema/);
     expect(() => args({ isolation: "worktree" })).toThrow(/isolation/);
     expect(() => args({}, "  ")).toThrow(/prompt/);

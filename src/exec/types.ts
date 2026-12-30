@@ -121,13 +121,6 @@ export interface ExecOptions {
   binary?: string;
   model?: string;
   effort?: string;
-  readOnly?: boolean;
-  /**
-   * For `claude` with `readOnly: true`, defaults to `true`, emitting
-   * `--permission-mode default --tools Read,Grep,Glob --allowedTools Read,Grep,Glob --strict-mcp-config --mcp-config '{"mcpServers":{}}'`
-   * so Haiku is not silently swapped to Sonnet by `--permission-mode plan`.
-   */
-  haikuSafeReadOnly?: boolean;
   /** Defaults to `"none"` (raw mode). Pass `"review"` to inject & validate review markers. */
   contract?: ContractMode;
   /**

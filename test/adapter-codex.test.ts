@@ -186,13 +186,12 @@ test("codex.buildArgs accepts all six effort tiers and throws TypeError on inval
   expect(() => codex.buildArgs("p", { effort: 3 })).toThrow(TypeError);
 });
 
-test("codex.buildArgs supports readOnly, serviceTier, and addDir while keeping sandbox barricade", () => {
+test("codex.buildArgs supports serviceTier and addDir while keeping workspace-write sandbox barricade", () => {
   const argv = codex.buildArgs("review", {
     model: "gpt-6.2-astra",
     effort: "xhigh",
     serviceTier: "priority",
     addDir: "/abs/extra",
-    readOnly: true,
   });
   expect(argv).toEqual([
     "codex",
@@ -207,7 +206,7 @@ test("codex.buildArgs supports readOnly, serviceTier, and addDir while keeping s
     "/abs/extra",
     "--json",
     "--sandbox",
-    "read-only",
+    "workspace-write",
     "review",
   ]);
   expect(() => codex.buildArgs("p", { serviceTier: "turbo" })).toThrow(TypeError);
@@ -383,14 +382,13 @@ test("the image kind puts the save path in the prompt and keeps it last in argv"
   expect(argv).toContain("workspace-write");
 });
 
-test("the image kind still honors the model/effort allowlist, and still rejects bad values and readOnly", () => {
+test("the image kind still honors the model/effort allowlist and rejects bad values", () => {
   const argv = codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", model: "gpt-6.2-sol", effort: "xhigh" });
   expect(argv).toContain("-m");
   expect(argv).toContain("gpt-6.2-sol");
   expect(argv).toContain("model_reasoning_effort=xhigh");
   // Same trust boundary as the default kind — one shared allowlist, not a copy.
   expect(() => codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", effort: "bogus" })).toThrow(TypeError);
-  expect(() => codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", readOnly: true })).toThrow(TypeError);
 });
 
 test("the image kind requires an outputPath rather than inventing one", () => {
@@ -546,26 +544,6 @@ test("buildCodexArgv with resumeSessionId uses codex exec resume and -c sandbox_
     "0194f3a1-0000-7000-8000-000000000001",
     "continue work",
   ]);
-
-  const ro = buildCodexArgv("inspect", {
-    readOnly: true,
-    json: true,
-    resumeSessionId: "sess-ro",
-  });
-  expect(ro).toEqual([
-    "codex",
-    "exec",
-    "resume",
-    "--json",
-    "-c",
-    "sandbox_mode=read-only",
-    "sess-ro",
-    "inspect",
-  ]);
-  expect(ro).not.toContain("--sandbox");
-  expect(ro).not.toContain("-s");
-  expect(ro).not.toContain("danger-full-access");
-  expect(ro.at(-1)).toBe("inspect");
 });
 
 test("buildCodexArgv skips empty-string resumeSessionId", () => {
@@ -587,7 +565,6 @@ test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json a
     resumeSessionId: "0194f3a1-1234-7000-8000-abcdef012345",
     model: "o3",
     effort: "medium",
-    readOnly: true,
   });
   expect(argv).toEqual([
     "codex",
@@ -599,7 +576,7 @@ test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json a
     "model_reasoning_effort=medium",
     "--json",
     "-c",
-    "sandbox_mode=read-only",
+    "sandbox_mode=workspace-write",
     "0194f3a1-1234-7000-8000-abcdef012345",
     "follow up",
   ]);

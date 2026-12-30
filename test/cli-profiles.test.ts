@@ -107,7 +107,7 @@ describe("sdd profiles CLI", () => {
     expect(names).toEqual(["default", "fast", "spec", "code", "review", "deep", "vision", "image", "visual", "audio", "video", "transcribe"]);
 
     const review = parsed.profiles.find((p) => p.name === "review")!;
-    expect(review.readOnly).toBe(true);
+    expect("readOnly" in review).toBe(false);
     expect(review.targets.map((t) => t.adapter)).toEqual(["codex", "claude", "agy"]);
     for (const t of review.targets) {
       expect(t.effectiveWeight).toBe(1);
@@ -127,7 +127,6 @@ describe("sdd profiles CLI", () => {
         profiles: {
           custom: {
             description: "Custom weighted panel",
-            readOnly: true,
             targets: [
               { adapter: "agy", model: "gemini-4-neon-high" },
               { adapter: "grok", model: "grok-4", effort: "high" },
@@ -162,7 +161,7 @@ describe("sdd profiles CLI", () => {
     const humanRes = await runCli(["profiles"], ctx.env);
     expect(humanRes.code).toBe(0);
     expect(humanRes.stdout).toContain("routingMode: weighted");
-    expect(humanRes.stdout).toContain("custom [readOnly] — Custom weighted panel");
+    expect(humanRes.stdout).toContain("custom — Custom weighted panel");
     expect(humanRes.stdout).toContain("agy:gemini-4-neon-high  weight=3  share=75%");
     expect(humanRes.stdout).toContain("grok:grok-4 effort=high  weight=1  share=25%");
     expect(humanRes.stdout).toContain("kimi  weight=0  share=0% (disabled)");
@@ -219,7 +218,6 @@ describe("sdd gate and sdd route flags (--profile, --task, --exclude, --panel, -
         billingTier: { agy: "prepaid", grok: "prepaid" },
         profiles: {
           audit: {
-            readOnly: true,
             targets: [
               { adapter: "grok", model: "grok-4", effort: "high" },
               { adapter: "agy", model: "gemini-4-neon-high" },
@@ -235,12 +233,12 @@ describe("sdd gate and sdd route flags (--profile, --task, --exclude, --panel, -
       allow: boolean;
       profile: string;
       recommendedAdapter: string;
-      target: { adapter: string; model?: string; effort?: string; readOnly?: boolean };
+      target: { adapter: string; model?: string; effort?: string };
     };
     expect(customJson.allow).toBe(true);
     expect(customJson.profile).toBe("audit");
     expect(customJson.recommendedAdapter).toBe("grok");
-    expect(customJson.target).toEqual({ adapter: "grok", model: "grok-4", effort: "high", readOnly: true });
+    expect(customJson.target).toEqual({ adapter: "grok", model: "grok-4", effort: "high" });
 
     const unknownJsonRes = await runCli(["route", "--profile", "does-not-exist", "--json"], ctx.env);
     expect(unknownJsonRes.code).toBe(1);
@@ -292,7 +290,6 @@ describe("sdd gate and sdd route flags (--profile, --task, --exclude, --panel, -
         billingTier: { agy: "prepaid", grok: "prepaid", kimi: "prepaid" },
         profiles: {
           reviewers: {
-            readOnly: true,
             targets: [
               { adapter: "grok", model: "grok-4", effort: "high" },
               { adapter: "agy", model: "gemini-4-neon-high" },
@@ -306,28 +303,28 @@ describe("sdd gate and sdd route flags (--profile, --task, --exclude, --panel, -
     const fullPanel = await runCli(["route", "--profile", "reviewers", "--panel"], ctx.env);
     expect(fullPanel.code).toBe(0);
     expect(fullPanel.stdout.trim().split("\n")).toEqual([
-      "grok:grok-4 effort=high readOnly",
-      "agy:gemini-4-neon-high readOnly",
-      "kimi:kimi-k2 readOnly",
+      "grok:grok-4 effort=high",
+      "agy:gemini-4-neon-high",
+      "kimi:kimi-k2",
     ]);
 
     const cappedPanel = await runCli(["route", "--profile", "reviewers", "--panel", "2"], ctx.env);
     expect(cappedPanel.code).toBe(0);
     expect(cappedPanel.stdout.trim().split("\n")).toEqual([
-      "grok:grok-4 effort=high readOnly",
-      "agy:gemini-4-neon-high readOnly",
+      "grok:grok-4 effort=high",
+      "agy:gemini-4-neon-high",
     ]);
 
     const jsonPanel = await runCli(["route", "--profile", "reviewers", "--panel=2", "--json"], ctx.env);
     expect(jsonPanel.code).toBe(0);
     const parsed = JSON.parse(jsonPanel.stdout) as {
       allow: boolean;
-      panel: Array<{ adapter: string; model?: string; effort?: string; readOnly?: boolean }>;
+      panel: Array<{ adapter: string; model?: string; effort?: string }>;
     };
     expect(parsed.allow).toBe(true);
     expect(parsed.panel).toEqual([
-      { adapter: "grok", model: "grok-4", effort: "high", readOnly: true },
-      { adapter: "agy", model: "gemini-4-neon-high", readOnly: true },
+      { adapter: "grok", model: "grok-4", effort: "high" },
+      { adapter: "agy", model: "gemini-4-neon-high" },
     ]);
 
     const gatePanel = await runCli(["gate", "grok", "--profile", "reviewers", "--panel", "2", "--json"], ctx.env);

@@ -8,9 +8,9 @@ You are a thin, skeptical orchestrator. Codex reviews; you check codex. Codex fi
 
 Input you need: the target directory (`cwd`, a git repo), what to review (a diff range, `git diff` of the working tree, or file paths), and the requirements it must satisfy. If any is missing, say so rather than guessing. Optional: `model`, `effort` (`medium` default; `low` for a spot-check, `high`/`xhigh`/`max`/`ultra` for deep correctness review), `serviceTier` (`fast|flex|priority`).
 
-## Read-only enforcement
+## Review discipline & native permissions
 
-Pass `readOnly: true` on `dispatch` so codex runs under `--sandbox read-only` natively, AND still verify the working tree is unchanged afterward as defense-in-depth.
+`readOnly` mode has been removed (`read_only_removed`). SDD lets codex enforce its own native sandbox (`--sandbox workspace-write`), and the `review` profile prepends an advisory review instruction (instruction, not enforcement). Always verify the working tree is unchanged afterward as defense-in-depth.
 
 ## Procedure
 
@@ -18,9 +18,9 @@ Pass `readOnly: true` on `dispatch` so codex runs under `--sandbox read-only` na
 
 2. **Baseline.** In the cwd run `git rev-parse HEAD` (call it baselineHEAD), `git status --porcelain --untracked-files=all`, and a content hash of every dirty or untracked file (`git ls-files -m -o --exclude-standard -z | xargs -0 shasum`, plus `git diff | shasum` and `git diff --cached | shasum`) so edits to files that were already dirty or untracked are caught. The cwd MUST be a git repo (codex refuses non-git dirs).
 
-3. **Dispatch.** `mcp__plugin_sdd_sdd__dispatch` with `adapter:"codex"`, `cwd`, `effort`, and a prompt that:
+3. **Dispatch.** `mcp__plugin_sdd_sdd__dispatch` with `adapter:"codex"`, `profile:"review"`, `cwd`, `effort`, and a prompt that:
    - names exactly what to review (the diff command to run, or the files) and states the requirements;
-   - says "This is a read-only review. Do NOT modify, create, or delete any file. Do not run formatters or fix anything. Report only.";
+   - says "This is a review. Do NOT modify, create, or delete any file. Do not run formatters or fix anything. Report only.";
    - asks for concrete findings, each with file:line, what is wrong, and why it matters, ordered by severity, in a `## Findings` section, ending with a `VERDICT:` line (the adapter's output contract; it appends the instruction too).
    Prompt wording gotcha: OpenAI's filter refuses security-phrased prompts (words like "hostile", "exploit", "crash"). Phrase the review as data-integrity, correctness, and robustness.
 

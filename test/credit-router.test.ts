@@ -417,41 +417,38 @@ describe("credit-policy pacing & routing", () => {
 });
 
 describe("gate tool, dispatch auto/fallback routing, and CLI", () => {
-  test("dispatch(adapter:'auto') and fallback skip disabled/stopped adapters and respect readOnly", async () => {
+  test("dispatch(adapter:'auto') and fallback skip disabled/stopped adapters without readOnly filtering", async () => {
     const dir = freshDir("sdd-dispatch-auto-");
     const adaptersDir = join(dir, "adapters");
     const cfgPath = join(dir, "router.json");
     const { mkdirSync } = await import("node:fs");
     mkdirSync(adaptersDir);
 
-    // Adapter A: supports readOnly, but disabled in router.json
+    // Adapter A: disabled in router.json
     writeFileSync(
       join(adaptersDir, "alpha.ts"),
       `export const name = "alpha";
 export const binary = ${JSON.stringify(process.execPath)};
-export const supportsReadOnly = true;
 export function buildArgs(p) { return [${JSON.stringify(process.execPath)}, "-e", "console.log('OK')"]; }
 export function injectContract(p) { return p; }
 export function parseResult(s) { return { status: "done", summary: s.trim(), artifacts: [], raw: s }; }
 `,
     );
-    // Adapter B: healthy, does NOT support readOnly
+    // Adapter B: healthy
     writeFileSync(
       join(adaptersDir, "beta.ts"),
       `export const name = "beta";
 export const binary = ${JSON.stringify(process.execPath)};
-export const supportsReadOnly = false;
 export function buildArgs(p) { return [${JSON.stringify(process.execPath)}, "-e", "console.log('OK')"]; }
 export function injectContract(p) { return p; }
 export function parseResult(s) { return { status: "done", summary: s.trim(), artifacts: [], raw: s }; }
 `,
     );
-    // Adapter C: healthy AND supports readOnly
+    // Adapter C: healthy
     writeFileSync(
       join(adaptersDir, "gamma.ts"),
       `export const name = "gamma";
 export const binary = ${JSON.stringify(process.execPath)};
-export const supportsReadOnly = true;
 export function buildArgs(p) { return [${JSON.stringify(process.execPath)}, "-e", "console.log('OK')"]; }
 export function injectContract(p) { return p; }
 export function parseResult(s) { return { status: "done", summary: s.trim(), artifacts: [], raw: s }; }
@@ -485,32 +482,29 @@ export function parseResult(s) { return { status: "done", summary: s.trim(), art
       const dRes = await dispatch.handler({
         adapter: "auto",
         task: "review",
-        readOnly: true,
         prompt: "check code",
         cwd: dir,
       });
       expect(dRes.isError).toBeUndefined();
       const dPayload = dRes.structuredContent as Record<string, unknown>;
-      // alpha is disabled, beta lacks readOnly -> picks gamma
-      expect(dPayload.adapter).toBe("gamma");
+      // alpha is disabled -> picks beta
+      expect(dPayload.adapter).toBe("beta");
       expect(dPayload.routedFrom).toBe("auto");
 
-      // Explicit fallback from disabled alpha skips beta (no readOnly) -> picks gamma
+      // Explicit fallback from disabled alpha -> picks beta
       const fRes = await dispatch.handler({
         adapter: "alpha",
         fallback: ["beta", "gamma"],
-        readOnly: true,
         prompt: "check code",
         cwd: dir,
       });
       expect(fRes.isError).toBeUndefined();
-      expect((fRes.structuredContent as Record<string, unknown>).adapter).toBe("gamma");
+      expect((fRes.structuredContent as Record<string, unknown>).adapter).toBe("beta");
 
       // When primary is stopped/disabled and NO fallback qualifies, dispatch returns error instead of running primary
       const blocked = await dispatch.handler({
         adapter: "alpha",
-        fallback: ["beta"],
-        readOnly: true,
+        fallback: ["alpha"],
         prompt: "check code",
         cwd: dir,
       });
@@ -733,7 +727,7 @@ describe("task profiles, weights, exclude, panel, and route history in the gate"
     expect(d.recommendedAdapter).toBe("codex");
     expect(d.profile).toBe("review");
     expect(d.task).toBe("review");
-    expect(d.target).toEqual({ adapter: "codex", model: "gpt-6.3-astra", effort: "high", readOnly: true });
+    expect(d.target).toEqual({ adapter: "codex", model: "gpt-6.3-astra", effort: "high" });
     expect(d.recommendedModel).toBe("gpt-6.3-astra");
     expect(d.recommendedEffort).toBe("high");
     expect((d as unknown as Record<string, unknown>).shift).toBeUndefined();

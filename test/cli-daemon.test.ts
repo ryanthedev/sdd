@@ -538,7 +538,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
         "gpt-6.3-astra",
         "--effort",
         "high",
-        "--read-only",
         "--on-quota",
         "fallback",
         "--handoff",
@@ -564,7 +563,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
       cwd: "/tmp/repo",
       model: "gpt-6.3-astra",
       effort: "high",
-      readOnly: true,
       onQuota: "fallback",
       allowHandoff: true,
     });

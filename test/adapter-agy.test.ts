@@ -19,7 +19,7 @@ import * as agy from "../src/adapters/agy.ts";
 
 test("test_DW_4_1_no_extra_flags_prompt_immediately_after_print", () => {
   const argv = agy.buildArgs("review this diff", {});
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "review this diff"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--output-format", "json", "--print", "review this diff"]);
   expect(argv[argv.length - 1]).toBe("review this diff"); // prompt is the LAST element
   expect(argv[argv.length - 2]).toBe("--print"); // immediately preceded by --print
 });
@@ -29,7 +29,6 @@ test("test_DW_4_1_flags_all_precede_print_prompt_is_last_element", () => {
   expect(argv).toEqual([
     "agy",
     "--sandbox",
-    "--dangerously-skip-permissions",
     "--model",
     "opus",
     "--output-format",
@@ -44,14 +43,10 @@ test("test_DW_4_1_flags_all_precede_print_prompt_is_last_element", () => {
   expect(argv.length - 1).toBe(printIdx + 1);
 });
 
-test("runs headless under --sandbox with auto-approved writes (defense-in-depth)", () => {
-  // Security: --print is non-interactive, so a write/implement job must
-  // auto-approve edits (--dangerously-skip-permissions) or hang; --sandbox
-  // (terminal restrictions) contains that — an injected agent can't spawn a
-  // shell or reach the network. --sandbox is boolean in agy 1.0.16 (no value).
+test("runs headless under --sandbox without permission bypass flags", () => {
   const argv = agy.buildArgs("implement the feature", {});
   expect(argv).toContain("--sandbox");
-  expect(argv).toContain("--dangerously-skip-permissions");
+  expect(argv).not.toContain("--dangerously-skip-permissions");
   // --sandbox must NOT carry a value (it's a boolean flag): the element after it
   // is the next flag, never a sandbox-mode string.
   const sandboxIdx = argv.indexOf("--sandbox");
@@ -62,21 +57,17 @@ test("buildArgs rejects a non-string opts.model rather than silently dropping it
   expect(() => agy.buildArgs("p", { model: 42 as unknown as string })).toThrow(TypeError);
 });
 
-test("agy supports low..max effort, rejects ultra/bogus, supports readOnly and addDir", () => {
+test("agy supports low..max effort, rejects ultra/bogus, and supports addDir", () => {
   for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
     expect(agy.buildArgs("p", { effort })).toContain(effort);
   }
   expect(() => agy.buildArgs("p", { effort: "ultra" })).toThrow(TypeError);
   expect(() => agy.buildArgs("p", { effort: "bogus" })).toThrow(TypeError);
 
-  const ro = agy.buildArgs("review", { readOnly: true, addDir: "/abs/extra", effort: "xhigh" });
-  expect(ro).toEqual([
+  const argv = agy.buildArgs("review", { addDir: "/abs/extra", effort: "xhigh" });
+  expect(argv).toEqual([
     "agy",
     "--sandbox",
-    "--mode",
-    "plan",
-    "--settings",
-    agy.AGY_READ_ONLY_SETTINGS,
     "--effort",
     "xhigh",
     "--add-dir",
@@ -84,9 +75,11 @@ test("agy supports low..max effort, rejects ultra/bogus, supports readOnly and a
     "--output-format",
     "json",
     "--print",
-    agy.AGY_READ_ONLY_NOTICE + "review",
+    "review",
   ]);
-  expect(ro).not.toContain("--dangerously-skip-permissions");
+  expect(argv).not.toContain("--dangerously-skip-permissions");
+  expect(argv).not.toContain("--settings");
+  expect(argv).not.toContain("--mode");
 
   expect(() => agy.buildArgs("p", { addDir: "../escape", cwd: "/tmp/work" })).toThrow(TypeError);
 });
@@ -111,7 +104,7 @@ test("agy.parseModels parses `agy models` stdout in both piped (tab), TTY (padde
   expect(agy.parseModels(123)).toEqual([]);
 });
 
-test("agy image kind honors model/effort and rejects readOnly", () => {
+test("agy image kind honors model/effort", () => {
   const argv = agy.capabilities.image!.buildArgs("draw a cat", {
     outputPath: "/abs/cat.png",
     model: "gemini-4-neon-high",
@@ -121,7 +114,6 @@ test("agy image kind honors model/effort and rejects readOnly", () => {
   expect(argv).toContain("gemini-4-neon-high");
   expect(argv).toContain("--effort");
   expect(argv).toContain("xhigh");
-  expect(() => agy.capabilities.image!.buildArgs("draw", { outputPath: "/abs/cat.png", readOnly: true })).toThrow(TypeError);
 });
 
 // ── DW-4.2: exit-0 silent-misparse backstop — missing marker -> failed. ────
@@ -223,46 +215,38 @@ const waitView = (summary: string): string => summary.replace(/\s+/g, " ").slice
 const JETSKI = (perm: string): string =>
   `jetski: no output produced — a tool required the "${perm}" permission that headless mode cannot prompt for, so it was auto-denied.\n`;
 
-test("test_DW_1_1_readOnly_argv_carries_settings_deny_list_and_notice", () => {
-  const argv = agy.buildArgs("review", { readOnly: true, effort: "xhigh", addDir: "/abs/extra" });
+test("test_DW_1_1_agy_argv_never_emits_settings_or_plan_mode", () => {
+  const argv = agy.buildArgs("review", { effort: "xhigh", addDir: "/abs/extra" });
   expect(argv).toEqual([
-    "agy", "--sandbox", "--mode", "plan", "--settings", agy.AGY_READ_ONLY_SETTINGS,
-    "--effort", "xhigh", "--add-dir", "/abs/extra", "--output-format", "json", "--print", agy.AGY_READ_ONLY_NOTICE + "review",
+    "agy", "--sandbox",
+    "--effort", "xhigh", "--add-dir", "/abs/extra", "--output-format", "json", "--print", "review",
   ]);
-  const parsed = JSON.parse(agy.AGY_READ_ONLY_SETTINGS);
-  expect(parsed).toEqual({
-    permissions: {
-      deny: ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)"],
-    },
-  });
-  expect("allow" in parsed.permissions).toBe(false);
   expect(argv).not.toContain("--dangerously-skip-permissions");
-  // Writable argv carries no settings.
-  expect(agy.buildArgs("p", {})).not.toContain("--settings");
+  expect(argv).not.toContain("--settings");
+  expect(argv).not.toContain("--mode");
 });
 
-test("test_DW_1_2_notice_is_byte_exact_first_and_contract_last", () => {
-  expect(agy.AGY_READ_ONLY_NOTICE).toBe(fixture("agy-read-only-notice.txt"));
-  const last = agy.buildArgs(agy.injectContract("p"), { readOnly: true }).at(-1)!;
-  expect(last.startsWith(agy.AGY_READ_ONLY_NOTICE)).toBe(true);
-  expect(last.endsWith("Do not include this line unless it reflects the true outcome.")).toBe(true);
-});
-
-test("test_DW_1_3_auto_deny_command_log_names_permission_and_workaround", () => {
-  const r = agy.parseResult("", fixture("agy-auto-deny-command.log"), 0);
+test("test_DW_1_3_auto_deny_command_log_names_permission_and_paths_without_bypass_hint", () => {
+  const r = agy.parseResult("", fixture("agy-auto-deny-command.log"), 0, {
+    cwd: "/repo",
+    opts: { addDir: "/extra" },
+    startedAtMs: 0,
+  });
   expect(r.status).toBe("failed");
   const view = waitView(r.summary);
-  expect(view).toContain('"command" permission');
-  expect(view).toContain("If this job ran readOnly");
-  expect(view).toContain("exact files");
+  expect(view).toContain('"command"');
+  expect(view).toContain("cwd=/repo");
+  expect(view).toContain("addDir=/extra");
+  expect(r.summary).not.toContain("--dangerously-skip-permissions");
+  expect(r.summary).not.toContain("paste");
   expect(r.summary).not.toContain("flag-order");
   expect(r.summary.length).toBeLessThanOrEqual(300);
 });
 
 test("test_DW_1_4_auto_deny_write_file", () => {
   const r = agy.parseResult("", fixture("agy-auto-deny-write_file.stderr"), 0);
-  expect(r.summary).toContain('"write_file" permission');
-  expect(r.summary).toContain("file writes are blocked");
+  expect(r.summary).toContain('"write_file"');
+  expect(r.summary).not.toContain("--dangerously-skip-permissions");
 });
 
 test("test_DW_1_5_jetski_sentence_quoted_at_end_of_stdout_is_not_an_auto_deny", () => {
@@ -292,10 +276,10 @@ test("test_DW_1_5_jetski_sentence_quoted_at_end_of_stdout_is_not_an_auto_deny", 
 });
 
 test("last auto-deny line decides: an overlong or non-[a-z_] name there gives unknown, not an earlier permission", () => {
-  expect(agy.parseResult("", JETSKI("command") + JETSKI("a".repeat(21)), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("command") + JETSKI("Read-URL"), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("Read-URL"), 0).summary).toContain('"unknown" permission');
-  expect(agy.parseResult("", JETSKI("Read-URL") + JETSKI("command"), 0).summary).toContain('"command" permission');
+  expect(agy.parseResult("", JETSKI("command") + JETSKI("a".repeat(21)), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("command") + JETSKI("Read-URL"), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("Read-URL"), 0).summary).toContain('"unknown"');
+  expect(agy.parseResult("", JETSKI("Read-URL") + JETSKI("command"), 0).summary).toContain('"command"');
 });
 
 test("excerpt and tails never split a surrogate pair", () => {
@@ -311,27 +295,26 @@ test("excerpt and tails never split a surrogate pair", () => {
 
 test("test_DW_1_5b_other_permission_clause_and_overlong_name_fallback", () => {
   const url = agy.parseResult("", JETSKI("read_url"), 0);
-  expect(url.summary).toContain('"read_url" permission');
-  expect(url.summary).toContain("that tool is blocked there");
+  expect(url.summary).toContain('"read_url"');
   const long = agy.parseResult("", JETSKI("a".repeat(21)), 0);
-  expect(long.summary).toContain('"unknown" permission');
+  expect(long.summary).toContain('"unknown"');
   const longest = agy.parseResult("", JETSKI("a".repeat(20)), 0);
   for (const r of [url, long, longest]) expect(r.summary.length).toBeLessThanOrEqual(300);
   // Bare "auto-denied" with no recognizable permission also falls back to unknown.
-  expect(agy.parseResult("", "tool was auto-denied", 0).summary).toContain('"unknown" permission');
+  expect(agy.parseResult("", "tool was auto-denied", 0).summary).toContain('"unknown"');
 });
 
 test("test_DW_1_6_last_auto_deny_line_wins", () => {
   const r = agy.parseResult("", JETSKI("command") + JETSKI("write_file"), 0);
-  expect(r.summary).toContain('"write_file" permission');
-  expect(r.summary).not.toContain('"command" permission');
+  expect(r.summary).toContain('"write_file"');
+  expect(r.summary).not.toContain('"command"');
 });
 
 test("test_DW_1_7_narration_only_no_marker_is_generic_failure_with_stdout_tail", () => {
   const r = agy.parseResult("I will now look at the files and think about it.", "", 0);
   expect(r.status).toBe("failed");
   expect(r.summary).toContain("missing AGY_RESULT marker (exit 0)");
-  expect(r.summary).toContain("If this job ran readOnly");
+  expect(r.summary).not.toContain("paste");
   expect(r.summary).toContain("stdout: I will now look at the files and think about it.");
   expect(r.summary).not.toContain("flag-order");
 });
@@ -381,21 +364,9 @@ test("reported FAILED: a single huge unbroken token still fits the 300-char cap"
   expect(r.summary.length).toBeLessThanOrEqual(300);
 });
 
-test("test_DW_1_11_echoed_notice_without_marker_line_is_failed", () => {
-  const r = agy.parseResult(agy.AGY_READ_ONLY_NOTICE + "Okay, understood.", "", 0);
-  expect(r.status).toBe("failed");
-  expect(r.summary).toContain("missing AGY_RESULT marker");
-});
-
 test("test_DW_1_12_real_final_marker_beats_jetski_line", () => {
   const r = agy.parseResult("All good.\nAGY_RESULT: DONE\n", JETSKI("command"), 0);
   expect(r.status).toBe("done");
-});
-
-test("test_DW_1_13_readOnlyNote_is_exposed_by_discovery", () => {
-  const found = discoverAdapters(join(import.meta.dir, "..", "src", "adapters")).find((a) => a.name === "agy");
-  expect(found!.readOnlyNote).toBe(agy.readOnlyNote);
-  expect(agy.readOnlyNote).toContain("exact path");
 });
 
 test("test_DW_1_14_comment_block_has_no_stale_claims", () => {
@@ -403,11 +374,11 @@ test("test_DW_1_14_comment_block_has_no_stale_claims", () => {
   expect(src).not.toContain("structurally non-writing");
   expect(src).not.toContain("exits 0 cleanly");
   expect(src).not.toContain("flag-order misparse");
-  expect(src).toContain("agy 1.5.14, 2026-11-22");
 });
 
-test("auto-deny summary says shell commands are blocked for the command permission", () => {
-  expect(agy.parseResult("", JETSKI("command"), 0).summary).toContain("shell commands are blocked there");
+test("auto-deny summary names the denied permission for command and read_file", () => {
+  expect(agy.parseResult("", JETSKI("command"), 0).summary).toContain('"command"');
+  expect(agy.parseResult("", JETSKI("read_file"), 0).summary).toContain('"read_file"');
 });
 
 test("narration stdout without permission wording keeps its tail; a quoting tail is replaced by a placeholder", () => {
@@ -480,26 +451,23 @@ test("buildArgs deduplicates media parent dirs against opts.addDir (exact, trail
 
 test("buildArgs leaves argv and prompt unchanged when media arrays are empty", () => {
   const argv = agy.buildArgs("plain prompt", { images: [], audio: [], video: [] });
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "plain prompt"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--output-format", "json", "--print", "plain prompt"]);
 });
 
-test("buildArgs supports media inputs together with readOnly: true", () => {
+test("buildArgs supports media inputs with addDir and sandbox", () => {
   const argv = agy.buildArgs("describe the screenshot and clip", {
-    readOnly: true,
     addDir: "/abs/extra",
     images: ["/abs/extra/screen.png"],
     video: ["/abs/vids/demo.mp4"],
   });
 
-  expect(argv).toContain("--mode");
-  expect(argv).toContain("plan");
-  expect(argv).toContain(agy.AGY_READ_ONLY_SETTINGS);
+  expect(argv).toContain("--sandbox");
   expect(argv).not.toContain("--dangerously-skip-permissions");
   expect(addDirsIn(argv)).toEqual(["/abs/extra", "/abs/vids"]);
   expect(argv[argv.length - 2]).toBe("--print");
 
   const finalPrompt = argv[argv.length - 1]!;
-  expect(finalPrompt.startsWith(agy.AGY_READ_ONLY_NOTICE + "describe the screenshot and clip")).toBe(true);
+  expect(finalPrompt.startsWith("describe the screenshot and clip")).toBe(true);
   expect(finalPrompt).toContain("read_file");
   expect(finalPrompt).toContain("/abs/extra/screen.png");
   expect(finalPrompt).toContain("/abs/vids/demo.mp4");
@@ -568,7 +536,7 @@ test("supportsSessions is exported true and threaded by discovery", () => {
 });
 
 test("stateless argv requests --output-format json without --conversation", () => {
-  const expected = ["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "p"];
+  const expected = ["agy", "--sandbox", "--output-format", "json", "--print", "p"];
   expect(agy.buildArgs("p", {})).toEqual(expected);
   expect(agy.buildArgs("p", { stateful: false })).toEqual(expected);
   expect(agy.buildArgs("p", { forkSession: false })).toEqual(expected);
@@ -579,7 +547,6 @@ test("stateful: true emits --output-format json; --print and the prompt stay las
   expect(argv).toEqual([
     "agy",
     "--sandbox",
-    "--dangerously-skip-permissions",
     "--model",
     "m",
     "--output-format",
@@ -595,7 +562,6 @@ test("resumeSessionId emits --output-format json and --conversation <id> before 
     expect(argv).toEqual([
       "agy",
       "--sandbox",
-      "--dangerously-skip-permissions",
       "--output-format",
       "json",
       "--conversation",
@@ -604,15 +570,6 @@ test("resumeSessionId emits --output-format json and --conversation <id> before 
       "p",
     ]);
   }
-});
-
-test("session flags compose with readOnly: notice-prefixed prompt is still the last element", () => {
-  const argv = agy.buildArgs("p", { readOnly: true, resumeSessionId: "c1" });
-  expect(argv.slice(-2)).toEqual(["--print", agy.AGY_READ_ONLY_NOTICE + "p"]);
-  expect(argv).toContain("--settings");
-  const i = argv.indexOf("--conversation");
-  expect(argv[i + 1]).toBe("c1");
-  expect(i).toBeLessThan(argv.indexOf("--print"));
 });
 
 test("an invalid resumeSessionId is refused, never dropped", () => {

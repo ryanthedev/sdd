@@ -22,7 +22,6 @@ import * as agy from "../src/adapters/agy.ts";
 import * as claude from "../src/adapters/claude.ts";
 import * as codex from "../src/adapters/codex.ts";
 import {
-  CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS,
   EXEC_VERSION,
   STDIN_AUTO_THRESHOLD_BYTES,
   WORKER_ENV_ALLOWLIST,
@@ -91,23 +90,18 @@ describe("sdd/exec module boundaries & export", () => {
   });
 });
 
-describe("argv builder: raw mode, Haiku-safe read-only, streaming & stdin auto-threshold", () => {
-  test("claude Haiku-safe read-only emits default permission mode + tool allowlist + empty strict MCP config", () => {
+describe("argv builder: raw mode, native permissions, streaming & stdin auto-threshold", () => {
+  test("claude argv emits streaming + model without bypass flags and rejects obsolete readOnly/haikuSafeReadOnly", () => {
     const dir = makeTempDir();
     const built = buildExecArgv({
       harness: "claude",
       prompt: "inspect src/index.ts",
       cwd: dir,
       model: "haiku",
-      readOnly: true,
     });
-    expect(built.argv).toContain("--permission-mode");
-    expect(built.argv).toContain("default");
+    expect(built.argv).not.toContain("--permission-mode");
     expect(built.argv).not.toContain("plan");
     expect(built.argv).not.toContain("--dangerously-skip-permissions");
-    for (const flag of CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS) {
-      expect(built.argv).toContain(flag);
-    }
     expect(built.argv).toContain("--output-format");
     expect(built.argv).toContain("stream-json");
     expect(built.argv).toContain("--verbose");
@@ -116,6 +110,16 @@ describe("argv builder: raw mode, Haiku-safe read-only, streaming & stdin auto-t
     expect(built.argv).toContain("haiku");
     expect(built.finalPrompt).toBe("inspect src/index.ts");
     expect(built.finalPrompt).not.toContain("VERDICT:");
+
+    expect(() =>
+      buildExecArgv({ harness: "claude", prompt: "p", cwd: dir, ...({ readOnly: true } as Record<string, unknown>) }),
+    ).toThrow(TypeError);
+    expect(() =>
+      buildExecArgv({ harness: "claude", prompt: "p", cwd: dir, ...({ readOnly: false } as Record<string, unknown>) }),
+    ).toThrow(TypeError);
+    expect(() =>
+      buildExecArgv({ harness: "claude", prompt: "p", cwd: dir, ...({ haikuSafeReadOnly: true } as Record<string, unknown>) }),
+    ).toThrow(TypeError);
   });
 
   test("raw mode (contract: none) leaves prompt verbatim while contract: review injects markers", () => {

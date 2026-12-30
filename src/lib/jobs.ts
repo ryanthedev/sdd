@@ -41,6 +41,7 @@ import { newJobId } from "./ids.ts";
 import { appendJobHistory, loadJobHistory } from "./job-history.ts";
 import type { LedgerInput } from "./ledger.ts";
 import { log } from "./log.ts";
+import { ReadOnlyRemovedError } from "./read-only-removed.ts";
 import { reapOrphanedPids, registerActivePid, unregisterActivePid } from "./pid-registry.ts";
 import { captureAndRemoveWorktree, createManagedWorktree, removeWorktreeBestEffort, type ManagedWorktree } from "./worktree.ts";
 
@@ -477,6 +478,9 @@ export class JobStore {
    * call, not the store's.
    */
   dispatch(adapter: WorkUnit, prompt: string, opts: DispatchOpts = {}): string {
+    if (Object.hasOwn(opts, "readOnly")) {
+      throw new ReadOnlyRemovedError();
+    }
     if (this.#shuttingDown) {
       throw new Error("dispatch: JobStore is shutting down");
     }

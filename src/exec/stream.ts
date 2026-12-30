@@ -7,6 +7,7 @@
  * distinguish `tool_progress` heartbeats from stalls), and accumulates the
  * final assistant text, session ID, and usage.
  */
+import { detectClaudeEnvelopeDenial } from "../lib/denial.ts";
 import type { HarnessName, StreamEvent, TokenUsage, UsageBaseline } from "./types.ts";
 import { parseHarnessUsage } from "./usage.ts";
 
@@ -16,6 +17,8 @@ export interface StreamDecoderState {
   finalText: string;
   turnEnded: boolean;
   turnIsError: boolean;
+  permissionDenial?: string;
+  lastError?: string;
   eventsCount: number;
   activeTools: ReadonlySet<string>;
   usage: TokenUsage | null;
@@ -53,6 +56,8 @@ export function createStreamDecoder(
   let model: string | undefined = opts?.model;
   let turnEnded = false;
   let turnIsError = false;
+  let permissionDenial: string | undefined;
+  let lastError: string | undefined;
   let eventsCount = 0;
   let latestUsage: TokenUsage | null = null;
   let syntheticToolCounter = 0;
@@ -217,6 +222,8 @@ export function createStreamDecoder(
     if (type === "result" || (type === null && "session_id" in rec && "result" in rec)) {
       const u = parseHarnessUsage("claude", rawLine, { model, baseline: opts?.baseline });
       if (u) emit({ type: "usage", usage: u, raw: rec });
+      const denied = detectClaudeEnvelopeDenial(rec);
+      if (denied !== undefined) permissionDenial = denied;
       emit({
         type: "turn_end",
         sessionId: str(rec.session_id),
@@ -230,9 +237,11 @@ export function createStreamDecoder(
 
     if (type === "error") {
       const errObj = asRecord(rec.error);
+      const msg = str(errObj?.message) ?? str(rec.message) ?? rawLine;
+      lastError = msg;
       emit({
         type: "error",
-        message: str(errObj?.message) ?? str(rec.message) ?? rawLine,
+        message: msg,
         code: str(errObj?.type) ?? str(rec.code),
         raw: rec,
       });
@@ -319,6 +328,7 @@ export function createStreamDecoder(
     if (type === "turn.failed" || type === "error") {
       const errObj = asRecord(rec.error);
       const msg = str(errObj?.message) ?? str(rec.message) ?? "codex error";
+      lastError = msg;
       emit({ type: "error", message: msg, raw: rec });
       if (type === "turn.failed") {
         emit({ type: "turn_end", sessionId, isError: true, raw: rec });
@@ -408,9 +418,11 @@ export function createStreamDecoder(
     }
 
     if (type === "error") {
+      const msg = str(rec.message) ?? str(rec.error) ?? rawLine;
+      lastError = msg;
       emit({
         type: "error",
-        message: str(rec.message) ?? str(rec.error) ?? rawLine,
+        message: msg,
         code: str(rec.code) ?? str(rec.status),
         raw: rec,
       });
@@ -493,6 +505,8 @@ export function createStreamDecoder(
     finalText: explicitResultText ?? (textParts.length > 0 ? textParts.join("") : rawLines.join("\n")),
     turnEnded,
     turnIsError,
+    ...(permissionDenial !== undefined ? { permissionDenial } : {}),
+    ...(lastError !== undefined ? { lastError } : {}),
     eventsCount,
     activeTools,
     usage: latestUsage,

@@ -55,7 +55,7 @@ Three moves drive the async loop, and the first one never blocks:
 2. Poll with `status`, or block with `wait` (default 30 s poll; pass `mode: "any"` to wake on the first finished job instead of waiting on a straggler; long waits emit MCP `notifications/progress` heartbeats).
 3. Collect `{status, summary, artifacts, raw}` plus structured `errorCode` via `result`.
 
-Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposable git worktree, runs the adapter there, captures committed, uncommitted, untracked, and binary changes (`git diff --binary`) into a `.patch` artifact, and cleans up. If patch capture fails, the worktree stays on disk so work isn't lost. Without `isolation: "worktree"`, writable dispatches in the same `cwd` run in parallel with no server-side lock. Pass `readOnly: true` for reviews (enforced natively on `claude`, `codex`, `agy`, `grok`, and `mistral`; agy readOnly reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff), and serialize overlapping writers yourself.
+Writable dispatches can pass `isolation: "worktree"` so `sdd` creates a disposable git worktree, runs the adapter there, captures committed, uncommitted, untracked, and binary changes (`git diff --binary`) into a `.patch` artifact, and cleans up. If patch capture fails, the worktree stays on disk so work isn't lost. Without `isolation: "worktree"`, dispatches in the same `cwd` run in parallel with no server-side lock. Each harness enforces its own configured permissions and native sandbox (`codex` keeps `--sandbox workspace-write`; `agy` keeps `--sandbox`; SDD emits no permission-bypass flags). The former `readOnly` mode has been removed: any request or stored config carrying `readOnly` (or CLI `--read-only`) is rejected with `read_only_removed`. For reviews, use `profile: "review"` or `ensemble` (which prepend an advisory review instruction — an instruction, not enforcement) and serialize overlapping writers yourself. When a harness denies a tool or permission and the job fails, the first 300 characters of `summary` name the denied permission/tool (including `read_file`) and the paths SDD made available (`cwd`, `addDir`, media dirs) without repeating bypass-flag hints.
 
 ### Named accounts
 
@@ -83,7 +83,7 @@ sdd account remove <adapter> <name> [--purge] [--json]
 | Tool | What it does |
 |---|---|
 | `accounts` | List metadata with `action: "list"` and optional `adapter`, or switch defaults with `action: "use"`, `adapter` and `account`. Each entry is allowlisted to `kind`, `planTier`, `capacity`, `priority`, `explicitOnly`, `reservePct`: never labels, emails, paths or credentials |
-| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `readOnly`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok reads media on `image` and `video`, not on `default`): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path) |
+| `dispatch` | Start a background job (`adapter` or `"auto"`, `profile`, `exclude`, `kind`, `model`, `effort`, `isolation: "worktree"`, `fallback`, `task`, `outputSchema`, `timeoutMs`, `images`/`audio`/`video` media paths — checked against the resolved KIND's capability `modalities` (e.g. agy `default` reads attachments, `image`/`vision` do not; codex attaches `images` on both kinds; grok reads media on `image` and `video`, not on `default`): routing skips incompatible candidates, an explicit adapter/kind is refused with `unsupported_modality`, whose `supporting` list names `adapter` (its default kind) or `adapter#kind`. whisper/shazam take one `audio` file, ffmpeg-frames one `video` file, in place of the prompt-as-path). Obsolete `readOnly` requests fail with `read_only_removed`. |
 | `ensemble` | Fan one review prompt across named `adapters` or a healthy `profile` panel (`exclude` drops targets) in parallel, wait with progress heartbeats, and return side-by-side verdicts |
 | `gate` | Evaluate credit-pool health across Claude, Codex, AGY, and metered pools; return allow/STOP, shift recommendations, the chosen profile `target`, and an optional `panel` (`profile`, `exclude`, `panel: 1..10`; Floor-compatible JSON). Read-only: never commits a route selection |
 | `status` | Non-blocking state check (`running`, `done`, `failed`, `cancelled`) plus elapsed time |
@@ -96,7 +96,7 @@ sdd account remove <adapter> <name> [--purge] [--json]
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
 | `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend for harness adapters. Decision-provider budgets are not listed here; read them from a `decide` dry run's `budget` |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
-| `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `readOnly`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`) |
+| `session` | Multi-turn harness session (`action: turn \| status \| fork \| close`, `sessionId` — generated on the first turn if omitted, `prompt`, `adapter`, `profile`, `cwd`, `model`, `effort`, `onQuota`, `allowHandoff`, `timeoutMs`). Daemon running: durable Session object (single-flight per session, `onQuota: "wait"` parks durably, cross-harness handoff). Daemon stopped: `turn` runs in-process (`mode: "standalone"`, resumes via `resumeSessionId`, refuses `onQuota: "wait"`); `status`/`fork`/`close` return `daemon_unavailable` (run `sdd daemon start`). Obsolete `readOnly` requests or stored sessions with a saved `readOnly` target fail with `read_only_removed`. |
 | `decide` | Answer typed questions (`boolean` / `choice` / `score`) about a batch of items with calibrated probabilities from a metered decision provider, **in-process** (no child process, no job id). Inline `questions` + `items` OR `requestPath` (inside the cwd); optional `provider` (`auto` \| `gemini` \| `openai`), `model`, `dryRun` (estimate only, zero calls), `outputPath` (results JSON inside the cwd → `artifactPath`), `imageResolution` (`low` \| `medium` \| `high` \| `ultra_high`), `maxConcurrency` (1-32), `allowFallback` (move unanswered items off a quota wall), `timeoutMs` (whole-batch deadline). Spend is gated fail-closed by `budget.json` and recorded in the ledger. Returns `{provider, model, calibration, dryRun, results, usage, artifactPath?}`; a dry run also returns `estimate` and `budget`. See [Decision providers](#decision-providers-decide) |
 | `workflow` | Retired. Start, status and signal all return `unsupported`. |
 
@@ -114,7 +114,7 @@ Only positive evidence counts as "no Fable limit". The parser asserts it (`confi
 
 ### Task profiles and weighted routing
 
-A **task profile** is a named, ordered list of routing **targets**. Each target is an adapter plus optional defaults: `model`, `effort`, `kind`, `readOnly`, `serviceTier`, and a routing `weight`. A profile can also set profile-wide `readOnly` and `kind` defaults; a target's own value wins. Profiles live in `src/lib/task-profiles.ts` (pure, no I/O) and are merged with `~/.config/sdd/router.json` at call time.
+A **task profile** is a named, ordered list of routing **targets**. Each target is an adapter plus optional defaults: `model`, `effort`, `kind`, `serviceTier`, and a routing `weight`. A profile can also set a profile-wide `kind` default; a target's own value wins. Profiles live in `src/lib/task-profiles.ts` (pure, no I/O) and are merged with `~/.config/sdd/router.json` at call time. Any profile or target in `router.json` that still sets the removed `readOnly` field is refused when selected (`read_only_removed`, naming the config path); other profiles continue to work.
 
 Built-in profiles (model IDs verified 2026-12-19):
 
@@ -124,13 +124,13 @@ Built-in profiles (model IDs verified 2026-12-19):
 | `fast` | Cheap, quick spot-checks and small edits | `claude:haiku` `low`, `codex:gpt-6-luna` `low`, `agy:gemini-helium-low` |
 | `spec` | Specs, plans and design write-ups | `claude:opus` `high`, `codex:gpt-6.3-astra` `high`, `agy:gemini-4-neon-high` |
 | `code` | Implementation work that edits the tree | `claude:sonnet` `high`, `codex:gpt-6.3-astra` `high`, `agy:gemini-4-neon-high` |
-| `review` | Read-only review and second opinions (profile `readOnly: true`) | `codex:gpt-6.3-astra` `high`, `claude:opus` `high`, `agy:gemini-4-neon-high` |
+| `review` | Review and second opinions (prepends advisory review instruction; not enforcement) | `codex:gpt-6.3-astra` `high`, `claude:opus` `high`, `agy:gemini-4-neon-high` |
 | `deep` | Deep analysis, subtle correctness, security-sensitive reasoning | `codex:gpt-6.3-astra` `xhigh`, `claude:opus` `xhigh`, `agy:gemini-4-neon-xhigh` |
 | `vision` | Fuse a transcript and keyframes into one understanding JSON (`kind: "vision"`) | `agy:gemini-4-carbon-high` |
 | `image` | Generate an image (`kind: "image"`, adapter-default image models) | `codex`, `agy` |
-| `visual` | Read-only understanding of attached images (`images`, profile `readOnly: true`) | `claude:sonnet` `medium`, `codex:gpt-6.3-astra` `medium`, `agy:gemini-4-neon-medium` |
-| `audio` | Read-only understanding of attached audio (`audio`, profile `readOnly: true`) | `agy:gemini-4-carbon-high` |
-| `video` | Read-only understanding of attached video (`video`, profile `readOnly: true`) | `agy:gemini-4-carbon-high` |
+| `visual` | Understanding of attached images (`images`; prepends advisory review instruction) | `claude:sonnet` `medium`, `codex:gpt-6.3-astra` `medium`, `agy:gemini-4-neon-medium` |
+| `audio` | Understanding of attached audio (`audio`; prepends advisory review instruction) | `agy:gemini-4-carbon-high` |
+| `video` | Understanding of attached video (`video`; prepends advisory review instruction) | `agy:gemini-4-carbon-high` |
 | `transcribe` | Local speech-to-text transcription of an audio file | `whisper` |
 
 **agy effort rule.** An agy model ID ending in `-low`, `-medium`, `-high`, or `-xhigh` already pins its reasoning tier, so an agy target never carries `effort` (router.json entries that set one get a warning and the effort is dropped). An explicit caller `effort` against such a model is refused with an error, never silently dropped; pick the model with the tier you want instead.
@@ -155,11 +155,11 @@ Health still comes first. The gate ranks healthy candidates by billing tier (pre
 
 #### Using profiles on `dispatch` and `ensemble`
 
-- **`dispatch(adapter: "auto", profile: "fast", prompt)`** routes to the best healthy target of the profile, and that target supplies `model`, `effort`, `kind`, `readOnly`, and `serviceTier`. Explicit caller args always win over target defaults, and target defaults win over profile defaults.
+- **`dispatch(adapter: "auto", profile: "fast", prompt)`** routes to the best healthy target of the profile, and that target supplies `model`, `effort`, `kind`, and `serviceTier`. Explicit caller args always win over target defaults, and target defaults win over profile defaults.
 - **`dispatch(adapter: "codex", profile: "deep", prompt)`** keeps the named adapter and fills unset options from that adapter's target in the profile (`gpt-6.3-astra`, `xhigh`).
 - **Unknown profiles are refused** (`unknown_profile`), never guessed. `task` (`default|review|code|spec`) remains a backward-compatible alias; `profile` wins when both are set.
-- **Fallbacks never inherit the primary's spec.** When `fallback` moves a job to another adapter, it uses that adapter's own target. The primary's `model` and `serviceTier` never cross harnesses; `kind` and `readOnly` carry over, and a caller `effort` carries over only when the fallback accepts it.
-- **`ensemble(profile: "review", prompt)`** builds the reviewer panel from every distinct healthy target of the profile, using cached limits only. Each reviewer gets its target's `model`, `effort`, and `serviceTier`, and `readOnly` defaults to `true`. Passing `adapters` with a profile restricts the panel to those adapters; `exclude` drops targets. Without a profile, `ensemble` still needs two or more `adapters`.
+- **Fallbacks never inherit the primary's spec.** When `fallback` moves a job to another adapter, it uses that adapter's own target. The primary's `model` and `serviceTier` never cross harnesses; `kind` carries over, and a caller `effort` carries over only when the fallback accepts it.
+- **`ensemble(profile: "review", prompt)`** builds the reviewer panel from every distinct healthy target of the profile, using cached limits only. Each reviewer gets its target's `model`, `effort`, and `serviceTier`, and receives the advisory review instruction (instruction, not enforcement). Passing `adapters` with a profile restricts the panel to those adapters; `exclude` drops targets. Without a profile, `ensemble` still needs two or more `adapters`.
 
 #### `~/.config/sdd/router.json` schema
 
@@ -189,7 +189,6 @@ The file is strict JSON; the comments below are annotations only. Every key is o
     },
     "audit": {                                 // a new profile needs at least one valid target
       "description": "Security audit",
-      "readOnly": true,
       "targets": [{ "adapter": "codex", "model": "gpt-6.3-astra", "effort": "xhigh" }]
     }
   },
@@ -197,7 +196,7 @@ The file is strict JSON; the comments below are annotations only. Every key is o
 }
 ```
 
-Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, which beats the built-in. A `profiles` entry without a usable `targets` list overrides only `description`, `readOnly`, and `kind` of an existing profile. Legacy `routeOrder` keeps each named adapter's built-in target defaults, adds bare targets for adapters the profile lacks, and never touches `fast`, `deep`, `vision`, or `image`. A config with only `routeOrder` routes exactly as before profiles existed.
+Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, which beats the built-in. A `profiles` entry without a usable `targets` list overrides only `description` and `kind` of an existing profile. Legacy `routeOrder` keeps each named adapter's built-in target defaults, adds bare targets for adapters the profile lacks, and never touches `fast`, `deep`, `vision`, or `image`. A config with only `routeOrder` routes exactly as before profiles existed.
 
 ## The 12 adapters
 
@@ -205,10 +204,10 @@ One adapter maps to one underlying CLI. Tools that do more than one job expose e
 
 | Group | Adapter | What it runs |
 |---|---|---|
-| Agent harnesses | `claude` | Review or implementation via `claude -p --no-session-persistence`. Supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation or full IDs), `effort` (`low..max`), `readOnly`, and `addDir` |
-| | `codex` | Review or implementation (`gpt-6.3-astra` default) with per-call `model`, `effort` (`low..persistent`), `serviceTier`, `readOnly`, and `addDir` |
-| | `agy` | Review / implement. Supports `model` (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`), `effort` (`low..max`), `readOnly` (reads files by exact path only (agy reports no listing or search tool); no shell, writes, MCP or URL fetches; plan files may still land under `~/.gemini/antigravity-cli/brain/`, unverified under the deny list), and `addDir` |
-| | `grok`, `kimi`, `qwen`, `mistral` | Second opinions from xAI (`grok-4.7`/`4.6`), Moonshot, Alibaba, and Mistral (`readOnly` on `grok`/`mistral`; `model` on `grok`/`kimi`) |
+| Agent harnesses | `claude` | Review or implementation via `claude -p --no-session-persistence` (native Claude permissions, no bypass flags). Supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation or full IDs), `effort` (`low..max`), and `addDir` |
+| | `codex` | Review or implementation (`gpt-6.3-astra` default) under `--sandbox workspace-write` (or `-c sandbox_mode=workspace-write` on resume) with per-call `model`, `effort` (`low..persistent`), `serviceTier`, and `addDir` |
+| | `agy` | Review / implement under `--sandbox` (native agy permissions, no bypass flags). Supports `model` (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`), `effort` (`low..max`), and `addDir` |
+| | `grok`, `kimi`, `qwen`, `mistral` | Second opinions from xAI (`grok-4.7`/`4.6`), Moonshot, Alibaba, and Mistral (native harness permissions, no bypass flags; `kimi -p` applies its own automatic approval; `model` on `grok`/`kimi`) |
 | Image and vision | `agy` / `codex` (`kind: "image"`) | Text-to-PNG generation written to a verified `outputPath` (PNG magic-byte checked) |
 | | `image-api` | Make or edit one PNG by API key through Vercel AI Gateway (`nano-banana-3`, `seedream-5.5`, `gpt-image-2.6`). Metered; see [Pictures by API key](#pictures-by-api-key-image-api) |
 | | `grok` (`kind: "image"`, `kind: "video"`) | Make or edit one picture or one MP4 clip through xAI's media API, not the grok CLI. Metered; see [Pictures and clips from xAI](#pictures-and-clips-from-xai-grok) |
@@ -283,7 +282,7 @@ dispatch({ "adapter": "image-api", "model": "seedream-5.5", "prompt": "Extend th
 | `seedream-5.5` | `bytedance/seedream-5.5` | `size` (default `2048x864`): 921600 to 8294400 pixels, ratio 1:16 to 16:1 |
 | `gpt-image-2.6` | `openai/gpt-image-2.6-sunburst` | `size` (default `2048x864`): edges multiples of 16, longest edge at most 3840, ratio at most 3:1, 655360 to 8294400 pixels; `quality` `low`\|`medium`\|`high` (default `high`) |
 
-The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is required and ends in `.png`. `images[]` takes up to 10 pictures, at most 30 MB each and 60 MB together. The prompt reaches the image model unchanged, so `outputSchema` is refused. `readOnly` and `isolation` are refused too.
+The gateway decides which `aspect` values nano-banana-3 accepts. `outputPath` is required and ends in `.png`. `images[]` takes up to 10 pictures, at most 30 MB each and 60 MB together. The prompt reaches the image model unchanged, so `outputSchema` and `isolation` are refused.
 
 **Estimated prices.** These come from calls measured on 2026-12-24 and are rounded up. They are estimates for the budget check, not a price list. Preview one with `dryRun: true`.
 
@@ -367,7 +366,7 @@ The block covers the whole adapter, so once it exists **text jobs on grok count 
 
 **What a job does**
 
-- It sends exactly one paid request and never repeats it. The prompt goes unchanged, so `outputSchema` is refused, and `readOnly` and `isolation` are refused too.
+- It sends exactly one paid request and never repeats it. The prompt goes unchanged, so `outputSchema` and `isolation` are refused.
 - For a clip it then asks xAI for the state every few seconds and downloads the file when it is ready. Both are free and are retried. The whole job has about 15 minutes; `timeoutMs` can make that shorter.
 - As soon as xAI accepts a clip, its request id is in the result, also when the job is cancelled or times out. Fetch a paid clip later with `GET https://api.x.ai/v1/videos/<request id>` and the same key; the reply holds a temporary link.
 - `done` means a real file of the promised type is at `outputPath`. The summary gives the model, what was asked for, the cost, the seconds the job took and the path; for a clip also its length and request id.
@@ -528,13 +527,13 @@ With the daemon running, `session` is backed by SQLite (`mode: "durable"`). A fa
 The CLI always needs the daemon (it exits with `sdd daemon is offline ... run 'sdd daemon start'` otherwise):
 
 ```bash
-bun run sdd session turn review-42 "Review src/lib/jobs.ts for races" --profile review --read-only --on-quota wait
+bun run sdd session turn review-42 "Review src/lib/jobs.ts for races" --profile review --on-quota wait
 bun run sdd session turn review-42 "Now propose a fix for the top finding"
 bun run sdd session status review-42 --json
 bun run sdd session close review-42
 ```
 
-`session turn` flags: `--adapter auto|claude|codex|agy`, `--profile`, `--cwd`, `--model`, `--effort`, `--read-only`, `--on-quota fail|wait|fallback`, `--handoff`, `--json`. `fork` is MCP-only.
+`session turn` flags: `--adapter auto|claude|codex|agy`, `--profile`, `--cwd`, `--model`, `--effort`, `--on-quota fail|wait|fallback`, `--handoff`, `--json`. Passing obsolete `--read-only` exits `2` (`read_only_removed`). `fork` is MCP-only.
 
 ### Retired commands
 

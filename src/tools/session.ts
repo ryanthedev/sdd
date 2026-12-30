@@ -17,8 +17,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createRuntimeExecutor, type DaemonExecutor } from "../daemon/executor.ts";
-import { createSessionHandlers } from "../daemon/session.ts";
+import { createSessionHandlers, SessionError } from "../daemon/session.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "../daemon/types.ts";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { defaultDaemonAccess, offlineReason, probeDaemon, type DaemonSessionPort } from "./daemon-access.ts";
 import type { Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule, type ToolResult } from "./shared.ts";
@@ -55,7 +56,6 @@ export const inputShape = {
     .enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
     .optional()
     .describe("Adapter-specific reasoning-effort level; unsupported values are rejected loudly."),
-  readOnly: z.boolean().optional().describe("Run in native read-only / plan mode; adapters that cannot enforce it reject the turn."),
   onQuota: z
     .enum(["fail", "wait", "fallback"])
     .optional()
@@ -90,7 +90,6 @@ function turnRequest(args: Input, prompt: string, callerDepth?: number): Session
     ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
     ...(args.model !== undefined ? { model: args.model } : {}),
     ...(args.effort !== undefined ? { effort: args.effort } : {}),
-    ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
     ...(args.onQuota !== undefined ? { onQuota: args.onQuota } : {}),
     ...(args.allowHandoff !== undefined ? { allowHandoff: args.allowHandoff } : {}),
     ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
@@ -213,6 +212,9 @@ export function createSessionTool(rt: Runtime, opts: SessionToolOptions = {}): T
     description,
     inputShape,
     handler: async (args: Input) => {
+      if (containsReadOnlyKey(args)) {
+        return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+      }
       if (args.action !== "turn" && args.sessionId === undefined) {
         return err(`session ${args.action} requires a sessionId`, { code: "invalid_input" });
       }
@@ -224,6 +226,9 @@ export function createSessionTool(rt: Runtime, opts: SessionToolOptions = {}): T
         if (probe.healthy) return await durable(probe.client.session(sessionId), sessionId, args);
         return await offline(sessionId, args, offlineReason(probe));
       } catch (e) {
+        if (e instanceof SessionError && e.reasonCode === READ_ONLY_REMOVED_CODE) {
+          return err(e.message, { code: READ_ONLY_REMOVED_CODE, sessionId });
+        }
         const mode = probe.healthy ? "durable" : "standalone";
         // A durable turn can outlive the ingress call (long harness run, quota park): say so, so a
         // caller checks status instead of blindly re-sending the prompt into the mailbox.

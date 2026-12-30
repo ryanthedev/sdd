@@ -136,14 +136,15 @@ test("prompt is the last argv element, immediately after --print", () => {
   expect(argv[argv.length - 2]).toBe("--print");
 });
 
-test("uses agy print-mode with skip-permissions and no nonexistent --image/--out flags", () => {
+test("uses agy print-mode with --sandbox, no bypass flags, and no nonexistent --image/--out flags", () => {
   // Regression pin for the v0.1.0 bug: agy 1.0.16 has NO --image / --out flags
   // (verified against `agy --help`), so emitting them made agy dump help and
   // never generate an image. Image gen is a built-in agent capability driven
   // through the prompt in print-mode; the save path rides in the prompt.
   const argv = agyImage.buildArgs("a cat", { outputPath: "/tmp/cat.png" });
   expect(argv[0]).toBe("agy");
-  expect(argv).toContain("--dangerously-skip-permissions");
+  expect(argv).toContain("--sandbox");
+  expect(argv).not.toContain("--dangerously-skip-permissions");
   expect(argv).toContain("--print");
   expect(argv).not.toContain("--image");
   expect(argv).not.toContain("--out");

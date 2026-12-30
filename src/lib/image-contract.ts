@@ -27,6 +27,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import type { RunContext } from "../adapters/types.ts";
 import type { AdapterResult, DispatchOpts } from "../types.ts";
 import { realpathOrNearest, resolveContainedPath } from "./path-barricade.ts";
+import { scrubBypassHints } from "./denial.ts";
 
 /** Bytes a content check needs. */
 const HEAD_BYTES = 12;
@@ -219,7 +220,7 @@ function readHead(filePath: string): Buffer {
 function stderrTail(stderr: string): string {
   const lines = stderr.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
   const raw = lines.slice(-3).join(" | ");
-  const sanitized = redactSecrets(raw);
+  const sanitized = scrubBypassHints(redactSecrets(raw));
   return sanitized.length > 300 ? `…${sanitized.slice(-300)}` : sanitized;
 }
 
