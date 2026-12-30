@@ -7,17 +7,17 @@ import { join } from "node:path";
 import * as claude from "../src/adapters/claude.ts";
 import { discoverAdapters } from "../src/adapters/discover.ts";
 
-test("claude default buildArgs emits --dangerously-skip-permissions, --no-session-persistence, --output-format json, and -p last", () => {
+test("claude default buildArgs emits --no-session-persistence, --output-format json, and -p last (no bypass flags)", () => {
   const argv = claude.buildArgs("review this diff", {});
   expect(argv).toEqual([
     "claude",
-    "--dangerously-skip-permissions",
     "--no-session-persistence",
     "--output-format",
     "json",
     "-p",
     "review this diff",
   ]);
+  expect(argv).not.toContain("--dangerously-skip-permissions");
   expect(argv.at(-2)).toBe("-p");
   expect(argv.at(-1)).toBe("review this diff");
 });
@@ -42,7 +42,6 @@ test("claude threads model, effort (low..max), and addDir before -p", () => {
     const argv = claude.buildArgs("do it", { model: "opus", effort, addDir: "/abs/extra" });
     expect(argv).toEqual([
       "claude",
-      "--dangerously-skip-permissions",
       "--no-session-persistence",
       "--output-format",
       "json",
@@ -99,7 +98,7 @@ test("claude grants each image directory once and lists absolute paths in the fi
     addDir: "refs",
     images: ["refs/a.png", "/tmp/screens/b c.png", "/tmp/screens/d.jpg"],
   });
-  expect(argv.slice(5)).toEqual([
+  expect(argv.slice(4)).toEqual([
     "--add-dir",
     "/tmp/work/refs",
     "--add-dir",
@@ -136,7 +135,7 @@ test("claude persists new, resumed, and forked sessions with JSON output before 
       ["--resume", "old", "--fork-session", "--session-id", "new"]],
   ] as const) {
     expect(claude.buildArgs("review", opts)).toEqual([
-      "claude", "--dangerously-skip-permissions", ...flags, "--output-format", "json", "-p", "review",
+      "claude", ...flags, "--output-format", "json", "-p", "review",
     ]);
   }
   expect(claude.buildArgs("p", { stateful: false })).toEqual(claude.buildArgs("p", {}));

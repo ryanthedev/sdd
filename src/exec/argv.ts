@@ -149,8 +149,6 @@ function buildClaudeCommand(
     } else {
       argv.push(...CLAUDE_HAIKU_SAFE_READ_ONLY_FLAGS);
     }
-  } else {
-    argv.push("--dangerously-skip-permissions");
   }
 
   const { stateful, sessionId, resumeSessionId, forkSession } = opts;
@@ -291,7 +289,7 @@ function buildAgyCommand(
   if (ctx.readOnly) {
     argv.push("--sandbox", "--mode", "plan", "--settings", AGY_READ_ONLY_SETTINGS);
   } else {
-    argv.push("--sandbox", "--dangerously-skip-permissions");
+    argv.push("--sandbox");
   }
 
   if (opts.model !== undefined) {

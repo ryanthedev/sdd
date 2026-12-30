@@ -28,7 +28,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element.
-  const argv = readOnly ? ["vibe", "--agent", "plan"] : ["vibe", "--auto-approve"];
+  const argv = readOnly ? ["vibe", "--agent", "plan"] : ["vibe"];
   if (addDir !== undefined) argv.push("--add-dir", addDir);
   argv.push("-p", prompt);
   return argv;

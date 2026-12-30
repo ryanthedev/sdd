@@ -36,7 +36,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   // Plan mode alone does not stop a shell write (measured: `touch` succeeded); the sandbox does.
   const argv = readOnly
     ? ["grok", "--sandbox", "read-only", "--permission-mode", "plan"]
-    : ["grok", "--always-approve"];
+    : ["grok"];
   const { model } = opts;
   if (model !== undefined) {
     if (typeof model !== "string" || model.length === 0) {

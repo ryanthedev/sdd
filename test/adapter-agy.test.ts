@@ -19,7 +19,7 @@ import * as agy from "../src/adapters/agy.ts";
 
 test("test_DW_4_1_no_extra_flags_prompt_immediately_after_print", () => {
   const argv = agy.buildArgs("review this diff", {});
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "review this diff"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--output-format", "json", "--print", "review this diff"]);
   expect(argv[argv.length - 1]).toBe("review this diff"); // prompt is the LAST element
   expect(argv[argv.length - 2]).toBe("--print"); // immediately preceded by --print
 });
@@ -29,7 +29,6 @@ test("test_DW_4_1_flags_all_precede_print_prompt_is_last_element", () => {
   expect(argv).toEqual([
     "agy",
     "--sandbox",
-    "--dangerously-skip-permissions",
     "--model",
     "opus",
     "--output-format",
@@ -44,14 +43,10 @@ test("test_DW_4_1_flags_all_precede_print_prompt_is_last_element", () => {
   expect(argv.length - 1).toBe(printIdx + 1);
 });
 
-test("runs headless under --sandbox with auto-approved writes (defense-in-depth)", () => {
-  // Security: --print is non-interactive, so a write/implement job must
-  // auto-approve edits (--dangerously-skip-permissions) or hang; --sandbox
-  // (terminal restrictions) contains that — an injected agent can't spawn a
-  // shell or reach the network. --sandbox is boolean in agy 1.0.16 (no value).
+test("runs headless under --sandbox without permission bypass flags", () => {
   const argv = agy.buildArgs("implement the feature", {});
   expect(argv).toContain("--sandbox");
-  expect(argv).toContain("--dangerously-skip-permissions");
+  expect(argv).not.toContain("--dangerously-skip-permissions");
   // --sandbox must NOT carry a value (it's a boolean flag): the element after it
   // is the next flag, never a sandbox-mode string.
   const sandboxIdx = argv.indexOf("--sandbox");
@@ -480,7 +475,7 @@ test("buildArgs deduplicates media parent dirs against opts.addDir (exact, trail
 
 test("buildArgs leaves argv and prompt unchanged when media arrays are empty", () => {
   const argv = agy.buildArgs("plain prompt", { images: [], audio: [], video: [] });
-  expect(argv).toEqual(["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "plain prompt"]);
+  expect(argv).toEqual(["agy", "--sandbox", "--output-format", "json", "--print", "plain prompt"]);
 });
 
 test("buildArgs supports media inputs together with readOnly: true", () => {
@@ -568,7 +563,7 @@ test("supportsSessions is exported true and threaded by discovery", () => {
 });
 
 test("stateless argv requests --output-format json without --conversation", () => {
-  const expected = ["agy", "--sandbox", "--dangerously-skip-permissions", "--output-format", "json", "--print", "p"];
+  const expected = ["agy", "--sandbox", "--output-format", "json", "--print", "p"];
   expect(agy.buildArgs("p", {})).toEqual(expected);
   expect(agy.buildArgs("p", { stateful: false })).toEqual(expected);
   expect(agy.buildArgs("p", { forkSession: false })).toEqual(expected);
@@ -579,7 +574,6 @@ test("stateful: true emits --output-format json; --print and the prompt stay las
   expect(argv).toEqual([
     "agy",
     "--sandbox",
-    "--dangerously-skip-permissions",
     "--model",
     "m",
     "--output-format",
@@ -595,7 +589,6 @@ test("resumeSessionId emits --output-format json and --conversation <id> before 
     expect(argv).toEqual([
       "agy",
       "--sandbox",
-      "--dangerously-skip-permissions",
       "--output-format",
       "json",
       "--conversation",

@@ -79,7 +79,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   const withPath = `${prompt}\n\nAbsolute save path (use exactly this, save nowhere else): ${outPath}`;
   // --sandbox is a literal here — no branch can drop it (split-privilege
   // barricade, see header). buildAgyArgv keeps --print + prompt last.
-  const flags = ["--sandbox", "--dangerously-skip-permissions", "--add-dir", addDir, "--model", model];
+  const flags = ["--sandbox", "--add-dir", addDir, "--model", model];
   pushAgyEffortFlag(flags, opts, name);
   return buildAgyArgv(flags, withPath, opts.noServer);
 }

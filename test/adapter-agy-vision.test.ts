@@ -60,7 +60,7 @@ test("test_DW_6_1_sandbox_present_on_every_opts_variation", () => {
   for (const opts of variations) {
     const argv = agyVision.buildArgs("p", opts);
     expect(argv).toContain("--sandbox");
-    expect(argv).toContain("--dangerously-skip-permissions");
+    expect(argv).not.toContain("--dangerously-skip-permissions");
   }
 });
 

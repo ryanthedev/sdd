@@ -21,7 +21,7 @@ export const supportsReadOnly = false;
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   resolveReadOnly(name, opts, false);
   // The approval flag precedes `-p` so the prompt stays the LAST argv element.
-  return ["qwen", "--yolo", "-p", prompt];
+  return ["qwen", "-p", prompt];
 }
 
 export const injectContract = injectReviewContract;

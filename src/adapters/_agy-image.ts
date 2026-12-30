@@ -84,7 +84,7 @@ const SAVED_MARKER_RE = markerFor("AGY_IMAGE_SAVED");
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   resolveReadOnly(HARNESS_LABEL, opts, false);
   const outPath = resolveImageOutputPath(HARNESS_LABEL, opts);
-  const flags = ["--sandbox", "--dangerously-skip-permissions"];
+  const flags = ["--sandbox"];
   pushAgyOptionalStringFlag(flags, opts, "model", "--model", HARNESS_LABEL);
   pushAgyEffortFlag(flags, opts, HARNESS_LABEL);
   const withPath = appendSavePath(prompt, outPath);

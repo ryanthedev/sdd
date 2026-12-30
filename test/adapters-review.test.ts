@@ -19,35 +19,25 @@ import * as mistral from "../src/adapters/mistral.ts";
 import * as qwen from "../src/adapters/qwen.ts";
 
 const REVIEW_ADAPTERS = [
-  { mod: grok, name: "grok", binary: "grok", approve: "--always-approve" },
-  { mod: qwen, name: "qwen", binary: "qwen", approve: "--yolo" },
-  // kimi alone takes NO approval flag — kimi-code 0.22.3 exits 1 on
-  // `--yolo`/`--auto` combined with `-p` ("Cannot combine --prompt with --yolo").
-  { mod: kimi, name: "kimi", binary: "kimi", approve: null },
-  { mod: mistral, name: "mistral", binary: "vibe", approve: "--auto-approve" },
+  { mod: grok, name: "grok", binary: "grok" },
+  { mod: qwen, name: "qwen", binary: "qwen" },
+  { mod: kimi, name: "kimi", binary: "kimi" },
+  { mod: mistral, name: "mistral", binary: "vibe" },
 ] as const;
 
-for (const { mod, name, binary, approve } of REVIEW_ADAPTERS) {
-  test(`${name}: emits the approval flag before -p, prompt is last`, () => {
+for (const { mod, name, binary } of REVIEW_ADAPTERS) {
+  test(`${name}: emits no bypass flag, prompt is last after -p`, () => {
     expect(mod.name).toBe(name);
     const argv = mod.buildArgs("review this diff", {});
-    const expected = approve
-      ? [binary, approve, "-p", "review this diff"]
-      : [binary, "-p", "review this diff"];
-    expect(argv).toEqual(expected);
+    expect(argv).toEqual([binary, "-p", "review this diff"]);
     expect(argv[argv.length - 1]).toBe("review this diff"); // prompt is LAST
     expect(argv[argv.length - 2]).toBe("-p"); // immediately after the one-shot flag
   });
 
-  test(`${name}: the approval flag is ALWAYS emitted, whatever the opts`, () => {
-    // Unconditionally permissive: no opt drops the approval flag. Deciding
-    // whether the harness may edit this tree is the caller's job, not ours.
-    // kimi is the exception — it REFUSES an approval flag in `-p` mode, so the
-    // invariant there is the inverse: no approval flag is ever smuggled in.
+  test(`${name}: never emits a permission bypass flag, whatever the opts`, () => {
     for (const opts of [{}, { timeoutMs: 1000 }, { cwd: "/tmp" }, { effort: "high" }]) {
       const argv = mod.buildArgs("review this diff", opts);
-      if (approve) expect(argv).toContain(approve);
-      else expect(argv.some((a) => /^--(yolo|auto|always-approve|auto-approve)$/.test(a))).toBe(false);
+      expect(argv.some((a) => /^--(yolo|auto|always-approve|auto-approve|dangerously-skip-permissions)$/.test(a))).toBe(false);
     }
   });
 
@@ -77,7 +67,7 @@ for (const { mod, name, binary, approve } of REVIEW_ADAPTERS) {
 
 test("grok: opts.model is passed through as -m <model> before -p (prompt stays last)", () => {
   const argv = grok.buildArgs("do it", { model: "grok-4.5" });
-  expect(argv).toEqual(["grok", "--always-approve", "-m", "grok-4.5", "-p", "do it"]);
+  expect(argv).toEqual(["grok", "-m", "grok-4.5", "-p", "do it"]);
   expect(argv[argv.length - 1]).toBe("do it"); // prompt is LAST, after -m
 });
 
@@ -112,7 +102,7 @@ test("all four code-agent adapters are discovered via directory scan, binary ove
 // grok's media kinds have their own tests: adapter-grok-media and grok-media-script.
 test("grok keeps the CLI text kind as its default", () => {
   expect(grok.defaultKind).toBe("default");
-  expect(grok.capabilities.default?.buildArgs("p", {})).toEqual(["grok", "--always-approve", "-p", "p"]);
+  expect(grok.capabilities.default?.buildArgs("p", {})).toEqual(["grok", "-p", "p"]);
 });
 
 test("grok still ignores effort — it does not validate the value, so a passthrough would lie", () => {

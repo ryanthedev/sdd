@@ -235,7 +235,7 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   // prompt last, in that order — nothing lands after the prompt.
   const modeFlags = readOnly
     ? ["--sandbox", "--mode", "plan", "--settings", AGY_READ_ONLY_SETTINGS]
-    : ["--sandbox", "--dangerously-skip-permissions"];
+    : ["--sandbox"];
   const mediaNote = mediaPaths.length > 0 ? formatMediaNote(mediaPaths) : "";
   const finalPrompt = (readOnly ? AGY_READ_ONLY_NOTICE + prompt : prompt) + mediaNote;
   return buildAgyArgv([...modeFlags, ...flags, ...session], finalPrompt, opts.noServer);

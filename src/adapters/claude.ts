@@ -72,8 +72,6 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
   }
   if (readOnly) {
     argv.push("--permission-mode", "plan");
-  } else {
-    argv.push("--dangerously-skip-permissions");
   }
   const { stateful, sessionId, resumeSessionId, forkSession } = opts;
   if (stateful === true || sessionId !== undefined || resumeSessionId !== undefined) {

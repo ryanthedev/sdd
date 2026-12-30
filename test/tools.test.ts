@@ -276,7 +276,6 @@ test("test_DW_1_5_forwarded_keys_inert_for_adapters_that_do_not_read_them", () =
   expect(agy.buildArgs("p", { effort: "high" })).toEqual([
     "agy",
     "--sandbox",
-    "--dangerously-skip-permissions",
     "--effort",
     "high",
     "--output-format",
