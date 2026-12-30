@@ -1,8 +1,8 @@
 /**
  * Shared output contract for the "second-opinion / review" adapters (grok,
- * qwen, kimi, mistral). Review is the job they are ASKED to do, not a limit on
- * what they can do — each runs headlessly permissive and may edit the tree it
- * is given. These CLIs differ only in their binary and one-shot flag; the
+ * qwen, kimi, mistral). Review is the job they are ASKED to do (advisory
+ * instruction, not enforcement) — each harness enforces its own configured
+ * permissions and native sandbox. These CLIs differ only in their binary and one-shot flag; the
  * contract they must satisfy — a `VERDICT:` line plus a `## Findings` section —
  * is identical, so it lives here rather than being copy-pasted four times. Mirrors the codex adapter's contract exactly (codex
  * predates this helper and keeps its own inline copy).
@@ -14,6 +14,7 @@
 import type { RunContext } from "../adapters/types.ts";
 import type { AdapterResult } from "../types.ts";
 import { detectStderrDenial, formatDenialSummary, scrubBypassHints } from "./denial.ts";
+import { classifyFailure } from "./error-classify.ts";
 
 /** Profiles whose prompts carry the advisory review instruction. */
 export const REVIEW_INSTRUCTION_PROFILES: ReadonlySet<string> = new Set([
@@ -74,7 +75,8 @@ export function parseReviewResult(
   ctx?: RunContext,
 ): AdapterResult {
   if (exitCode !== 0) {
-    const denied = detectStderrDenial(stderr);
+    const failureCode = classifyFailure("", stderr);
+    const denied = failureCode === "quota" || failureCode === "rate_limit" ? undefined : detectStderrDenial(stderr);
     if (denied !== undefined) {
       return { status: "failed", summary: formatDenialSummary(name, denied, ctx), artifacts: [], raw: stdout };
     }

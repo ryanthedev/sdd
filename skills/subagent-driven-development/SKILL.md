@@ -189,7 +189,7 @@ Rules that keep routing honest:
 
 Weights, profiles, and `routingMode` live in `~/.config/sdd/router.json`; schema and CLI flags (`sdd profiles`, `--profile`, `--exclude`, `--panel`, `--commit`) are in [`docs/reference.md`](../../docs/reference.md#task-profiles-and-weighted-routing).
 
-The review roster (`codex`, `grok`, `kimi`, `qwen`, `mistral`) are interchangeable second-opinion harnesses sharing one output contract (`VERDICT:` + `## Findings`) — fan them out in parallel for an ensemble review. They are *scoped* to reviewing by their prompt, not sandboxed to it: each still runs permissively and could touch the tree, so don't overlap them with an implementation job in the same `cwd`. Full per-harness capability + auth detail: [`references/harnesses.md`](references/harnesses.md).
+The review roster (`codex`, `grok`, `kimi`, `qwen`, `mistral`) are interchangeable second-opinion harnesses sharing one output contract (`VERDICT:` + `## Findings`) — fan them out in parallel for an ensemble review. Review is an advisory instruction, not permission enforcement: each harness enforces its own configured permissions and native sandbox and could still touch the tree if its permissions allow it, so don't overlap them with an implementation job in the same `cwd`. Full per-harness capability + auth detail: [`references/harnesses.md`](references/harnesses.md).
 
 The video-pipeline adapters (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) wrap real CLIs, not instructable agents — their "prompt" *is* the URL or file path. Don't hand-sequence them from here; the [`video-ingest`](../video-ingest/SKILL.md) skill owns that pipeline, its preflight gate, and its per-platform auth.
 
@@ -214,7 +214,7 @@ Call `list_adapters` before dispatching to confirm the adapter's underlying CLI 
 
 ### Presence ≠ usable: check before you rely
 
-`list_adapters`' `binaryPresent` is a `PATH` check only — it cannot see login or subscription state, so an installed-but-unauthenticated harness looks identical to a working one until dispatch fails. Before relying on a harness you have **not** already exercised this session, call `check_adapter(name)`. It runs a minimal live probe through the normal dispatch path — in a fresh throwaway temp dir when you name no `cwd`, so a permissive harness can't scribble on your working tree while being health-checked — and returns one of `ok | failed | timeout | present_unverified | missing`:
+`list_adapters`' `binaryPresent` is a `PATH` check only — it cannot see login or subscription state, so an installed-but-unauthenticated harness looks identical to a working one until dispatch fails. Before relying on a harness you have **not** already exercised this session, call `check_adapter(name)`. It runs a minimal live probe through the normal dispatch path — in a fresh throwaway temp dir when you name no `cwd`, so a harness whose native permissions allow writes can't scribble on your working tree while being health-checked — and returns one of `ok | failed | timeout | present_unverified | missing`:
 
 - `ok` — installed **and** authenticated; the reliable green light.
 - `failed` — installed but the probe failed; `detail` carries the CLI's own auth/quota/subscription error text.

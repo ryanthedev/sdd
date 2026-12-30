@@ -27,6 +27,7 @@ import { createSessionHandlers, SessionError } from "../src/daemon/session.ts";
 import type { DaemonExecutor } from "../src/daemon/executor.ts";
 import type { SessionState } from "../src/daemon/types.ts";
 import { buildExecArgv, execHarness } from "../src/exec/index.ts";
+import { classifyFailure } from "../src/lib/error-classify.ts";
 import { JobStore } from "../src/lib/jobs.ts";
 import { READ_ONLY_REMOVED_CODE, ReadOnlyRemovedError } from "../src/lib/read-only-removed.ts";
 import { createDispatchTool } from "../src/tools/dispatch.ts";
@@ -114,26 +115,88 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
       assertNoForbiddenFlag(argv, label);
     }
 
-    // Spot-check exact shapes & kept protections:
-    expect(built.find(([l]) => l === "claude:plain")![1]).toEqual([
+    const byLabel = new Map(built);
+
+    // Exact argv assertions for every adapter kind and sdd/exec harness case:
+    expect(byLabel.get("claude:plain")).toEqual([
       "claude", "--no-session-persistence", "--output-format", "json", "-p", "p",
     ]);
-    expect(built.find(([l]) => l === "codex:plain")![1]).toEqual([
+    expect(byLabel.get("claude:full")).toEqual([
+      "claude", "--resume", "s1", "--output-format", "json",
+      "--model", "opus", "--effort", "high",
+      "--add-dir", extra, "--add-dir", dir,
+      "-p", `p\n\nAttached image file(s) to inspect:\n- ${img}`,
+    ]);
+    expect(byLabel.get("codex:plain")).toEqual([
       "codex", "exec", "--json", "--sandbox", "workspace-write", "p",
     ]);
-    expect(built.find(([l]) => l === "codex:resume")![1]).toContain("sandbox_mode=workspace-write");
-    expect(built.find(([l]) => l === "agy:plain")![1]).toEqual([
+    expect(byLabel.get("codex:full")).toEqual([
+      "codex", "exec",
+      "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "-c", "service_tier=fast",
+      "--add-dir", extra, "--skip-git-repo-check", "--json", "-i", img, "--sandbox", "workspace-write", "p",
+    ]);
+    expect(byLabel.get("codex:resume")).toEqual([
+      "codex", "exec", "resume",
+      "-m", "o3", "--skip-git-repo-check", "--json", "-c", "sandbox_mode=workspace-write", "thr-1", "p",
+    ]);
+    expect(byLabel.get("codex:image")).toEqual([
+      "codex", "exec", "-m", "gpt-6.3-astra", "--skip-git-repo-check", "--json",
+      "--sandbox", "workspace-write",
+      `draw\n\nAbsolute save path (use exactly this, save nowhere else): ${outPng}`,
+    ]);
+    expect(byLabel.get("agy:plain")).toEqual([
       "agy", "--sandbox", "--output-format", "json", "--print", "p",
     ]);
-    expect(built.find(([l]) => l === "agy:image")![1]).toContain("--sandbox");
-    expect(built.find(([l]) => l === "agy:vision")![1]).toContain("--sandbox");
-    expect(built.find(([l]) => l === "grok:plain")![1]).toEqual(["grok", "-p", "p"]);
-    expect(built.find(([l]) => l === "kimi:plain")![1]).toEqual(["kimi", "-p", "p"]);
-    expect(built.find(([l]) => l === "mistral:plain")![1]).toEqual(["vibe", "-p", "p"]);
-    expect(built.find(([l]) => l === "qwen:plain")![1]).toEqual(["qwen", "-p", "p"]);
-    expect(built.find(([l]) => l === "exec:agy:stream")![1]).toContain("--sandbox");
-    expect(built.find(([l]) => l === "exec:codex:stream")![1]).toContain("workspace-write");
-    expect(built.find(([l]) => l === "exec:codex:resume")![1]).toContain("sandbox_mode=workspace-write");
+    expect(byLabel.get("agy:full")).toEqual([
+      "agy", "--sandbox", "--model", "gemini-4-neon-high",
+      "--add-dir", extra, "--add-dir", dir,
+      "--output-format", "json", "--conversation", "c1",
+      "--print",
+      `p\n\nAttached media files (inspect natively via read_file using these exact absolute paths):\n- ${img}\n- ${aud}\n- ${vid}`,
+    ]);
+    expect(byLabel.get("agy:image")).toEqual([
+      "agy", "--sandbox", "--model", "gemini-4-neon-high", "--print",
+      `draw\n\nAbsolute save path (use exactly this, save nowhere else): ${outPng}`,
+    ]);
+    expect(byLabel.get("agy:vision")).toEqual([
+      "agy", "--sandbox", "--add-dir", extra, "--model", "gemini-4-carbon-high", "--print",
+      `fuse\n\nAbsolute save path (use exactly this, save nowhere else): ${outJson}`,
+    ]);
+    expect(byLabel.get("grok:plain")).toEqual(["grok", "-p", "p"]);
+    expect(byLabel.get("grok:full")).toEqual(["grok", "-m", "grok-4.5", "--add-dir", extra, "-p", "p"]);
+    expect(byLabel.get("kimi:plain")).toEqual(["kimi", "-p", "p"]);
+    expect(byLabel.get("kimi:full")).toEqual(["kimi", "-m", "kimi-k2", "--add-dir", extra, "-p", "p"]);
+    expect(byLabel.get("mistral:plain")).toEqual(["vibe", "-p", "p"]);
+    expect(byLabel.get("mistral:full")).toEqual(["vibe", "--add-dir", extra, "-p", "p"]);
+    expect(byLabel.get("qwen:plain")).toEqual(["qwen", "-p", "p"]);
+    expect(byLabel.get("exec:claude:stream")).toEqual([
+      "claude", "--no-session-persistence",
+      "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+      "--model", "sonnet", "--effort", "high",
+      "--add-dir", extra, "--add-dir", dir,
+      "-p", `p\n\nAttached image file(s) to inspect:\n- ${img}`,
+    ]);
+    expect(byLabel.get("exec:claude:stdin")).toEqual([
+      "claude", "--resume", "s1", "--output-format", "json", "-p",
+    ]);
+    expect(byLabel.get("exec:codex:stream")).toEqual([
+      "codex", "exec", "-m", "o3", "-c", "model_reasoning_effort=high",
+      "--add-dir", extra, "--skip-git-repo-check", "--json", "-i", img,
+      "--sandbox", "workspace-write", "p",
+    ]);
+    expect(byLabel.get("exec:codex:resume")).toEqual([
+      "codex", "exec", "resume", "--skip-git-repo-check", "--json",
+      "-c", "sandbox_mode=workspace-write", "t1", "-",
+    ]);
+    expect(byLabel.get("exec:agy:stream")).toEqual([
+      "agy", "--sandbox", "--model", "gemini-4-carbon-high",
+      "--add-dir", extra, "--add-dir", dir,
+      "--output-format", "stream-json", "--print",
+      `p\n\nAttached media files (inspect natively via read_file using these exact absolute paths):\n- ${img}`,
+    ]);
+    expect(byLabel.get("exec:agy:resume")).toEqual([
+      "agy", "--sandbox", "--output-format", "json", "--conversation", "c1", "--print",
+    ]);
   });
 });
 
@@ -477,5 +540,155 @@ describe("compatibility: former readOnly filtering no longer excludes kimi or qw
     const r2 = await dispatch.handler({ adapter: "auto", profile: "review", exclude: ["kimi"], prompt: "check", cwd: dir });
     expect(r2.isError).toBeUndefined();
     expect(r2.structuredContent?.adapter).toBe("qwen");
+  });
+
+  test("obsolete default profile refuses auto/explicit default but allows explicit adapter without profile", async () => {
+    const dir = freshDir();
+    const cfgPath = join(dir, "router.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        billingTier: { alpha: "prepaid" },
+        profiles: {
+          default: { readOnly: true, targets: [{ adapter: "alpha" }] },
+        },
+      }),
+    );
+    writeFileSync(
+      join(dir, "alpha.ts"),
+      `export const name = "alpha";
+       export const binary = ${JSON.stringify(process.execPath)};
+       export function buildArgs() { return [${JSON.stringify(process.execPath)}, "-e", "console.log('OK')"]; }
+       export function injectContract(p) { return p; }
+       export function parseResult(s) { return { status: "done", summary: s.trim(), artifacts: [], raw: s }; }`,
+    );
+    const rt = createRuntime({
+      adaptersDir: dir,
+      routerConfigPath: cfgPath,
+      jobStoreOptions: { logDir: join(dir, "logs") },
+    });
+    runtimes.push(rt);
+    const dispatch = createDispatchTool(rt);
+
+    const autoRes = await dispatch.handler({ adapter: "auto", prompt: "p", cwd: dir });
+    expect(autoRes.isError).toBe(true);
+    expect(autoRes.structuredContent?.code).toBe(READ_ONLY_REMOVED_CODE);
+
+    const explicitDefaultRes = await dispatch.handler({ adapter: "alpha", profile: "default", prompt: "p", cwd: dir });
+    expect(explicitDefaultRes.isError).toBe(true);
+    expect(explicitDefaultRes.structuredContent?.code).toBe(READ_ONLY_REMOVED_CODE);
+
+    const explicitAdapterRes = await dispatch.handler({ adapter: "alpha", prompt: "p", cwd: dir });
+    expect(explicitAdapterRes.isError).toBeUndefined();
+  });
+
+  test("claude and codex do not let an earlier permission denial mask a quota or rate_limit failure", () => {
+    const claudeEnvelope = JSON.stringify({
+      session_id: "s1",
+      is_error: true,
+      result: "Rate limit exceeded (429)",
+      permission_denials: [{ tool_name: "Edit" }],
+    });
+    const claudeRes = claude.parseResult(claudeEnvelope, "", 0);
+    expect(claudeRes.status).toBe("failed");
+    expect(classifyFailure(claudeRes.summary, "")).toBe("rate_limit");
+
+    const codexJsonl = [
+      JSON.stringify({ type: "thread.started", thread_id: "t1" }),
+      JSON.stringify({ type: "turn.failed", error: { message: "quota exceeded for this billing period" } }),
+    ].join("\n");
+    const codexRes = codex.parseResult(codexJsonl, 'tool "Bash" was denied by policy\n', 1);
+    expect(codexRes.status).toBe("failed");
+    expect(classifyFailure(codexRes.summary, "")).toBe("quota");
+  });
+});
+
+describe("sdd/exec denial reporting and bypass-hint scrubbing", () => {
+  function writeStubScript(dir: string, filename: string, body: string): string {
+    const p = join(dir, filename);
+    writeFileSync(p, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+    return p;
+  }
+
+  test("execHarness reports agy read_file denial with available paths on exit 0 empty stdout (contract: none) and scrubs bypass hints", async () => {
+    const dir = freshDir();
+    const extra = join(dir, "extra");
+    mkdirSync(extra, { recursive: true });
+    const bin = writeStubScript(
+      dir,
+      "fake-agy.sh",
+      `echo 'Action auto-denied: required the "read_file" permission that headless mode cannot prompt for. Re-run with --yolo to bypass.' >&2\nexit 0`,
+    );
+    const res = await execHarness({
+      harness: "agy",
+      binary: bin,
+      prompt: "inspect",
+      cwd: dir,
+      addDir: extra,
+      contract: "none",
+      auditDescendants: false,
+    });
+    expect(res.status).toBe("failed");
+    expect(res.summary.slice(0, 300)).toContain('"read_file"');
+    expect(res.summary.slice(0, 300)).toContain(`cwd=${dir}`);
+    expect(res.summary.slice(0, 300)).toContain(`addDir=${extra}`);
+    expect(res.summary).not.toContain("--yolo");
+  });
+
+  test("execHarness reports agy read_file denial on contract: review instead of missing marker", async () => {
+    const dir = freshDir();
+    const bin = writeStubScript(
+      dir,
+      "fake-agy-review.sh",
+      `echo 'Action auto-denied: required the "read_file" permission that headless mode cannot prompt for.' >&2\nexit 0`,
+    );
+    const res = await execHarness({
+      harness: "agy",
+      binary: bin,
+      prompt: "inspect",
+      cwd: dir,
+      contract: "review",
+      auditDescendants: false,
+    });
+    expect(res.status).toBe("failed");
+    expect(res.summary.slice(0, 300)).toContain('"read_file"');
+    expect(res.summary).not.toContain("missing AGY_RESULT marker");
+  });
+
+  test("execHarness scrubs bypass-flag hints from non-zero stderr without denial", async () => {
+    const dir = freshDir();
+    const bin = writeStubScript(
+      dir,
+      "fake-claude-err.sh",
+      `echo 'Fatal error: try running with --dangerously-skip-permissions to continue.' >&2\nexit 1`,
+    );
+    const res = await execHarness({
+      harness: "claude",
+      binary: bin,
+      prompt: "check",
+      cwd: dir,
+      auditDescendants: false,
+    });
+    expect(res.status).toBe("failed");
+    expect(res.summary).not.toContain("--dangerously-skip-permissions");
+  });
+
+  test("execHarness surfaces claude permission_denials from stream-json result event", async () => {
+    const dir = freshDir();
+    const bin = writeStubScript(
+      dir,
+      "fake-claude-deny.sh",
+      `printf '%s\\n' '{"type":"result","session_id":"s1","is_error":true,"result":"denied","permission_denials":[{"tool_name":"Edit"}]}'\nexit 0`,
+    );
+    const res = await execHarness({
+      harness: "claude",
+      binary: bin,
+      prompt: "edit",
+      cwd: dir,
+      auditDescendants: false,
+    });
+    expect(res.status).toBe("failed");
+    expect(res.summary.slice(0, 300)).toContain('"Edit"');
+    expect(res.summary.slice(0, 300)).toContain(`cwd=${dir}`);
   });
 });

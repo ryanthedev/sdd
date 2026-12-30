@@ -37,6 +37,7 @@ import {
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
 import { detectStderrDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
 import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 
 export const name = "codex";
@@ -377,7 +378,11 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
   if (exitCode !== 0) {
-    const denied = detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr);
+    const failureCode = classifyFailure(jsonl?.lastError ?? "", stderr);
+    const denied =
+      failureCode === "quota" || failureCode === "rate_limit"
+        ? undefined
+        : (detectStderrDenial(jsonl?.lastError ?? "") ?? detectStderrDenial(stderr));
     return {
       status: "failed",
       summary: denied !== undefined ? formatDenialSummary(name, denied, ctx) : codexFailureSummary(stderr, exitCode, jsonl?.lastError),

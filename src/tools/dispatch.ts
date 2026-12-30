@@ -281,8 +281,9 @@ export function createDispatchTool(
       // explicitly named profile that doesn't exist is refused, never guessed.
       const explicitProfile = args.profile ?? args.task;
       const profileName = explicitProfile ?? "default";
+      const selectsProfile = explicitProfile !== undefined || args.adapter === "auto";
       const routerConfig = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs)));
-      if (routerConfig.obsoleteReadOnlyProfiles?.has(profileName)) {
+      if (selectsProfile && routerConfig.obsoleteReadOnlyProfiles?.has(profileName)) {
         const cfgPath = routerConfig.configPath ?? rt.routerConfigPath ?? defaultRouterConfigPath();
         return err(readOnlyProfileError(profileName, cfgPath), { code: READ_ONLY_REMOVED_CODE });
       }

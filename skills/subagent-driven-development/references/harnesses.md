@@ -51,7 +51,7 @@ Orchestrated by the [`video-ingest`](../../video-ingest/SKILL.md) skill — read
 
 `codex`, `grok`, `kimi`, `qwen`, and `mistral` are **interchangeable second-opinion harnesses**. They share the same output contract — a `VERDICT:` line plus a `## Findings` section — so any one of them can stand in for another, and they fan out cleanly in parallel for an *ensemble* review: dispatch several against the same target in one turn, then `wait` on the batch and compare their findings.
 
-Review is what you *ask* them for, not what they are *limited to*: each still runs permissively and could write to the tree. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
+Review is an advisory instruction, not permission enforcement: each harness enforces its own configured permissions and native sandbox (`codex` runs under `--sandbox workspace-write`; `kimi -p` applies its own automatic approval) and could still write to the tree if its permissions allow it. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
 
 They differ along two axes:
 
@@ -105,7 +105,7 @@ One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without
 - **Login-flow harnesses** (`codex`, `agy` — including their `image`/`vision` kinds, which share the same binary and account) fail if the underlying CLI isn't logged in or the subscription/quota is inactive.
 - **The video-pipeline adapters** (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) have no auth gate at all — but they are also not managed by `bun install`, so their gate is the preflight check (`bun run src/lib/preflight.ts`), not `check_adapter`.
 
-None of this is visible to `list_adapters`. The honest verification is **`check_adapter(name)`** — it runs a minimal live probe through the normal dispatch path and reports what actually happened, surfacing the CLI's own auth/quota error text on failure. Because the probe runs a real (permissive) harness, it defaults to a **fresh throwaway temp cwd** when the caller names no `cwd`, so any write it makes lands off-tree; a caller-supplied `cwd` is honored as-is. Its status ladder:
+None of this is visible to `list_adapters`. The honest verification is **`check_adapter(name)`** — it runs a minimal live probe through the normal dispatch path and reports what actually happened, surfacing the CLI's own auth/quota error text on failure. Because the probe runs a real harness under its native permissions, it defaults to a **fresh throwaway temp cwd** when the caller names no `cwd`, so any write it makes lands off-tree; a caller-supplied `cwd` is honored as-is. Its status ladder:
 
 | Status | Meaning |
 |---|---|

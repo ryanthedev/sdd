@@ -31,6 +31,7 @@ import type { AdapterResult, DispatchOpts, ModelInfo, UsageRecord, UsageSnapshot
 import type { FlatAdapterModule, LimitsProbe, RunContext } from "./types.ts";
 import { parseClaudeUsage, toUsageRecord } from "../exec/usage.ts";
 import { detectClaudeEnvelopeDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
 import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
@@ -151,9 +152,12 @@ export function parseResult(stdout: string, stderr: string, exitCode: number, ct
         review.summary = scrubBypassHints(envelope.result.trim()) || "claude reported an error";
       }
       if (review.status !== "done") {
-        const denied = detectClaudeEnvelopeDenial(envelope as Record<string, unknown>);
-        if (denied !== undefined) {
-          review.summary = formatDenialSummary(name, denied, ctx);
+        const failureCode = classifyFailure(review.summary, stderr);
+        if (failureCode !== "quota" && failureCode !== "rate_limit") {
+          const denied = detectClaudeEnvelopeDenial(envelope as Record<string, unknown>);
+          if (denied !== undefined) {
+            review.summary = formatDenialSummary(name, denied, ctx);
+          }
         }
       }
       return { ...review, raw: stdout, text: envelope.result, vendorSessionId: envelope.session_id };

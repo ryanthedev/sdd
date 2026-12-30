@@ -327,8 +327,10 @@ export async function runGate(
   { config, all } = gateContext(rt),
 ): Promise<GateDecision> {
   const probeStartMs = Date.now();
-  const profileName = args.profile ?? args.task ?? "default";
-  if (config.obsoleteReadOnlyProfiles?.has(profileName)) {
+  const explicitProfile = args.profile ?? args.task;
+  const profileName = explicitProfile ?? "default";
+  const selectsProfile = explicitProfile !== undefined || !args.adapter || args.adapter === "auto";
+  if (selectsProfile && config.obsoleteReadOnlyProfiles?.has(profileName)) {
     const cfgPath = config.configPath ?? rt.routerConfigPath ?? defaultRouterConfigPath();
     const task = profileName === "review" || profileName === "code" || profileName === "spec" ? profileName : "default";
     return {

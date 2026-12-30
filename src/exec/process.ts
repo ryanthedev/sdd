@@ -7,10 +7,18 @@
 import { spawn, spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import type { RunContext } from "../adapters/types.ts";
+import {
+  detectAgyDenial,
+  detectStderrDenial,
+  formatDenialSummary,
+  scrubBypassHints,
+} from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
 import { parseReviewResult } from "../lib/review-contract.ts";
 import { buildExecArgv } from "./argv.ts";
 import { buildExecEnv } from "./env.ts";
-import { createStreamDecoder } from "./stream.ts";
+import { createStreamDecoder, type StreamDecoderState } from "./stream.ts";
 import type { DescendantAudit, ExecOptions, ExecResult, KillReason } from "./types.ts";
 import { parseHarnessUsage, toUsageRecord } from "./usage.ts";
 import { WatchdogController } from "./watchdog.ts";
@@ -134,24 +142,53 @@ function validateCwd(cwd: string): string {
   return target;
 }
 
+function detectExecDenial(
+  harness: ExecOptions["harness"],
+  stderr: string,
+  decoded: StreamDecoderState,
+): string | undefined {
+  if (decoded.permissionDenial !== undefined) return decoded.permissionDenial;
+  if (decoded.lastError !== undefined) {
+    const fromErr = detectStderrDenial(decoded.lastError);
+    if (fromErr !== undefined) return fromErr;
+  }
+  return harness === "agy" ? detectAgyDenial(stderr) : detectStderrDenial(stderr);
+}
+
+function isQuotaOrRateLimit(text: string, stderr: string): boolean {
+  const code = classifyFailure(text, stderr);
+  return code === "quota" || code === "rate_limit";
+}
+
 function validateReviewContract(
   harness: ExecOptions["harness"],
   text: string,
   stderr: string,
   exitCode: number,
+  denialCtx: RunContext,
+  denied: string | undefined,
 ): { ok: boolean; summary: string } {
   if (harness === "agy") {
     let lastMatch: RegExpExecArray | undefined;
     for (const m of text.matchAll(AGY_RESULT_RE)) lastMatch = m;
     if (!lastMatch) {
+      if (denied !== undefined && !isQuotaOrRateLimit(text, stderr)) {
+        return { ok: false, summary: formatDenialSummary("agy", denied, denialCtx) };
+      }
       return { ok: false, summary: `agy: missing AGY_RESULT marker (exit ${exitCode})` };
     }
     if (lastMatch[1] === "FAILED") {
+      if (denied !== undefined && !isQuotaOrRateLimit(text, stderr)) {
+        return { ok: false, summary: formatDenialSummary("agy", denied, denialCtx) };
+      }
       return { ok: false, summary: "agy: reported FAILED" };
     }
     return { ok: true, summary: text.trim() };
   }
-  const r = parseReviewResult(harness, text, exitCode, stderr);
+  const r = parseReviewResult(harness, text, exitCode, stderr, denialCtx);
+  if (r.status !== "done" && denied !== undefined && !isQuotaOrRateLimit(r.summary, stderr)) {
+    return { ok: false, summary: formatDenialSummary(harness, denied, denialCtx) };
+  }
   return { ok: r.status === "done", summary: r.summary };
 }
 
@@ -310,6 +347,17 @@ export async function execHarness(opts: ExecOptions): Promise<ExecResult> {
 
     const durationMs = Math.max(0, Date.now() - startedAt);
     const finalText = decoded.finalText;
+    const denialCtx: RunContext = {
+      cwd,
+      startedAtMs: startedAt,
+      opts: {
+        ...(opts.addDir ? { addDir: opts.addDir } : {}),
+        ...(opts.images ? { images: opts.images } : {}),
+        ...(opts.audio ? { audio: opts.audio } : {}),
+        ...(opts.video ? { video: opts.video } : {}),
+      },
+    };
+    const denied = detectExecDenial(opts.harness, stderr, decoded);
 
     let status: "done" | "failed" = "done";
     let summary = finalText.trim();
@@ -324,11 +372,17 @@ export async function execHarness(opts: ExecOptions): Promise<ExecResult> {
       // Turn completed, but a hanging background task held the process group open.
       if (decoded.turnIsError) {
         status = "failed";
-        summary = finalText.trim() || `${opts.harness} reported an error before turn_end_grace reap`;
+        summary =
+          denied !== undefined && !isQuotaOrRateLimit(finalText, stderr)
+            ? formatDenialSummary(opts.harness, denied, denialCtx)
+            : scrubBypassHints(finalText.trim()) || `${opts.harness} reported an error before turn_end_grace reap`;
       } else if (contract === "review") {
-        const checked = validateReviewContract(opts.harness, finalText, stderr, 0);
+        const checked = validateReviewContract(opts.harness, finalText, stderr, 0, denialCtx, denied);
         status = checked.ok ? "done" : "failed";
         summary = checked.summary;
+      } else if (finalText.trim().length === 0 && denied !== undefined) {
+        status = "failed";
+        summary = formatDenialSummary(opts.harness, denied, denialCtx);
       } else {
         status = "done";
         summary = finalText.trim();
@@ -338,15 +392,25 @@ export async function execHarness(opts: ExecOptions): Promise<ExecResult> {
       summary = `${opts.harness} terminated by signal ${exitSignal}`;
     } else if ((exitCode ?? -1) !== 0) {
       status = "failed";
-      const errTail = stderr.trim().slice(-400);
-      summary = errTail ? `${opts.harness} exited ${exitCode}: ${errTail}` : `${opts.harness} exited ${exitCode}`;
+      if (denied !== undefined && !isQuotaOrRateLimit(decoded.lastError ?? finalText, stderr)) {
+        summary = formatDenialSummary(opts.harness, denied, denialCtx);
+      } else {
+        const errTail = scrubBypassHints(stderr.trim()).slice(-400);
+        summary = errTail ? `${opts.harness} exited ${exitCode}: ${errTail}` : `${opts.harness} exited ${exitCode}`;
+      }
     } else if (decoded.turnIsError) {
       status = "failed";
-      summary = finalText.trim() || `${opts.harness} reported an error`;
+      summary =
+        denied !== undefined && !isQuotaOrRateLimit(decoded.lastError ?? finalText, stderr)
+          ? formatDenialSummary(opts.harness, denied, denialCtx)
+          : scrubBypassHints(finalText.trim()) || `${opts.harness} reported an error`;
     } else if (contract === "review") {
-      const checked = validateReviewContract(opts.harness, finalText, stderr, exitCode ?? 0);
+      const checked = validateReviewContract(opts.harness, finalText, stderr, exitCode ?? 0, denialCtx, denied);
       status = checked.ok ? "done" : "failed";
       summary = checked.summary;
+    } else if (finalText.trim().length === 0 && denied !== undefined) {
+      status = "failed";
+      summary = formatDenialSummary(opts.harness, denied, denialCtx);
     }
 
     resolvePromise({
