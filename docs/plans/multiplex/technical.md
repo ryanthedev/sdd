@@ -1,0 +1,44 @@
+# Multiplex technical spec
+
+Discovery draft · 2026-12-30 · [Interaction contract](ux.md) · [Decision register](README.md#open-decisions)
+
+## Existing boundaries
+
+| Source inspected | What it establishes |
+| --- | --- |
+| SDD 1f43047, src/tools/ensemble.ts | Parallel dispatch of one prompt and a comparison of verdicts. The call has no ongoing room membership. |
+| SDD, src/tools/session.ts and src/daemon/session.ts | Daemon sessions serialize turns per session and persist state. Standalone state is process-local. The session API supports handoff, so identity policy must be explicit. |
+| Omni 410068cb9, docs/agents.md, Channels and messages | Channels have members, sequence cursors, history and replies. Message bodies have a 16 KiB limit. Event previews are redacted. Channel posting and targeted wake-up are distinct operations. |
+| omni-mods 8a745a10, mods/loops/src/core/types.ts | A room groups threads. A thread has one agent and an optional backing conversation ID. Existing thread pins organize navigation. Message pins need a separate representation. |
+
+The integration gap is mapping a durable discussion member to an executable session. Verify whether channel membership and history work for non-pane participants. A channel event preview cannot serve as the full prompt.
+
+## Proposed ownership
+
+Omni owns the visible discussion, authorization, ordering, pins, attachment catalog and turn policy. A single coordinator decides which pending requests may start. SDD runs explicitly addressed turns using one durable daemon session per discussion member. Keep ensemble available for independent one-shot comparisons. Do not schedule the same request through both an Omni nudge and SDD.
+
+Alternative to test first if existing live agents must join with their history intact — use native Omni conversations as the participants and reserve SDD for delegated work. This preserves existing conversation identity but requires equivalent turn tracking, pause and recovery across harnesses. Never assume an SDD session can resume an Omni conversation by copying an ID.
+
+## Minimum records
+
+- **Discussion** — Stable ID, parent room, run state, policy revision, remaining turn budget and ordered event cursor.
+- **Member** — Stable seat ID, display name, provider/model, backend session reference, membership generation, role, allowed context and tool grants. A display name is never a routing key.
+- **Post** — ID, discussion sequence, author, optional parent, addressed members, revision, content and publication references. Track questions and answers by ID. Keep audience separate from the requested speakers.
+- **Pin and publication** — Pin actor, target and revision. Each publication has owner, immutable version, size, media type, digest and a managed storage reference. Verify authorization on each read. Do not give agents arbitrary path access through attachments.
+- **Turn** — Request ID, trigger IDs, member generation, input cursor, policy revision, state, backend receipt, outputs and terminal reason. Track provider consumption separately from user-visible posts.
+
+## Delivery and recovery
+
+1. Authenticate the sender and append a post once using a client request ID. Commit any resulting requests atomically or derive them by replay with unique keys. Keep reply relationships independent of display order.
+2. Evaluate the selected speaking policy. Only explicit structured actions request a turn. Treat model text, quoted mentions and file contents as data. Prevent recursive broadcasts. Reserve budget atomically before dispatch. Limit concurrency to one turn per seat.
+3. Recheck membership, permissions, run state and policy revision at dispatch. Pass approved pins, relevant reply context and authorized changes since the previous cursor. Keep source IDs. If required context cannot fit, surface the omission and request narrowing. Never send restricted history to a new provider.
+4. Persist receipts and publish each output once by turn and output index. Reject cross-room replies. If membership was revoked, quarantine late output. If a newer correction arrived, label stale output and suppress automatic follow-ups.
+5. On restart, reconcile accepted turns before dispatching again. If acceptance is ambiguous, show unknown and require reconciliation. A client timeout does not prove the provider stopped. Reconnecting must never start a second paid turn automatically.
+
+Pause advances the policy revision and closes admission. Running turns remain visible. Stop requests cancellation separately. Prove cancellation support per backend before promising it. When no durable daemon is available, surface the blocker for SDD-backed members. Do not switch to standalone mode.
+
+## Security and verification gates
+
+Planning defaults to read-only tools. Publishing generated content through a scoped upload operation needs separate authorization from workspace writes. Store durable copies outside temporary worktrees. Validate filenames, content types, size limits and path boundaries. Isolate previews from the host, network and local credentials. Verify whether read-only harnesses actually restrict outbound communication before claiming offline behavior.
+
+Exercise duplicate sends, delayed receipts, daemon restart during dispatch, quota exhaustion, concurrent pause and send, stale member generations, reconnect gaps, oversized posts, deleted pins and malicious attachments. Assert stable order, one visible publication per output, no unauthorized context transfer and no unbounded turn chain. Verify ordinary single-agent threads and existing ensemble and session callers still behave as before.
