@@ -10,7 +10,7 @@ Input you need: the target directory (`cwd`, a git repo), what to review (a diff
 
 ## Review discipline & native permissions
 
-`readOnly` mode has been removed (`read_only_removed`). SDD lets codex enforce its own native sandbox (`--sandbox workspace-write`), and the `review` profile prepends an advisory review instruction (instruction, not enforcement). Always verify the working tree is unchanged afterward as defense-in-depth.
+`readOnly` mode has been removed (`read_only_removed`). SDD lets codex enforce its configured permissions, and the `review` profile prepends an advisory review instruction (instruction, not enforcement). Always verify the working tree is unchanged afterward as defense-in-depth.
 
 ## Procedure
 

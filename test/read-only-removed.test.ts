@@ -85,7 +85,9 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
     writeFileSync(aud, "x");
     writeFileSync(vid, "x");
 
+    const review = buildExecArgv({ harness: "codex", prompt: "p", contract: "review", cwd: dir });
     const built: Array<[string, string[]]> = [
+      ["exec:codex:review", review.argv],
       ["claude:plain", claude.buildArgs("p", {})],
       ["claude:full", claude.buildArgs("p", { model: "opus", effort: "high", addDir: extra, images: [img], resumeSessionId: "s1", cwd: dir })],
       ["codex:plain", codex.buildArgs("p", {})],
@@ -105,6 +107,7 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
       ["qwen:plain", qwen.buildArgs("p", {})],
       ["exec:claude:stream", buildExecArgv({ harness: "claude", prompt: "p", cwd: dir, model: "sonnet", effort: "high", addDir: extra, images: [img] }).argv],
       ["exec:claude:stdin", buildExecArgv({ harness: "claude", prompt: "p", cwd: dir, stdinPrompt: true, stream: false, resumeSessionId: "s1" }).argv],
+      ["exec:codex:stdin", buildExecArgv({ harness: "codex", prompt: "p", cwd: dir, stdinPrompt: true }).argv],
       ["exec:codex:stream", buildExecArgv({ harness: "codex", prompt: "p", cwd: dir, model: "o3", effort: "high", addDir: extra, images: [img] }).argv],
       ["exec:codex:resume", buildExecArgv({ harness: "codex", prompt: "p", cwd: dir, resumeSessionId: "t1", stdinPrompt: true }).argv],
       ["exec:agy:stream", buildExecArgv({ harness: "agy", prompt: "p", cwd: dir, model: "gemini-4-carbon-high", addDir: extra, images: [img] }).argv],
@@ -113,6 +116,11 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
 
     for (const [label, argv] of built) {
       assertNoForbiddenFlag(argv, label);
+      if (argv[0] === "codex") {
+        expect(argv).not.toContain("--sandbox");
+        expect(argv).not.toContain("-s");
+        for (const arg of argv) expect(arg).not.toContain("sandbox_mode");
+      }
     }
 
     const byLabel = new Map(built);
@@ -128,20 +136,19 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
       "-p", `p\n\nAttached image file(s) to inspect:\n- ${img}`,
     ]);
     expect(byLabel.get("codex:plain")).toEqual([
-      "codex", "exec", "--json", "--sandbox", "workspace-write", "p",
+      "codex", "exec", "--json", "p",
     ]);
     expect(byLabel.get("codex:full")).toEqual([
       "codex", "exec",
       "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high", "-c", "service_tier=fast",
-      "--add-dir", extra, "--skip-git-repo-check", "--json", "-i", img, "--sandbox", "workspace-write", "p",
+      "--add-dir", extra, "--skip-git-repo-check", "--json", "-i", img, "p",
     ]);
     expect(byLabel.get("codex:resume")).toEqual([
       "codex", "exec", "resume",
-      "-m", "o3", "--skip-git-repo-check", "--json", "-c", "sandbox_mode=workspace-write", "thr-1", "p",
+      "-m", "o3", "--skip-git-repo-check", "--json", "thr-1", "p",
     ]);
     expect(byLabel.get("codex:image")).toEqual([
       "codex", "exec", "-m", "gpt-6.3-astra", "--skip-git-repo-check", "--json",
-      "--sandbox", "workspace-write",
       `draw\n\nAbsolute save path (use exactly this, save nowhere else): ${outPng}`,
     ]);
     expect(byLabel.get("agy:plain")).toEqual([
@@ -179,14 +186,16 @@ describe("exact argv and forbidden-flag check across every adapter kind and sdd/
     expect(byLabel.get("exec:claude:stdin")).toEqual([
       "claude", "--resume", "s1", "--output-format", "json", "-p",
     ]);
+    expect(byLabel.get("exec:codex:review")).toEqual(["codex", "exec", "--skip-git-repo-check", "--json", review.finalPrompt]);
+    expect(byLabel.get("exec:codex:stdin")).toEqual(["codex", "exec", "--skip-git-repo-check", "--json", "-"]);
     expect(byLabel.get("exec:codex:stream")).toEqual([
       "codex", "exec", "-m", "o3", "-c", "model_reasoning_effort=high",
       "--add-dir", extra, "--skip-git-repo-check", "--json", "-i", img,
-      "--sandbox", "workspace-write", "p",
+      "p",
     ]);
     expect(byLabel.get("exec:codex:resume")).toEqual([
       "codex", "exec", "resume", "--skip-git-repo-check", "--json",
-      "-c", "sandbox_mode=workspace-write", "t1", "-",
+      "t1", "-",
     ]);
     expect(byLabel.get("exec:agy:stream")).toEqual([
       "agy", "--sandbox", "--model", "gemini-4-carbon-high",

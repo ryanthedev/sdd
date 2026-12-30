@@ -6,14 +6,14 @@ The load-bearing distinction: **a harness that shows up in `list_adapters` with 
 
 ## Capability table
 
-SDD emits no permission-bypass flags (`--dangerously-skip-permissions`, `--yolo`, `--auto-approve`, `--always-approve`, etc.) and lets each harness enforce its own configured permissions and native sandbox (`codex` keeps `--sandbox workspace-write`; `agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval which SDD does not set). The former `readOnly` mode has been removed (`read_only_removed`). For reviews, use `profile: "review"` or `ensemble` (advisory instruction, not enforcement). Whether two jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
+SDD emits no permission-bypass flags (`--dangerously-skip-permissions`, `--yolo`, `--auto-approve`, `--always-approve`, etc.) and lets each harness enforce its own configured permissions and native sandbox (`agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval which SDD does not set). The former `readOnly` mode has been removed (`read_only_removed`). For reviews, use `profile: "review"` or `ensemble` (advisory instruction, not enforcement). Whether two jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
 
 ### Agent harnesses
 
 | Adapter | Provider / CLI | PATH binary | What it's for | Auth requirement |
 |---|---|---|---|---|
 | `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; native Claude permissions; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
-| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); runs `--sandbox workspace-write` (or `-c sandbox_mode=workspace-write` on resume); supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
+| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); uses Codex permissions on fresh and resumed jobs; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
 | `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; native grok permissions; supports `model` (live via `list_models`) and `addDir` | `XAI_API_KEY` env var |
 | `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; `kimi -p` applies its own automatic approval (SDD sets no approval flag); supports `model` (`-m`) and `addDir` | `MOONSHOT_API_KEY` env var |
 | `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; native qwen permissions | `DASHSCOPE_API_KEY` env var |
@@ -51,7 +51,7 @@ Orchestrated by the [`video-ingest`](../../video-ingest/SKILL.md) skill — read
 
 `codex`, `grok`, `kimi`, `qwen`, and `mistral` are **interchangeable second-opinion harnesses**. They share the same output contract — a `VERDICT:` line plus a `## Findings` section — so any one of them can stand in for another, and they fan out cleanly in parallel for an *ensemble* review: dispatch several against the same target in one turn, then `wait` on the batch and compare their findings.
 
-Review is an advisory instruction, not permission enforcement: each harness enforces its own configured permissions and native sandbox (`codex` runs under `--sandbox workspace-write`; `kimi -p` applies its own automatic approval) and could still write to the tree if its permissions allow it. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
+Review is an advisory instruction, not permission enforcement: each harness enforces its own configured permissions and native sandbox (`kimi -p` applies its own automatic approval) and could still write to the tree if its permissions allow it. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
 
 They differ along two axes:
 
@@ -87,7 +87,7 @@ Three harnesses resume their own vendor session, which is what the `session` too
 | Harness | How a later turn resumes | Limits |
 |---|---|---|
 | `claude` | `--resume <id>`; a fixed new id via `--session-id`; `--fork-session` to branch | Setting both a new id and a resume id needs `forkSession` |
-| `codex` | `codex exec resume <id>` (JSONL output carries the thread id) | Sandbox is passed as `-c sandbox_mode=…` on resume |
+| `codex` | `codex exec resume <id>` (JSONL output carries the thread id) | Codex controls permissions on resume |
 | `agy` (`default` kind) | `--conversation <id>` with `--output-format json` (verified agy 1.6.1) | agy picks the id itself: `sessionId` and `forkSession` are refused. `image`/`vision` stay stateless |
 
 One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without the daemon, `session(action:"turn")` still resumes in-process (`mode: "standalone"`), but its state dies with the server.
