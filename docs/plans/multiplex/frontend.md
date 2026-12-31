@@ -42,9 +42,11 @@ Show Independent answers with a completed count, then Open discussion. Keep Ment
 
 ### Membership, work and emergency controls
 
-- Invite opens with Fresh session selected. Existing session shows the exact agent, origin, provider, prior context risk and active work. Conversion previews who can access earlier posts and files. Explain that participants search history on demand.
+- Invite opens with Fresh session selected. Existing session shows the exact agent, origin, provider, prior context risk and active work. Conversion previews who can access earlier posts and files. Show inherited Omni permissions and cross-Loop search access. Explain that history is retrieved on demand.
 - Show active assignments separately from typing. “Nothing to add” must never look like “Task complete”. Surface budget remaining, blocked questions and the reason work stopped. A nomination card lets the user appoint, decline or replace a leader.
 - Keep **Stop all** visible even with the drawer open. Place **Stop [name]** beside each active member, with direct keyboard access. Use the distinct seat label when two agents share a name. Show stopping, stopped, failed and unknown per member. Never collapse partial failure into success.
+- Show assignments with the leader and assignee named. Nest delegated jobs under the responsible participant. Subagents have no roster entry or mention target. Surface unresolved child cancellations alongside the parent.
+- Place **Remove from room** in the user’s member menu, separate from Stop. Show affected assignments and retained contributions. A removed leader leaves the role vacant.
 - Show the opening countdown, configured deadline and excluded names. Mark whose reply has priority after a mention. Offer all four pin types and show the source version on revisions and forks.
 - **Clear context for everyone** previews affected sessions, active work and retained searchable history. Show completion per member. Preserve chat, pins, attachments and public reply links.
 

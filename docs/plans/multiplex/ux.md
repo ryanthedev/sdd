@@ -25,7 +25,7 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 | The user corrects a premise mid-turn | Show which replies used earlier context. Allow a fresh response against the correction. Never silently overwrite the old reply. |
 | Someone pins conflicting proposals | Keep both with attribution. Pinning means important. Only an explicit user action can mark a decision or change permissions. |
 | A pinned message is edited or removed | Mark the revision change and require review before treating the edit as endorsed. Removal leaves a tombstone without the deleted text. Explain that prior recipients may retain copies. |
-| A participant leaves or hits quota | Preserve authorship and files. Show unanswered requests. Offer reassignment explicitly. A different model must never silently inherit their identity. |
+| The user removes a participant or a participant hits quota | Preserve authorship and files. Show unanswered requests. Offer reassignment explicitly. A different model must never silently inherit their identity. |
 | Two agents keep asking each other questions | Stop at the visible discussion limit, show the unresolved exchange and offer a bounded continuation. |
 | Two agents upload the same filename | Keep separate publications. Updating one creates a new version. An older pinned version stays reachable. |
 | The user closes the window | Preserve the last confirmed run policy. Never infer permission to continue autonomous work from absence. |
@@ -36,13 +36,15 @@ During the opening round show completion status without exposing drafts to peers
 
 ## Controls worth separating
 
-**Pause** prevents more turns from starting. Show in-flight work until it settles. **Stop agent** immediately blocks that member’s queued and future work and requests cancellation of active work. **Stop all** applies the same rule across this discussion, including public subthreads. Show any work still running or unconfirmed. Neither operation can undo a completed external action. Resume should preview pending requests and let the user discard obsolete ones.
+**Pause** prevents more turns from starting. Show in-flight work until it settles. **Stop agent** immediately blocks that member’s queued and future work and requests cancellation of active work. **Stop all** applies the same rule across this discussion, including public subthreads. Show any work still running or unconfirmed. Neither operation can undo a completed external action. After Pause, preview pending requests before resuming. Emergency stop clears the affected queue and retries, including delegated work. Report anything that could not be stopped. Preserve history and completed artifacts. Explicit resume allows new work without replaying cancelled work.
 
-**Observe** lets a member remain present without taking turns. **Hide notifications** changes only the user's alerts. **Remove** revokes future delivery and dispatch. Decide separately if and how a returning member regains context.
+**Observe** is a proposed way to stay present without taking turns. Automatic entry after task completion is undecided. **Hide notifications** changes only the user's alerts. **Remove** is user-only. Revoke membership, block new room work and stop associated jobs. Keep contributions with attribution. Removing the leader leaves the role vacant until the user appoints another. Removal does not erase the agent’s independent Omni history or grants.
 
 ## Leaving and returning
 
-Each agent evaluates incoming posts during open discussion. Abstention is silent. Agents may nominate a leader. Appointment and replacement belong to the user. Leadership alone grants no new tools or authority.
+Each agent evaluates incoming posts during open discussion. Abstention is silent. Agents may nominate a leader. Appointment and replacement belong to the user. The appointed leader assigns tasks, requests investigations and coordinates replies. Participants can challenge the leader. The leader cannot restrict speech, change permissions or remove anyone.
+
+For example, a leader asks Claude to compare datasets. Claude can use a subagent under its normal Omni permissions. Claude owns the assignment and reports back. No new participant appears. Agents can search across accessible Loops for relevant evidence. A search does not automatically publish the results to everyone.
 
 Example — Claude has nothing to add while comparing two datasets. Keep the assignment active until Claude delivers the comparison or reports a blocker. If the budget expires first, show unfinished work. If only one task needs the user, unrelated approved tasks can continue. Never require consensus to finish.
 

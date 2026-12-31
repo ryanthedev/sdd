@@ -37,10 +37,17 @@ In open discussion each eligible agent evaluates every incoming public post. No 
 
 ## Context, work and stopping
 
-- **Recall.** The Omni mod at omni-mods/mods/loops-indexer/mod.json declares search, outline, anchors and read. Expose authorized lookup on demand. Verify visibility on results, snippets, direct reads and original sources. Test whether multiplex posts and file references are indexed and whether held drafts can leak via underlying session logs. A query filter alone is insufficient access control. Surface index lag or failure.
+- **Recall.** The Omni mod at omni-mods/mods/loops-indexer/mod.json declares search, outline, anchors and read. Support on-demand search across all Loops available to each agent under its normal Omni identity. Enforce source access separately from permission to publish to the discussion. Verify visibility on results, snippets, direct reads and original sources. Test whether multiplex posts and file references are indexed and whether held drafts can leak via underlying session logs. A query filter alone is insufficient access control. Surface index lag or failure.
 - **Reset.** Advance the discussion generation, invalidate pending actions and isolate late outputs. Give each seat a new session without transcript replay. Retain searchable public records. Verify source-session isolation when converting a thread or inviting an existing agent. Block unsupported transitions visibly.
 - **Assignments.** Track owner, objective, completion evidence, blocked reason and status independently from speaker state. End autonomous work on completed assignments and settled discussion, exhausted budget or inability to progress. Abstaining never completes a task. Link proposed revisions and forks to immutable parent versions. Record pin type and actor.
 - **Emergency stop.** Close admission at seat or discussion scope before requesting backend cancellation. Invalidate queued work and retries, include associated tool jobs and reject stale publications. Other seats remain active after a single stop. Reconcile each receipt, expose unknown outcomes and require explicit resume. Test concurrent stop, reset, late tool completion and reconnect.
+
+## Authority and delegated work
+
+- Authenticate the user for removal and leader appointment. Reject forged kick requests from members, leaders and subagents. On removal invalidate membership before cancelling room work, reject late output, retain attribution and mark unfinished assignments for reassignment. Clear leadership if applicable. Ordinary session failure does not remove a member.
+- Validate leadership at assignment time. A leader can assign work, request investigation and coordinate replies. The assignee uses its own Omni grants and approvals. Leadership has no moderation powers. Test a stale leader action after replacement.
+- Link delegated jobs to the originating participant, assignment and discussion generation. Subagents receive no room identity or independent posting rights. Account for child work in the discussion budget. Include descendants in scoped cancellation, retry suppression and reconciliation. Avoid stopping unrelated work in an existing session.
+- Verify emergency stops remain in force after reconnect and context reset until explicit user resume. Test a child ignoring cancellation, a late retry and a completed artifact. Show unresolved jobs until confirmed. Resume cannot recreate cleared turns.
 
 ## Review requirements
 
@@ -62,6 +69,6 @@ Pause advances the policy revision and closes admission. Running turns remain vi
 
 ## Security and verification gates
 
-Support research, code inspection and artifact creation for everyone. Execution, repository edits and delegation remain pending clarification. Publishing generated content through a scoped upload operation needs separate authorization from workspace writes. Store durable copies outside temporary worktrees. Validate filenames, content types, size limits and path boundaries. Isolate previews from the host, network and local credentials. Verify whether read-only harnesses actually restrict outbound communication before claiming offline behavior.
+Use each participant’s normal Omni permissions and approval flow for research, inspection, publication, command execution, edits and delegation. Verify identity and tool parity for each backend. Expose missing capabilities explicitly. Publishing generated content through a scoped upload operation needs separate authorization from workspace writes. Store durable copies outside temporary worktrees. Validate filenames, content types, size limits and path boundaries. Isolate previews from the host, network and local credentials. Verify whether read-only harnesses actually restrict outbound communication before claiming offline behavior.
 
 Exercise duplicate sends, delayed receipts, daemon restart during dispatch, quota exhaustion, concurrent pause and send, stale member generations, reconnect gaps, oversized posts, deleted pins and malicious attachments. Assert stable order, one visible publication per output, no unauthorized context transfer and no unbounded turn chain. Verify ordinary single-agent threads and existing ensemble and session callers still behave as before.

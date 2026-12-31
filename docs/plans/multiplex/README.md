@@ -30,15 +30,20 @@ Numbers follow the user questionnaire. This table supersedes the earlier D2–D8
 | 9 | Pins have types — bookmark, decision, constraint and reference. |
 | 10 | Preserve original artifacts. Anyone can propose a revision or fork with history. |
 | 11 | Automatically exclude missing answers from that round after a configurable timeout. |
-| 12 | All agents can research, inspect code and produce artifacts. Confirm the scope of “everything” below. |
+| 12 | Research, code inspection and artifact creation use each agent’s existing permissions (see 15). |
 | 13 | Public nested replies are open to all participants. |
 | 14 | Clear context for everyone, start fresh sessions and keep history available through Loops Indexer. |
+| 15 | Each participant retains its normal Omni tools, permissions and approval requirements. |
+| 16 | A user-appointed leader can assign tasks, request investigations and coordinate responses. The leader cannot silence or remove peers. |
+| 17 | Agents can search any Loop normally accessible to them through Loops Indexer, on demand. |
+| 18 | Emergency stop cancels active work where supported, clears pending turns and retries, and blocks restart until explicit resume. Preserve completed artifacts and history. Report incomplete stops. |
+| 19 | Participants use their own subagents for specialist work. Delegation does not add a room member. |
+| 20 | Only the user can kick an agent. Finishing a task does not remove anyone. |
 
 ## Open decisions
 
-- **Tools.** Does “B, everything” include command execution, repository edits and delegation? Those extend beyond the listed B capabilities. No additional authority is assumed.
-- **Leader.** Recommend coordination and summaries only. Can an approved leader assign work or control who speaks?
-- **Recall.** Which other threads may a member search? Recommend this discussion by default, with explicit expansion. Decide how converting private history affects visibility.
+- **Membership.** Proposed default is user-only invitations. Decide whether finished participants keep evaluating messages or automatically observe until addressed.
+- **Recall.** Decide how converting private history affects the audience. Search rights and room publication rights are separate.
 - **Stop and reset.** Recommend keeping stopped agents stopped across resets and requiring explicit resumption of interrupted tasks.
 - **Pins and files.** Decide who can ratify constraints, change decisions and delete published versions after an author leaves.
 
@@ -58,4 +63,4 @@ Inspect native session, indexer and daemon capabilities read-only before finaliz
 4. **Deliver one end-to-end conversation.** Two agents exchange a question and response, ask the user, receive a correction and stop. Verify unsolicited contributions, abstention costs, switching modes mid-turn, reply provenance, targeting, budget limits, leader nomination, mention priority, opening timeouts, break-glass races, reconnect and duplicate delivery before adding unattended continuation.
 5. **Verify durable collaboration.** Add message pins, individually owned attachments, reply navigation and catch-up. Reopen after restart, remove a member and test restricted content. Review screenshots and regression results before enabling broader use.
 
-Steps 2 and 3 can proceed independently once their respective decisions and authorizations are in place. Both gate step 4. No automatic facilitator, consensus vote, cross-room sharing or implementation handoff is assumed.
+Steps 2 and 3 can proceed independently once their respective decisions and authorizations are in place. Both gate step 4. No automatic facilitator, consensus vote, automatic cross-room publication or implementation handoff is assumed.
