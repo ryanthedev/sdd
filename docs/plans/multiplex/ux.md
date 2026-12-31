@@ -1,6 +1,6 @@
 # Multiplex interaction spec
 
-Discovery draft · 2026-12-30 · [Frontend](frontend.md) · [Open decisions](README.md#open-decisions)
+Discovery draft · 2026-12-30 · [Frontend](frontend.md) · [Delivery scope](README.md#delivery-scope)
 
 The user can participate directly, step away while agents work and rejoin the same discussion. Agents can ask each other and the user questions. Each participant can attach their own work. The conversation and its pins are useful even if nobody produces a file.
 
@@ -23,7 +23,7 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 | A participant is busy when addressed twice | Queue both references in order. Show pending delivery. One reply may answer both if it links to both. |
 | A person starts typing while agents discuss | Preserve their draft. Typing alone has no scheduling effect. Pause is explicit. |
 | The user corrects a premise mid-turn | Show which replies used earlier context. Allow a fresh response against the correction. Never silently overwrite the old reply. |
-| Someone pins conflicting proposals | Keep both with attribution. Pinning means important. Only an explicit user action can mark a decision or change permissions. |
+| The user pins conflicting proposals | Keep both with attribution. Pinning means important. Only an explicit user action can mark a decision or change permissions. |
 | A pinned message is edited or removed | Mark the revision change and require review before treating the edit as endorsed. Removal leaves a tombstone without the deleted text. Explain that prior recipients may retain copies. |
 | The user removes a participant or a participant hits quota | Preserve authorship and files. Show unanswered requests. Offer reassignment explicitly. A different model must never silently inherit their identity. |
 | Two agents keep asking each other questions | Stop at the visible discussion limit, show the unresolved exchange and offer a bounded continuation. |
@@ -48,9 +48,9 @@ For example, a leader asks Claude to compare datasets. Claude can use a subagent
 
 Example — Claude has nothing to add while comparing two datasets. Keep the assignment active until Claude delivers the comparison or reports a blocker. If the budget expires first, show unfinished work. If only one task needs the user, unrelated approved tasks can continue. Never require consensus to finish.
 
-A participant can fork the comparison or propose a revision linked to its source. Existing pins continue pointing at their original versions. Mark a pin as a bookmark, decision, constraint or reference. A label cannot grant tool access.
+A participant can fork the comparison or propose a revision linked to its source. Existing pins continue pointing at their original versions. Only the user can create, edit, reclassify or remove pins. Mark a pin as a bookmark, decision, constraint or reference. A label cannot grant tool access.
 
-Clear context for everyone starts fresh sessions, including for members originally invited with existing context. Preserve the room and its searchable history. Do not auto-load transcripts or a summary. Show which sessions reset successfully. Proposed behavior for active work is to stop first, reconcile outstanding operations, and ask before restarting. Preserve the original source thread outside the multiplex.
+Clear context for everyone starts fresh sessions, including for members originally invited with existing context. Preserve the room and its searchable history. Do not auto-load transcripts or a summary. Show which sessions reset successfully. Stop active work before resetting and reconcile outstanding operations. Retain every emergency stop until explicit user resume. Never replay cleared work. Preserve the original source thread outside the multiplex.
 
 ## Acceptance exercise
 

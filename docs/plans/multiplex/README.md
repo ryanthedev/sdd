@@ -1,6 +1,6 @@
 # Multiplex planning
 
-Working drafts · 2026-12-30 · Discovery only. No implementation authorized.
+2026-12-31 · Final independent review followed by o3b implementation authorized.
 
 **Goal** — Let people and agents plan together in a chat, question one another, leave and return, pin important messages and share individually authored artifacts. No shared document is required or maintained.
 
@@ -42,11 +42,12 @@ Numbers follow the user questionnaire. This table supersedes the earlier D2–D8
 | 21 | Only the user can invite participants in the initial release. Delegation remains separate. |
 | 22 | Agents remain active after finishing a task. They can silently abstain. Only the user switches them to observer mode. |
 | 23 | On conversion the shared feed starts at conversion. Agents retain on-demand Loops Indexer access under their existing permissions. |
+| 24 | Only the user can create, edit, classify or remove any pin, including decisions and constraints. |
+| 25 | Emergency stops survive context resets. Only explicit user resume can enable new work. Cleared work stays cancelled. |
 
-## Open decisions
+## Delivery scope
 
-- **Stop and reset.** Recommend keeping stopped agents stopped across resets and requiring explicit resumption of interrupted tasks.
-- **Pins and files.** Decide who can ratify constraints, change decisions and delete published versions after an author leaves.
+Build in the existing native Omni chat and Loops surfaces. Keep existing session controls accessible per participant. Preserve history and published versions on removal. Pin authority grants no new file deletion rights. See [native previews](frontend.md#native-previews).
 
 ## Independent reviews of f41f3cc
 
@@ -58,9 +59,9 @@ Fable and Carbon both identified missing agent actions, visibility boundaries, r
 
 Inspect native session, indexer and daemon capabilities read-only before finalizing the integration. Defer final UI sign-off until the runtime proof in step 3.
 
-1. **Resolve participation and trust.** Resolve open decisions. Map speakers, readers and tool permissions for conversion, invitation, mentions, nested replies, removal and reset.
-2. **Validate the interface.** After design authorization, prototype the frontend fixtures with simulated events. Compare live participation and unattended return. Capture desktop and narrow screenshots. Check the acceptance exercise in the UX draft.
-3. **Prove the runtime boundary.** After implementation authorization, verify native conversation and SDD session identity, channel eligibility, scoped index retrieval, group reset, per-agent and room cancellation and upload isolation. Choose one owner per turn. Document any missing host capabilities before building dependent controls.
+1. **Resolve participation and trust.** Map speakers, readers and tool permissions for conversion, invitation, mentions, nested replies, removal and reset.
+2. **Validate the interface.** Prototype the frontend fixtures with simulated events. Compare live participation and unattended return. Capture desktop and narrow screenshots. Check the acceptance exercise in the UX draft.
+3. **Prove the runtime boundary.** Verify native conversation and SDD session identity, channel eligibility, scoped index retrieval, group reset, per-agent and room cancellation and upload isolation. Choose one owner per turn. Document any missing host capabilities before building dependent controls.
 4. **Deliver one end-to-end conversation.** Two agents exchange a question and response, ask the user, receive a correction and stop. Verify unsolicited contributions, abstention costs, switching modes mid-turn, reply provenance, targeting, budget limits, leader nomination, mention priority, opening timeouts, break-glass races, reconnect and duplicate delivery before adding unattended continuation.
 5. **Verify durable collaboration.** Add message pins, individually owned attachments, reply navigation and catch-up. Reopen after restart, remove a member and test restricted content. Review screenshots and regression results before enabling broader use.
 

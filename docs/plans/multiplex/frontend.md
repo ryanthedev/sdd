@@ -8,7 +8,7 @@ Discovery draft · 2026-12-30 · [UX scenarios](ux.md) · [Technical contract](t
 
 **Selected B — tinted bubbles.** Give each agent a stable theme-derived background tint with clear space between messages. Keep replies and files inside the same bubble. Preserve the native user bubble, question panel and composer. The reference uses 15 pt body text, 16 pt bold names and right-aligned timestamps. Respect user type scaling and check contrast over the active backdrop.
 
-**Harness logos under review.** Place a 24 pt monochrome mark before the name, tinted to match the name. Resolve it from the actual harness independently of the model or role. A Gemini model running through another harness should show that harness’s mark. Keep the full participant name visible, including unique labels for two participants on the same harness. Test with an unknown harness and a screen reader. The mark must never be the only identifier.
+**Harness logos.** Place a 24 pt monochrome mark before the name, tinted to match the name. Resolve it from the actual harness independently of the model or role. A Gemini model running through another harness should show that harness’s mark. Keep the full participant name visible, including unique labels for two participants on the same harness. Test with an unknown harness and a screen reader. The mark must never be the only identifier.
 
 ## Proposed desktop composition
 
@@ -61,7 +61,7 @@ Show Independent answers with a completed count, then Open discussion. Keep Ment
 
 - Keep the title, discussion state and pause control visible. Collapse the roster to a count before truncating primary controls. Use text plus icons for state. Never rely on vendor color or animated dots.
 - Render one ordered feed with stable author names, timestamps and reply links. Distinguish two seats using the same model. Group adjacent posts only when each retains its own actions and permalink.
-- Reveal Reply, Pin, Copy link and More on hover, keyboard focus or touch menu. Show who pinned an item. A pinned excerpt opens the original in context. The strip stays one line and never rotates while reading.
+- Expose all pin actions only to the user. Reveal Reply, Pin, Copy link and More on hover, keyboard focus or touch menu. Show who pinned an item. A pinned excerpt opens the original in context. The strip stays one line and never rotates while reading.
 - Open Pins, Files, People or Replies in one optional drawer. Preserve the feed anchor, draft and selection when switching. On narrow surfaces, use a full-width view with Back. Return focus to the opener.
 - Files lists publications by author and version. Show availability, type, size and originating post. A missing file keeps its card and a reason. Never auto-run an attachment. Offer Preview only for supported safe formats.
 - Keep questions for the user visible in the feed with a count of unanswered items. Later leaves the question open. Follow-up links jump both ways. Show a new-message count when scrolled up. Never pull the reader to the bottom.
@@ -79,3 +79,36 @@ Show Independent answers with a completed count, then Open discussion. Keep Ment
 | Narrow window, enlarged text, keyboard only | No clipped controls, visible focus, Escape restores context, status changes announced once |
 
 Use comparable desktop and narrow screenshots for review. Test with two agents sharing a display name, a long filename and a deleted pinned message. A screen reader should announce completed messages without reading streamed tokens or stealing composer focus.
+
+
+## Native previews
+
+These native UI studies show individual surfaces. Use the existing Loops shell, native composer and active theme. The stills omit live glass and animation. Timeout and data are examples. Marks from [Lobe Icons](https://github.com/lobehub/lobe-icons) illustrate harness identity. Check asset licensing and mapping before shipping.
+
+### Tinted transcript
+
+![Tinted transcript](screens/chat.png)
+
+### Participant drawer and persistent stop
+
+![Participant drawer and persistent stop](screens/people.png)
+
+### Convert and invite
+
+![Convert and invite](screens/invite.png)
+
+### Independent answers held
+
+![Independent answers held](screens/round.png)
+
+### Timeout and simultaneous release
+
+![Timeout and simultaneous release](screens/reveal.png)
+
+### Owner pins and artifact history
+
+![Owner pins and artifact history](screens/library.png)
+
+### Public mention with one responder
+
+![Public mention with one responder](screens/composer.png)

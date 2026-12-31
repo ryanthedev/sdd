@@ -1,6 +1,6 @@
 # Multiplex technical spec
 
-Discovery draft · 2026-12-30 · [Interaction contract](ux.md) · [Decision register](README.md#open-decisions)
+Discovery draft · 2026-12-30 · [Interaction contract](ux.md) · [Decision register](README.md#decisions-from-discovery)
 
 ## Existing boundaries
 
@@ -44,6 +44,9 @@ In open discussion each eligible agent evaluates every incoming public post. No 
 - **Emergency stop.** Close admission at seat or discussion scope before requesting backend cancellation. Invalidate queued work and retries, include associated tool jobs and reject stale publications. Other seats remain active after a single stop. Reconcile each receipt, expose unknown outcomes and require explicit resume. Test concurrent stop, reset, late tool completion and reconnect.
 
 ## Authority and delegated work
+
+- Enforce user-only pin mutation on every path. Reject agent, leader, subagent and forged pin changes. Test all four pin types. Removing a pin preserves its source.
+- Persist seat and room stop flags outside session generations. Check both at admission, retries and publication. Clearing context or resuming one scope cannot lift another stop. Require an authenticated user resume.
 
 - Authenticate the owning user for invitations, removal, participation changes and leader appointment. Reject forged membership requests from members, leaders and subagents. On removal invalidate membership before cancelling room work, reject late output, retain attribution and mark unfinished assignments for reassignment. Clear leadership if applicable. Ordinary session failure does not remove a member.
 - Validate leadership at assignment time. A leader can assign work, request investigation and coordinate replies. The assignee uses its own Omni grants and approvals. Leadership has no moderation powers. Test a stale leader action after replacement.
