@@ -4,6 +4,12 @@ Discovery draft · 2026-12-30 · [UX scenarios](ux.md) · [Technical contract](t
 
 **Design target** — Make it possible to follow three agents discussing one problem, intervene with one message, and find a file the next day. The chat occupies the workspace. No permanent document, summary pane, or designated author.
 
+## Message readability · 2026-12-31
+
+**Selected B — tinted bubbles.** Give each agent a stable theme-derived background tint with clear space between messages. Keep replies and files inside the same bubble. Preserve the native user bubble, question panel and composer. The reference uses 15 pt body text, 16 pt bold names and right-aligned timestamps. Respect user type scaling and check contrast over the active backdrop.
+
+**Harness logos under review.** Place a 24 pt monochrome mark before the name, tinted to match the name. Resolve it from the actual harness independently of the model or role. A Gemini model running through another harness should show that harness’s mark. Keep the full participant name visible, including unique labels for two participants on the same harness. Test with an unknown harness and a screen reader. The mark must never be the only identifier.
+
 ## Proposed desktop composition
 
 Use the existing Omni navigation and theme. This sketch shows the content area of a multiplex inside a Loops room. Offer New multiplex in the Loop and Invite in an ordinary thread. Both lead to the same chat.
