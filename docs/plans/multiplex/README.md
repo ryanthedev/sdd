@@ -39,11 +39,12 @@ Numbers follow the user questionnaire. This table supersedes the earlier D2–D8
 | 18 | Emergency stop cancels active work where supported, clears pending turns and retries, and blocks restart until explicit resume. Preserve completed artifacts and history. Report incomplete stops. |
 | 19 | Participants use their own subagents for specialist work. Delegation does not add a room member. |
 | 20 | Only the user can kick an agent. Finishing a task does not remove anyone. |
+| 21 | Only the user can invite participants in the initial release. Delegation remains separate. |
+| 22 | Agents remain active after finishing a task. They can silently abstain. Only the user switches them to observer mode. |
+| 23 | On conversion the shared feed starts at conversion. Agents retain on-demand Loops Indexer access under their existing permissions. |
 
 ## Open decisions
 
-- **Membership.** Proposed default is user-only invitations. Decide whether finished participants keep evaluating messages or automatically observe until addressed.
-- **Recall.** Decide how converting private history affects the audience. Search rights and room publication rights are separate.
 - **Stop and reset.** Recommend keeping stopped agents stopped across resets and requiring explicit resumption of interrupted tasks.
 - **Pins and files.** Decide who can ratify constraints, change decisions and delete published versions after an author leaves.
 
