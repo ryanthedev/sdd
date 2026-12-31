@@ -6,10 +6,10 @@ Discovery draft · 2026-12-30 · [UX scenarios](ux.md) · [Technical contract](t
 
 ## Proposed desktop composition
 
-Use the existing Omni navigation and theme. This sketch shows the content area of a multiplex inside a Loops room. The exact placement is open in [the plan](README.md#open-decisions).
+Use the existing Omni navigation and theme. This sketch shows the content area of a multiplex inside a Loops room. Offer New multiplex in the Loop and Invite in an ordinary thread. Both lead to the same chat.
 
 ~~~text
- Training a local model             Pins 2   Files 3   People 4   Pause
+ Training a local model             Pins 2   Files 3   People 4   Pause   Stop all
  Open discussion ▾     Switch to Mentions only
  You   Claude · writing   Codex · idle   Gemini · waiting for you
  ─────────────────────────────────────────────────────────────────────
@@ -39,6 +39,14 @@ Use the existing Omni navigation and theme. This sketch shows the content area o
 ### Speaking controls
 
 Show Independent answers with a completed count, then Open discussion. Keep Mentions only available throughout. Distinguish waiting for an opening answer from a failed participant. In Mentions only, preview each requested responder or show “Post without requesting a reply”. Keep Pause separate. Offer Ask independently in the composer for subsequent questions. Add a Questions filter that opens unresolved replies directly. Mark posts and file versions based on superseded premises.
+
+### Membership, work and emergency controls
+
+- Invite opens with Fresh session selected. Existing session shows the exact agent, origin, provider, prior context risk and active work. Conversion previews who can access earlier posts and files. Explain that participants search history on demand.
+- Show active assignments separately from typing. “Nothing to add” must never look like “Task complete”. Surface budget remaining, blocked questions and the reason work stopped. A nomination card lets the user appoint, decline or replace a leader.
+- Keep **Stop all** visible even with the drawer open. Place **Stop [name]** beside each active member, with direct keyboard access. Use the distinct seat label when two agents share a name. Show stopping, stopped, failed and unknown per member. Never collapse partial failure into success.
+- Show the opening countdown, configured deadline and excluded names. Mark whose reply has priority after a mention. Offer all four pin types and show the source version on revisions and forks.
+- **Clear context for everyone** previews affected sessions, active work and retained searchable history. Show completion per member. Preserve chat, pins, attachments and public reply links.
 
 ### Reading and acting
 

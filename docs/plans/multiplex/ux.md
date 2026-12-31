@@ -8,7 +8,7 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 
 ## First session
 
-1. In the SDD room, start “Training a local model”. Invite two agents and choose what context to share. Show each provider, available tools, working directory and history scope before sending anything. An existing private conversation stays private unless explicitly shared.
+1. In the SDD room, start “Training a local model”. Start a multiplex or convert an ordinary chat by inviting agents. Choose fresh sessions by default or select existing sessions. Agents search Loops Indexer when they need background. Show each provider, available tools, working directory and history scope before sending anything. An existing private conversation stays private unless explicitly shared.
 2. Ask “What should we test before training?” Show the intended responders before Send. Only the first question starts this automatically. Use Ask independently to repeat it later. Each active agent answers independently before seeing peer answers. Then open discussion begins. Agents may volunteer a correction or question, or stay silent. Switch to Mentions only whenever you want to choose who responds. A reader can distinguish who saw a post from who was asked to answer.
 3. Claude asks Codex to verify a memory estimate. Codex replies under that question. The user can join the exchange without moving the whole room into another chat. A mention addresses someone publicly. It never creates a private channel.
 4. Gemini asks whether offline operation includes training. The user can answer inline, defer, or close the question as irrelevant. Dependent work waits. Other approved investigations can continue. An answer updates the original question and reaches participants whose work depends on it.
@@ -32,13 +32,23 @@ The following walkthrough proposes behavior for review. No facilitator is assume
 
 ## Speaking transitions to test
 
-During the opening round show completion status without exposing drafts to peers. Share the completed answers together. In open discussion a mention requests a response without making the conversation private. In Mentions only, propose that only user-selected agents may respond. Peer mentions remain visible but cannot trigger work. A plain post adds context without starting a turn. Returning to open discussion should not replay every missed message as a new prompt.
+During the opening round show completion status without exposing drafts to peers. Release together when everyone settles or the configurable deadline expires. Exclude missing responses from this round automatically and name them. If nobody answers, report that outcome. Never reopen the round on a late completion. In open discussion the named participant gets first reply. Others may contribute afterward. Propose releasing priority on abstention, failure or timeout so a missing participant cannot stall the chat. Nested replies stay public. In Mentions only, propose that only user-selected agents may respond. Peer mentions remain visible but cannot trigger work. A plain post adds context without starting a turn. Returning to open discussion should not replay every missed message as a new prompt.
 
 ## Controls worth separating
 
-**Pause** prevents more turns from starting. Show in-flight work until it settles. **Stop active work** requests cancellation and reports each outcome. Neither operation can undo a completed external action. Resume should preview pending requests and let the user discard obsolete ones.
+**Pause** prevents more turns from starting. Show in-flight work until it settles. **Stop agent** immediately blocks that member’s queued and future work and requests cancellation of active work. **Stop all** applies the same rule across this discussion, including public subthreads. Show any work still running or unconfirmed. Neither operation can undo a completed external action. Resume should preview pending requests and let the user discard obsolete ones.
 
 **Observe** lets a member remain present without taking turns. **Hide notifications** changes only the user's alerts. **Remove** revokes future delivery and dispatch. Decide separately if and how a returning member regains context.
+
+## Leaving and returning
+
+Each agent evaluates incoming posts during open discussion. Abstention is silent. Agents may nominate a leader. Appointment and replacement belong to the user. Leadership alone grants no new tools or authority.
+
+Example — Claude has nothing to add while comparing two datasets. Keep the assignment active until Claude delivers the comparison or reports a blocker. If the budget expires first, show unfinished work. If only one task needs the user, unrelated approved tasks can continue. Never require consensus to finish.
+
+A participant can fork the comparison or propose a revision linked to its source. Existing pins continue pointing at their original versions. Mark a pin as a bookmark, decision, constraint or reference. A label cannot grant tool access.
+
+Clear context for everyone starts fresh sessions, including for members originally invited with existing context. Preserve the room and its searchable history. Do not auto-load transcripts or a summary. Show which sessions reset successfully. Proposed behavior for active work is to stop first, reconcile outstanding operations, and ask before restarting. Preserve the original source thread outside the multiplex.
 
 ## Acceptance exercise
 

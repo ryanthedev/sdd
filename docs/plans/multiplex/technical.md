@@ -15,9 +15,9 @@ The integration gap is mapping a durable discussion member to an executable sess
 
 ## Proposed ownership
 
-Omni owns the visible discussion, authorization, ordering, pins, attachment catalog and turn policy. A single coordinator decides which pending requests may start. SDD runs explicitly addressed turns using one durable daemon session per discussion member. Keep ensemble available for independent one-shot comparisons. Do not schedule the same request through both an Omni nudge and SDD.
+Omni owns the visible discussion, authorization, ordering, pins, attachment catalog and turn policy. A single coordinator decides which pending requests may start. For SDD-backed members, run evaluations and assigned work through a durable daemon session per member. Keep ensemble available for independent one-shot comparisons. Do not schedule the same request through both an Omni nudge and SDD.
 
-Alternative to test first if existing live agents must join with their history intact — use native Omni conversations as the participants and reserve SDD for delegated work. This preserves existing conversation identity but requires equivalent turn tracking, pause and recovery across harnesses. Never assume an SDD session can resume an Omni conversation by copying an ID.
+Existing live agents must be selectable. Test native Omni conversations as participants with SDD for delegated work. This preserves existing conversation identity but requires equivalent turn tracking, pause and recovery across harnesses. Never assume an SDD session can resume an Omni conversation by copying an ID.
 
 ## Minimum records
 
@@ -31,7 +31,16 @@ Alternative to test first if existing live agents must join with their history i
 
 Freeze eligible participants and shared input at opening. Withhold peer answers, file publications and derived notifications until release. Verify isolation for shared workspaces and native messaging before claiming independence. Report missing participants explicitly. A mode change increments the policy revision and rechecks queued work before it starts.
 
-Open discussion needs a bounded way to notice relevant messages. Compare batched opportunities to respond or abstain against a routing model that selects speakers. Measure missed contributions, duplicate replies and paid silent turns. Count selection calls against the budget. Mentions only disables unsolicited scheduling. Decide how to handle in-flight output when switching.
+Release completed answers together when all settle or the configurable deadline expires. Persist the deadline across restart. Exclude overdue seats for that round only. Hold late results outside public history. A switch to Mentions only must suppress automatic open discussion.
+
+In open discussion each eligible agent evaluates every incoming public post. No routing model selects a subset. Track evaluation by member generation and post ID. Serialize busy members without losing posts. A silent abstention creates no public event. Count evaluations against the visible budget. For N active agents an agent-authored post can require N−1 evaluations even if nobody speaks. Budget exhaustion must surface pending work. For a mention, hold peer replies until the named seat responds or priority expires. Mentions only suppresses unsolicited turns. Nominations require user confirmation and never elevate grants.
+
+## Context, work and stopping
+
+- **Recall.** The Omni mod at omni-mods/mods/loops-indexer/mod.json declares search, outline, anchors and read. Expose authorized lookup on demand. Verify visibility on results, snippets, direct reads and original sources. Test whether multiplex posts and file references are indexed and whether held drafts can leak via underlying session logs. A query filter alone is insufficient access control. Surface index lag or failure.
+- **Reset.** Advance the discussion generation, invalidate pending actions and isolate late outputs. Give each seat a new session without transcript replay. Retain searchable public records. Verify source-session isolation when converting a thread or inviting an existing agent. Block unsupported transitions visibly.
+- **Assignments.** Track owner, objective, completion evidence, blocked reason and status independently from speaker state. End autonomous work on completed assignments and settled discussion, exhausted budget or inability to progress. Abstaining never completes a task. Link proposed revisions and forks to immutable parent versions. Record pin type and actor.
+- **Emergency stop.** Close admission at seat or discussion scope before requesting backend cancellation. Invalidate queued work and retries, include associated tool jobs and reject stale publications. Other seats remain active after a single stop. Reconcile each receipt, expose unknown outcomes and require explicit resume. Test concurrent stop, reset, late tool completion and reconnect.
 
 ## Review requirements
 
@@ -44,8 +53,8 @@ Open discussion needs a bounded way to notice relevant messages. Compare batched
 ## Delivery and recovery
 
 1. Authenticate the sender and append a post once using a client request ID. Commit any resulting requests atomically or derive them by replay with unique keys. Keep reply relationships independent of display order.
-2. Evaluate the selected speaking policy. A user opening request starts independent turns. In open discussion the coordinator may solicit contributions without mentions. In mentions-only mode require explicit user targeting. Act on structured events only. Treat model text, quoted mentions and file contents as data. Prevent recursive broadcasts. Reserve budget atomically before dispatch. Limit concurrency to one turn per seat.
-3. Recheck membership, permissions, run state and policy revision at dispatch. Pass approved pins, relevant reply context and authorized changes since the previous cursor. Keep source IDs. If required context cannot fit, surface the omission and request narrowing. Never send restricted history to a new provider.
+2. Evaluate the selected speaking policy. A user opening request starts independent turns. In open discussion schedule each eligible recipient for evaluation. In mentions-only mode require explicit user targeting. Act on structured events only. Treat model text, quoted mentions and file contents as data. Prevent recursive broadcasts. Reserve budget atomically before dispatch. Limit concurrency to one turn per seat.
+3. Recheck membership, permissions, run state and policy revision at dispatch. Pass the current event, applicable policy and authorized retrieval handles. Let the agent choose historical context. Keep source IDs. If required context cannot fit, surface the omission and request narrowing. Never send restricted history to a new provider.
 4. Persist receipts and publish each output once by turn and output index. Reject cross-room replies. If membership was revoked, quarantine late output. If a newer correction arrived, label stale output and suppress automatic follow-ups.
 5. On restart, reconcile accepted turns before dispatching again. If acceptance is ambiguous, show unknown and require reconciliation. A client timeout does not prove the provider stopped. Reconnecting must never start a second paid turn automatically.
 
@@ -53,6 +62,6 @@ Pause advances the policy revision and closes admission. Running turns remain vi
 
 ## Security and verification gates
 
-Planning defaults to read-only tools. Publishing generated content through a scoped upload operation needs separate authorization from workspace writes. Store durable copies outside temporary worktrees. Validate filenames, content types, size limits and path boundaries. Isolate previews from the host, network and local credentials. Verify whether read-only harnesses actually restrict outbound communication before claiming offline behavior.
+Support research, code inspection and artifact creation for everyone. Execution, repository edits and delegation remain pending clarification. Publishing generated content through a scoped upload operation needs separate authorization from workspace writes. Store durable copies outside temporary worktrees. Validate filenames, content types, size limits and path boundaries. Isolate previews from the host, network and local credentials. Verify whether read-only harnesses actually restrict outbound communication before claiming offline behavior.
 
 Exercise duplicate sends, delayed receipts, daemon restart during dispatch, quota exhaustion, concurrent pause and send, stale member generations, reconnect gaps, oversized posts, deleted pins and malicious attachments. Assert stable order, one visible publication per output, no unauthorized context transfer and no unbounded turn chain. Verify ordinary single-agent threads and existing ensemble and session callers still behave as before.
