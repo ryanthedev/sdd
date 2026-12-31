@@ -29,19 +29,56 @@ if (method === "caller.identify") {
 }
 const boot = flag("restart") ? "B" : "A";
 const messages = flag("messages") ? readFileSync(file+"messages","utf8").trim().split("\\n").map(line=>JSON.parse(line)) : [];
-if (method === "agent.conv.list") answer({conversations:flag("closed")?[]:[{conv_id:"test"}]});
-if (method === "daemon.info") answer({boot_id:boot});
-if (method === "msg.history" && arg("peer")==="conv:test") answer({messages});
+if (method === "daemon.info") {
+  if (flag("daemon_closed")) fail("omni: the daemon closed the connection (SECRET_STDERR_LEAK --token " + "${token}" + ")");
+  answer({boot_id:boot});
+}
+if (method === "agent.conv.list") {
+  if (flag("list_transport_closed")) fail("omni: the daemon closed the connection");
+  const live = !flag("parked");
+  if (flag("paginate")) {
+    const after = arg("after_conv_id");
+    if (!after) answer({conversations:[{conv_id:"other-1",status:"idle",live:true}],after_conv_id:"other-1"});
+    if (flag("list_state_closed")) answer({conversations:[{conv_id:"test",status:"idle",state:"closed",live:false}],after_conv_id:null});
+    answer({conversations:flag("closed")?[]:[{conv_id:"test",status:"idle",live}],after_conv_id:null});
+  }
+  if (flag("list_state_closed")) answer({conversations:[{conv_id:"test",status:"idle",state:"closed",live:false}]});
+  answer({conversations:flag("closed")?[]:[{conv_id:"test",status:"idle",live}]});
+}
+if (method === "msg.history" && arg("peer")==="conv:test") {
+  if (flag("history_closed")) fail("omni: the daemon closed the connection (BODY_LEAK)");
+  if (flag("missing_history") && messages.length === 0) fail("omni: not_found (-32003): channel not found: dm:cli|conv:test");
+  if (flag("paginate")) {
+    const before = args.includes("--before_seq") ? Number(arg("before_seq")) : Infinity;
+    const eligible = messages.filter(m => m.seq < before);
+    const page = eligible.slice(-2);
+    answer({messages:page,has_more:eligible.length > page.length,newest_seq:messages.at(-1)?.seq ?? 0});
+  }
+  answer({messages});
+}
 if (method === "agent.conv.history" && arg("conv_id")==="test") {
-  const items = messages.filter(m=>m.boot===boot && !flag("busy")).map(m=>({
-    kind:"user_message",text:m.body,turn_id:"turn-"+m.seq,origin:{kind:"agent_nudge",sender:"cli",woke:true}
-  }));
-  answer({items:[{kind:"assistant_text",text:"other"}, ...items]});
+  if (flag("conv_history_closed")) fail("omni: the daemon closed the connection");
+  const allItems = [
+    {kind:"assistant_text",text:"other"},
+    ...(flag("non_matching_turn") ? [{kind:"user_message",text:"unrelated message",turn_id:"turn-wrong",origin:{kind:"user"}}] : []),
+    ...messages.filter(m=>m.boot===boot && !flag("busy")).map(m=>({
+      kind:"user_message",text:m.body,turn_id:"turn-"+m.seq,origin:{kind:"agent_nudge",sender:"cli",woke:true}
+    })),
+  ];
+  if (flag("paginate")) {
+    const cursor = args.includes("--before_item_id") ? arg("before_item_id") : undefined;
+    const split = Math.max(1, Math.floor(allItems.length / 2));
+    if (!cursor && allItems.length > 1) answer({items:allItems.slice(split),before_item_id:"page-1"});
+    answer({items:allItems.slice(0, split),before_item_id:null});
+  }
+  answer({items:allItems});
 }
 if (method==="msg.send" && arg("to")==="conv:test" && arg("delivery")==="nudge") {
   if (flag("deny")) fail("denied");
+  if (flag("send_omni_closed")) fail("omni: not_found (-32003): no conversation \`conv:test\` to wake: it closed, or was never started");
   if (flag("closed")) fail("conversation closed");
   appendFileSync(file+"messages",JSON.stringify({body:arg("body"),seq:messages.length+1,from:"cli",boot})+"\\n");
+  if (flag("send_transport_closed")) fail("omni: the daemon closed the connection");
   if (flag("ambiguous")) fail("connection lost");
   answer({queued:true});
 }
@@ -310,5 +347,211 @@ test("stdio and guarded HTTP MCP bind only the verified caller on the daemon pla
     }
     await eventually(async () => (await f.list()).filter(w => w.state === "confirmed").length === 2);
     expect((await f.list()).map(w => w.outcome).sort((a, b) => String(a).localeCompare(String(b)))).toEqual(["done", "failed"]);
+  } finally { await f.close(); }
+}, 30_000);
+
+test("transport disconnects and missing DM history never falsely close; pre-send retries survive restart with sanitized diagnostics", async () => {
+  const f = await fixture();
+  try {
+    await f.ready();
+    // 1. First-contact delivery succeeds when msg.history returns Omni's missing-DM-history not_found error.
+    f.flag("missing_history");
+    const firstContact = await f.dispatch("5");
+    await f.wait(firstContact);
+    expect(await f.row(firstContact)).toMatchObject({
+      state: "confirmed", attempts: 1, lastError: null, lastOperation: null, lastCause: null, turnId: "turn-1",
+    });
+    f.flag("missing_history", false);
+
+    // 2. Exact Omni transport error on daemon.info stays pending with attempts=0 and sanitized diagnostics across worker restart.
+    f.flag("daemon_closed");
+    const transient = await f.dispatch("5");
+    await eventually(async () => (await f.row(transient))?.lastCause === "transport_closed");
+    const pendingRow = (await f.row(transient))!;
+    expect(pendingRow).toMatchObject({
+      state: "pending", attempts: 0, lastError: "unreachable",
+      lastOperation: "daemon.info", lastCause: "transport_closed", turnId: null,
+    });
+    const listJson = (await f.cli("wake", "list", "--json")).out;
+    expect(listJson).toContain('"lastOperation":"daemon.info"');
+    expect(listJson).toContain('"lastCause":"transport_closed"');
+    expect(listJson).not.toContain("SECRET_STDERR_LEAK");
+    expect(listJson).not.toContain(token);
+    expect(listJson).not.toContain("--token");
+
+    // Restart worker while still failing; retry schedule persists and recovers automatically once Omni is healthy.
+    await f.restart("SIGKILL");
+    f.flag("daemon_closed", false);
+    f.flag("history_closed");
+    await eventually(async () => (await f.row(transient))?.lastOperation === "msg.history");
+    expect(await f.row(transient)).toMatchObject({
+      state: "pending", attempts: 0, lastError: "unreachable",
+      lastOperation: "msg.history", lastCause: "transport_closed", turnId: null,
+    });
+    expect((await f.cli("wake", "list", "--json")).out).not.toContain("BODY_LEAK");
+
+    f.flag("history_closed", false);
+    await f.wait(transient);
+    expect(await f.row(transient)).toMatchObject({
+      state: "confirmed", attempts: 1, lastError: null, lastOperation: null, lastCause: null, turnId: "turn-2",
+    });
+
+    // 3. Parked/terminal-handed conversations (live:false without closed status/state) stay open and wakeable.
+    f.flag("busy");
+    f.flag("parked");
+    const parkedWhileBusy = await f.dispatch("5");
+    await f.wait(parkedWhileBusy, "sent");
+    await Bun.sleep(1000);
+    expect(await f.row(parkedWhileBusy)).toMatchObject({
+      state: "sent", attempts: 1, lastError: null, lastOperation: null, lastCause: null, turnId: null,
+    });
+    f.flag("busy", false);
+    await f.wait(parkedWhileBusy);
+    expect(await f.row(parkedWhileBusy)).toMatchObject({
+      state: "confirmed", attempts: 1, lastError: null, lastOperation: null, lastCause: null, turnId: "turn-3",
+    });
+    f.flag("parked", false);
+
+    // 4. Authoritative closure from exact Omni msg.send error and from agent.conv.list state=closed.
+    f.flag("send_omni_closed");
+    const closedOnSend = await f.dispatch("5");
+    await f.wait(closedOnSend, "failed");
+    expect(await f.row(closedOnSend)).toMatchObject({
+      state: "failed", attempts: 1, lastError: "closed",
+      lastOperation: "msg.send", lastCause: "conversation_closed", turnId: null,
+    });
+    f.flag("send_omni_closed", false);
+
+    f.flag("busy");
+    const closedWhileBusy = await f.dispatch("5");
+    await f.wait(closedWhileBusy, "sent");
+    f.flag("list_state_closed");
+    await f.wait(closedWhileBusy, "failed");
+    expect(await f.row(closedWhileBusy)).toMatchObject({
+      state: "failed", attempts: 1, lastError: "closed",
+      lastOperation: "agent.conv.list", lastCause: "conversation_closed", turnId: null,
+    });
+    f.flag("list_state_closed", false);
+    f.flag("busy", false);
+
+    // 5. Pre-send failure enforces 24-hour expiry with attempts still 0.
+    f.flag("daemon_closed");
+    const expiring = await f.dispatch("5");
+    await eventually(async () => (await f.row(expiring))?.lastCause === "transport_closed");
+    const db = f.db();
+    try { db.run("UPDATE wakes SET expiresAt=1, nextAt=? WHERE jobId=?", [Date.now(), expiring]); } finally { db.close(); }
+    await f.wait(expiring, "expired");
+    expect(await f.row(expiring)).toMatchObject({
+      state: "expired", attempts: 0, lastError: "delivery deadline elapsed",
+      lastOperation: null, lastCause: "deadline_elapsed", turnId: null,
+    });
+    f.flag("daemon_closed", false);
+  } finally { await f.close(); }
+}, 30_000);
+
+test("legacy zero-attempt failed records recover only via verified same-origin explicit retry", async () => {
+  const f = await fixture();
+  try {
+    await f.ready();
+    const db = f.db();
+    const legacyA = crypto.randomUUID();
+    const legacyB = crypto.randomUUID();
+    try {
+      db.run(
+        "INSERT INTO wakes(jobId,origin,notificationId,outcome,state,attempts,checks,nextAt,expiresAt,lastError,turnId) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["job-legacy-a", "conv:test", legacyA, "failed", "failed", 0, 1, null, Date.now() - 1000, "closed", null],
+      );
+      db.run(
+        "INSERT INTO wakes(jobId,origin,notificationId,outcome,state,attempts,checks,nextAt,expiresAt,lastError,turnId) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ["job-legacy-b", "conv:test", legacyB, "done", "failed", 0, 1, null, Date.now() - 1000, "closed", null],
+      );
+    } finally { db.close(); }
+
+    // Restart worker and wait several ticks: legacy records must NEVER auto-replay.
+    await f.restart("SIGTERM");
+    await Bun.sleep(1500);
+    expect(await f.row("job-legacy-a")).toMatchObject({ state: "failed", attempts: 0, lastError: "closed", turnId: null });
+    expect(await f.row("job-legacy-b")).toMatchObject({ state: "failed", attempts: 0, lastError: "closed", turnId: null });
+
+    // Negative authorization: missing, invalid, pane, and cross-origin retries are rejected without sending.
+    await expect(f.client.wakeRetry(legacyA, undefined)).rejects.toThrow("missing_token");
+    await expect(f.client.wakeRetry(legacyA, "forged")).rejects.toThrow("invalid_token");
+    await expect(f.client.wakeRetry(legacyA, "pane")).rejects.toThrow("invalid_token");
+    await expect(f.client.wakeRetry(legacyA, "other")).rejects.toThrow("origin_conflict");
+    expect(existsSync(f.file("messages"))).toBe(false);
+
+    // Explicit same-origin retry recovers only legacyA, preserving notificationId and outcome.
+    f.flag("missing_history");
+    const retried = await f.cli("wake", "retry", legacyA);
+    expect(retried.code).toBe(0);
+    await f.wait("job-legacy-a");
+    expect(await f.row("job-legacy-a")).toMatchObject({
+      notificationId: legacyA, outcome: "failed", state: "confirmed", attempts: 1,
+      lastError: null, lastOperation: null, lastCause: null, turnId: "turn-1",
+    });
+    // legacyB was not retried and must remain untouched.
+    expect(await f.row("job-legacy-b")).toMatchObject({
+      notificationId: legacyB, outcome: "done", state: "failed", attempts: 0, lastError: "closed", turnId: null,
+    });
+    const messages = readFileSync(f.file("messages"), "utf8").trim().split("\n");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(legacyA);
+    expect(messages[0]).toContain("job-legacy-a failed");
+    f.flag("missing_history", false);
+
+    // If the conversation is genuinely closed when retrying legacyB, recheck rejects it cleanly.
+    f.flag("send_omni_closed");
+    expect((await f.cli("wake", "retry", legacyB)).code).toBe(0);
+    await eventually(async () => (await f.row("job-legacy-b"))?.lastOperation === "msg.send");
+    expect(await f.row("job-legacy-b")).toMatchObject({
+      notificationId: legacyB, outcome: "done", state: "failed", attempts: 1,
+      lastError: "closed", lastOperation: "msg.send", lastCause: "conversation_closed", turnId: null,
+    });
+    f.flag("send_omni_closed", false);
+  } finally { await f.close(); }
+}, 30_000);
+
+test("paginated long histories, non-matching turns, ambiguous transport-closed sends, and busy-to-idle delivery dedup cleanly", async () => {
+  const f = await fixture();
+  try {
+    await f.ready();
+    // Seed prior messages so msg.history and agent.conv.history span multiple pages.
+    writeFileSync(f.file("messages"), [
+      JSON.stringify({ body: "old-1", seq: 1, from: "cli", boot: "A" }),
+      JSON.stringify({ body: "old-2", seq: 2, from: "cli", boot: "A" }),
+      JSON.stringify({ body: "old-3", seq: 3, from: "cli", boot: "A" }),
+    ].join("\n") + "\n");
+
+    f.flag("paginate");
+    f.flag("non_matching_turn");
+    f.flag("busy");
+    f.flag("send_transport_closed");
+
+    const id = await f.dispatch("5");
+    // Ambiguous send with exact 'the daemon closed the connection' error stays pending with attempts=1.
+    await eventually(async () => (await f.row(id))?.lastCause === "transport_closed");
+    expect(await f.row(id)).toMatchObject({
+      state: "pending", attempts: 1, lastError: "unreachable",
+      lastOperation: "msg.send", lastCause: "transport_closed", turnId: null,
+    });
+
+    // Clear transport error while still busy: paginated inbox detects held message without duplicate send!
+    f.flag("send_transport_closed", false);
+    await f.wait(id, "sent");
+    expect(await f.row(id)).toMatchObject({ state: "sent", attempts: 1, turnId: null });
+
+    // Non-matching turn must NOT confirm the wake; only when thread goes idle and matching nudge turn starts.
+    await Bun.sleep(1000);
+    expect(await f.row(id)).toMatchObject({ state: "sent", attempts: 1, turnId: null });
+
+    f.flag("busy", false);
+    await f.wait(id);
+    expect(await f.row(id)).toMatchObject({
+      state: "confirmed", attempts: 1, lastError: null, lastOperation: null, lastCause: null, turnId: "turn-4",
+    });
+
+    // Exactly 1 new message was appended (total 4 including 3 seeded).
+    const lines = readFileSync(f.file("messages"), "utf8").trim().split("\n");
+    expect(lines).toHaveLength(4);
   } finally { await f.close(); }
 }, 30_000);

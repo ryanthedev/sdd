@@ -17,8 +17,9 @@ export async function runWake([command, ...args]: string[], io: CliIo): Promise<
     if (json) io.stdout(JSON.stringify(result) + "\n");
     else {
       for (const w of result.notifications) {
+        const diag = w.lastOperation || w.lastCause ? [w.lastOperation, w.lastCause].filter(Boolean).join(":") : null;
         io.stdout([w.notificationId, w.jobId, w.origin, w.outcome ?? "running", w.state,
-          `attempts=${w.attempts}`, w.turnId, w.lastError].filter(Boolean).join(" ") + "\n");
+          `attempts=${w.attempts}`, w.turnId, w.lastError, diag].filter(Boolean).join(" ") + "\n");
       }
       if (result.error) io.stderr(result.error + "\n");
     }

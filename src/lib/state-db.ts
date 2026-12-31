@@ -41,7 +41,8 @@ export function openStateDb(path: string): Database {
       CREATE TABLE IF NOT EXISTS wakes(
         jobId TEXT PRIMARY KEY, origin TEXT NOT NULL, notificationId TEXT UNIQUE NOT NULL,
         outcome TEXT, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-        checks INTEGER NOT NULL DEFAULT 0, nextAt INTEGER, expiresAt INTEGER, lastError TEXT, turnId TEXT, boot TEXT, baseline INTEGER
+        checks INTEGER NOT NULL DEFAULT 0, nextAt INTEGER, expiresAt INTEGER, lastError TEXT,
+        lastOperation TEXT, lastCause TEXT, turnId TEXT, boot TEXT, baseline INTEGER
       ) STRICT;
       CREATE INDEX IF NOT EXISTS wakes_due ON wakes(nextAt);
       CREATE TABLE IF NOT EXISTS cooldowns(source TEXT, adapter TEXT, untilMs INTEGER, reason TEXT, PRIMARY KEY(source,adapter));
@@ -49,6 +50,9 @@ export function openStateDb(path: string): Database {
         id TEXT PRIMARY KEY, adapter TEXT NOT NULL, usd REAL NOT NULL CHECK(usd >= 0), expires INTEGER NOT NULL
       ) STRICT;
     `);
+    const wakeCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(wakes)").all().map((c) => c.name));
+    if (!wakeCols.has("lastOperation")) db.run("ALTER TABLE wakes ADD COLUMN lastOperation TEXT");
+    if (!wakeCols.has("lastCause")) db.run("ALTER TABLE wakes ADD COLUMN lastCause TEXT");
     return db;
   } catch (error) {
     db.close();

@@ -5,6 +5,8 @@ import type { JobStore } from "../lib/jobs.ts";
 import { log } from "../lib/log.ts";
 import * as omni from "./omni.ts";
 
+export type WakeCause = omni.OmniCause | "deadline_elapsed";
+
 export interface Wake {
   jobId: string;
   origin: string;
@@ -13,6 +15,8 @@ export interface Wake {
   outcome: "done" | "failed" | "cancelled" | "timeout" | "interrupted" | null;
   attempts: number;
   lastError: string | null;
+  lastOperation: omni.OmniOperation | null;
+  lastCause: WakeCause | null;
   turnId: string | null;
   expiresAt: number | null;
 }
@@ -23,7 +27,7 @@ interface Row extends Wake {
 }
 
 const lifetime = 24 * 60 * 60 * 1000;
-const columns = "jobId,origin,notificationId,state,outcome,attempts,lastError,turnId,expiresAt";
+const columns = "jobId,origin,notificationId,state,outcome,attempts,lastError,lastOperation,lastCause,turnId,expiresAt";
 
 function outcome(job: Job): Wake["outcome"] {
   if (job.state === "running") return null;
@@ -160,8 +164,10 @@ export class WakeOutbox {
       if (!row) throw new WakeError("unknown_notification");
       if (row.origin !== origin) throw new WakeError("origin_conflict");
       if (row.state === "confirmed" || !row.outcome) return row;
-      this.db.run("UPDATE wakes SET state=?,checks=0,nextAt=?,expiresAt=? WHERE notificationId=?",
-        [row.state === "sent" ? "sent" : "pending", Date.now(), Date.now() + lifetime, id]);
+      this.db.run(
+        "UPDATE wakes SET state=?,checks=0,lastError=NULL,lastOperation=NULL,lastCause=NULL,nextAt=?,expiresAt=? WHERE notificationId=?",
+        [row.state === "sent" ? "sent" : "pending", Date.now(), Date.now() + lifetime, id],
+      );
       return this.find(row.jobId)!;
     });
   }
@@ -175,13 +181,23 @@ export class WakeOutbox {
   private async deliver(row: Row) {
     const { origin, jobId, outcome, notificationId } = row;
     const body = `SDD notification ${notificationId} job ${jobId} ${outcome}${outcome === "interrupted" ? " (result unknown)" : ""}`;
-    const update = (state: Wake["state"], error: string | null, turn: string | null = null) => {
+    const update = (
+      state: Wake["state"],
+      error: string | null,
+      turn: string | null = null,
+      operation: omni.OmniOperation | null = null,
+      cause: WakeCause | null = null,
+    ) => {
       const retry = state === "pending" || state === "sent";
       const delay = Math.min(60_000, 1000 * 2 ** Math.min(6, row.checks));
-      this.db.run("UPDATE wakes SET checks=checks+1, state=?, lastError=?, turnId=?, nextAt=? WHERE jobId=?",
-        [state, error, turn, retry ? Date.now() + delay : null, jobId]);
+      this.db.run(
+        "UPDATE wakes SET checks=checks+1, state=?, lastError=?, lastOperation=?, lastCause=?, turnId=?, nextAt=? WHERE jobId=?",
+        [state, error, operation, cause, turn, retry ? Date.now() + delay : null, jobId],
+      );
     };
-    if (row.expiresAt && row.expiresAt <= Date.now()) return update("expired", "delivery deadline elapsed");
+    if (row.expiresAt && row.expiresAt <= Date.now()) {
+      return update("expired", "delivery deadline elapsed", null, null, "deadline_elapsed");
+    }
     let queued = row.state === "sent";
     try {
       if (row.boot) {
@@ -206,7 +222,13 @@ export class WakeOutbox {
     } catch (error) {
       if (!(error instanceof omni.OmniError)) throw error;
       const transient = queued ? "sent" : "pending";
-      update(error.reason === "unreachable" ? transient : "failed", error.reason);
+      update(
+        error.reason === "unreachable" ? transient : "failed",
+        error.reason,
+        null,
+        error.operation ?? null,
+        error.causeCode ?? null,
+      );
     }
   }
 }
