@@ -15,3 +15,6 @@ tldr-site/
 # Secrets never belong in the repo (gemini reads its key from ~/.config/sdd/.env)
 .env
 .env.*
+
+# diffs local workspace metadata
+.diffs/

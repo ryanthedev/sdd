@@ -1,5 +1,9 @@
 # Floor repository policy for sdd
+vcs = "diffs"
 auto_push = true
+
+[diffs]
+repo = "8ea93434-63d1-4430-8890-6548ef65c0b2"
 
 [needs]
 # The checks may also run on a rented Linux server. A pass there never merges: the Mac repeats the check at accept.
