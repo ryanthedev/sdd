@@ -13,11 +13,21 @@ Discovery draft · 2026-12-30 · [Interaction contract](ux.md) · [Decision regi
 
 The integration gap is mapping a durable discussion member to an executable session. Verify whether channel membership and history work for non-pane participants. A channel event preview cannot serve as the full prompt.
 
-## Proposed ownership
+## Ownership and reuse
 
-Omni owns the visible discussion, authorization, ordering, pins, attachment catalog and turn policy. A single coordinator decides which pending requests may start. For SDD-backed members, run evaluations and assigned work through a durable daemon session per member. Keep ensemble available for independent one-shot comparisons. Do not schedule the same request through both an Omni nudge and SDD.
+Loops owns discussion state and scheduling through the existing multiplex coordinator. Native agent-runtime owns participant sessions, approval flows, tool permissions and chat rendering. Loops Indexer supplies authorized history on demand. SDD remains available for agent-initiated delegation. Opening, reading and closing a discussion must work without a second dispatch path or session store.
 
-Existing live agents must be selectable. Test native Omni conversations as participants with SDD for delegated work. This preserves existing conversation identity but requires equivalent turn tracking, pause and recovery across harnesses. Never assume an SDD session can resume an Omni conversation by copying an ID.
+### Host contract for the owner preview
+
+Ordinary Omni surface reads allow observers and some granted clients (omni/core/omni-mods/src/rpc/ui.rs, ui_reader). The refusal in omni-mods 52e631fd protects saved content but also blocks the owner. Reusing normal chat grants alone does not satisfy the owner-only preview requirement.
+
+| Required result | Smallest integration to verify |
+| --- | --- |
+| Only the owner can open a saved discussion | Verify the host-authenticated user against its stored owner before reading data. |
+| Only the owner can see the resulting preview | Preserve protection across initial render, updates, subscriptions, window creation, reconnect and close. |
+| Only Loops supplies preview data | Verify the sender on the existing intent path. Never trust a caller-supplied identity. |
+
+Use existing host capabilities where they satisfy these checks. Keep changes opt-in and ordinary chat unchanged. No parallel account database or permission system. Verify real desktop open and close, non-owner refusal and no stale preview after close. Retain full repository checks. Review later collaboration features independently.
 
 ## Minimum records
 

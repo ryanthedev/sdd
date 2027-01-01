@@ -10,6 +10,14 @@
 | [User experience](ux.md) | A local-model planning session, interruptions, permissions and recovery |
 | [Technical design](technical.md) | Verified primitives, proposed ownership, delivery and failure handling |
 
+## Delivery strategy · 2027-01-01
+
+Start with the smallest user-visible outcome. For every change, identify the existing Omni path, show the specific missing behavior and add only what that gap requires. Consolidate duplicate paths. Keep all 25 decisions and the release checks below.
+
+The first milestone is opening a saved two-agent discussion from its thread, reading released answers and returning to ordinary chat. Reuse the existing coordinator, native agent sessions, chat projector and Loops Indexer. Defer any additional execution backend until a confirmed workflow requires one.
+
+Review the retained host changes in 7kml0990 against three requirements covering trusted owner input, protected display and trusted preview updates. Preserve the work during verification. If verification fails, diagnose the failing boundary before another retry. Avoid expanding the task to unrelated framework work.
+
 ## D1 · Speaking policy confirmed
 
 Everyone answers the opening question independently. Once answers are shared, agents may speak naturally, including asking one another questions without waiting for a mention. The user can switch to mentions only on demand. Only the opening question starts an independent round automatically. Later questions stay in the current mode unless the user explicitly requests another independent round.
