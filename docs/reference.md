@@ -1,6 +1,6 @@
 # sdd Reference
 
-Detailed reference for `sdd`'s 17 MCP tools, 12 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional standalone daemon (sessions and warm quota snapshots).
+Detailed reference for `sdd`'s 17 MCP tools, 13 adapters, 2 decision providers (`gemini-decision-2`, `gpt-6-luna`), billing tiers, video pipeline setup, helper subagents, CLI entrypoints, and the optional standalone daemon (sessions and warm quota snapshots).
 
 ## Why not a shell one-liner?
 
@@ -94,7 +94,7 @@ sdd account remove <adapter> <name> [--purge] [--json]
 | `cancel` | Send `SIGTERM` to the job's process group, then escalate to `SIGKILL` after grace |
 | `list_adapters` | List discovered built-in and external adapters, kinds, capabilities, input `modalities`, and `PATH` presence |
 | `list_jobs` | Inspect active in-memory jobs plus recent settled runs from `~/.local/state/sdd/sdd.db` |
-| `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`) |
+| `list_models` | Query live model catalogs and supported effort tiers (`claude`, `codex`, `agy`, `grok`, `grok5`) |
 | `check_adapter` | Run a sandboxed temp-dir liveness and auth probe (`ok`, `failed`, `timeout`, `present_unverified`, `missing`) |
 | `usage` | Report `claude` weekly/Fable usage, `codex` and `agy` account quota (zero tokens), active cooldowns, and configured metered spend for harness adapters. Decision-provider budgets are not listed here; read them from a `decide` dry run's `budget` |
 | `preflight` | Verify video-pipeline binaries (`yt-dlp`, `mlx_whisper`, `ffmpeg`, optional `uv`) |
@@ -200,15 +200,16 @@ The file is strict JSON; the comments below are annotations only. Every key is o
 
 Precedence per profile: `profiles.<name>` beats legacy `routeOrder.<name>`, which beats the built-in. A `profiles` entry without a usable `targets` list overrides only `description` and `kind` of an existing profile. Legacy `routeOrder` keeps each named adapter's built-in target defaults, adds bare targets for adapters the profile lacks, and never touches `fast`, `deep`, `vision`, or `image`. A config with only `routeOrder` routes exactly as before profiles existed.
 
-## The 12 adapters
+## The 13 adapters
 
-One adapter maps to one underlying CLI. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` has `default`/`image`; `grok` has `default`/`image`/`video`; `image-api` has only `image`).
+Adapters normally map one-to-one to a CLI. The Grok subscription account has a separate billing identity. Tools that do more than one job expose extras as `kind` values (`agy` has `default`/`image`/`vision`; `codex` has `default`/`image`; `grok` has `default`/`image`/`video`; `image-api` has only `image`).
 
 | Group | Adapter | What it runs |
 |---|---|---|
 | Agent harnesses | `claude` | Review or implementation via `claude -p --no-session-persistence` (native Claude permissions, no bypass flags). Supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation or full IDs), `effort` (`low..max`), and `addDir` |
 | | `codex` | Review or implementation (`gpt-6.3-astra` default) with per-call `model`, `effort` (`low..persistent`), `serviceTier`, and `addDir` |
 | | `agy` | Review / implement under `--sandbox` (native agy permissions, no bypass flags). Supports `model` (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`), `effort` (`low..max`), and `addDir` |
+| | `grok5` | [Subscription-only Grok 5](#grok-5-subscription-jobs) via local ACP, text only |
 | | `grok`, `kimi`, `qwen`, `mistral` | Second opinions from xAI (`grok-4.7`/`4.6`), Moonshot, Alibaba, and Mistral (native harness permissions, no bypass flags; `kimi -p` applies its own automatic approval; `model` on `grok`/`kimi`) |
 | Image and vision | `agy` / `codex` (`kind: "image"`) | Text-to-PNG generation written to a verified `outputPath` (PNG magic-byte checked) |
 | | `image-api` | Make or edit one PNG by API key through Vercel AI Gateway (`nano-banana-3`, `seedream-5.5`, `gpt-image-2.6`). Metered; see [Pictures by API key](#pictures-by-api-key-image-api) |
@@ -229,7 +230,7 @@ Modalities are checked against the **resolved kind's capability**, not the harne
 | `codex` (`default` and `image`) | `image` | `images[]` (attached with `-i`; a path containing a comma is refused) |
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | `images[]`, `audio[]`, `video[]` |
 | `agy#image`, `agy#vision` | none | refused: neither kind reads attachments |
-| `grok` (`default`) | none | refused: the CLI cannot attach a file |
+| `grok5`, `grok` (`default`) | none | refused: the CLI cannot attach a file |
 | `grok#image` | `image` | `images[]`, up to 5 PNG, JPEG or WebP pictures to edit or combine |
 | `grok#video` | `image`, `video` | `images[]` (frames or references, up to 14) or one `video[]` clip to edit or extend |
 | `image-api#image` (its default) | `image` | `images[]`, up to 10 PNG, JPEG or WebP pictures to edit or combine |
@@ -374,6 +375,210 @@ The block covers the whole adapter, so once it exists **text jobs on grok count 
 - `done` means a real file of the promised type is at `outputPath`. The summary gives the model, what was asked for, the cost, the seconds the job took and the path; for a clip also its length and request id.
 - Auto routing never picks it: no built-in profile lists grok. The `video` profile is about understanding a clip, not making one.
 - Because grok has priced kinds, `check_adapter` does not probe it and reports `present_unverified`.
+
+## Grok 5 subscription jobs
+
+Use `grok5` explicitly for coding or review with a grok.com subscription.
+The existing `grok` adapter stays metered with `XAI_API_KEY`, including
+`grok#image` and `grok#video`. Billing, budgets, active accounts and
+cooldowns are tracked by adapter name. No built-in profile selects
+`grok5`. A custom router.json profile can opt in. Headroom is unknown.
+ACP quota and rate-limit errors return `quota` or `rate_limit` and trigger
+the standard cooldown for the affected account. SDD omits the vendor
+error text because it can contain the prompt.
+
+Choose one account setup. For an existing browser login in `~/.grok`,
+the ambient account also works without registration when no account is active.
+
+```sh
+sdd account add grok5 browser --ambient --activate
+sdd list-models grok5
+```
+
+For a separate login use a dedicated home. The first command opens login
+and checks it before activation. Run the second command to sign in again.
+
+```sh
+sdd account add grok5 work --login --activate
+sdd account login grok5 work
+sdd account status grok5 work --json
+sdd list-models grok5
+```
+
+Stop on `Grok 5 not available on this account` or `grok.com OAuth login required`.
+SDD starts a fresh `grok models` process for each listing and job. It cannot
+independently attest to the CLI's upstream catalog freshness or plan tier.
+SDD accepts exact listed IDs matching `grok-5` or `grok-5-<suffix>`.
+Omitting the model requires exactly one candidate. Multiple matches
+produce a candidate list.
+
+**Pin the listed ID before dispatch.** Merge these keys into the account's
+`[models]` section only if the catalog actually lists `grok-5`. Substitute
+the exact listed ID in both places and in dispatch when applicable.
+Use `~/.grok/config.toml` for ambient or
+`~/.config/sdd/accounts/grok5/work/config.toml` for the managed example
+(with the usual XDG config default). The pin affects every Grok process
+using that home, including interactive use. A dedicated home avoids that
+change to the browser account.
+
+```toml
+[models]
+default = "grok-5"
+allowed_models = ["grok-5"]
+```
+
+SDD never writes this pin or injects a config overlay. A missing or broad
+allowlist fails with `pin models.allowed_models`. Use a clean home without
+custom model, credential, routing or enterprise model overrides. SDD rejects
+these conservatively, including custom models for unrelated IDs. It refuses
+`env_file` accounts. Login, probes and jobs receive a minimal environment
+and separate leader sockets. ACP runs locally with subagents disabled.
+
+The CLI waits for the result and exits nonzero on refusal. For a local
+checkout substitute `bun src/cli/sdd.ts` for `sdd`.
+
+```sh
+sdd dispatch grok5 'Review the current diff.' --model grok-5
+```
+
+Equivalent MCP calls, using the returned job ID in both follow-ups, are
+
+```json
+{"name":"list_models","arguments":{"adapter":"grok5"}}
+{"name":"dispatch","arguments":{"adapter":"grok5","prompt":"Review the current diff.","model":"grok-5"}}
+{"name":"wait","arguments":{"jobIds":["<jobId>"]}}
+{"name":"result","arguments":{"jobId":"<jobId>"}}
+```
+
+Every path, including `check_adapter` and `ensemble`, goes through the same
+pre-send checks. A health check can consume subscription usage when they
+pass. No implicit fallback. Media returns `unsupported_modality`. Effort
+and durable sessions are unsupported. Interactive permission requests
+stop the job. A switch, missing review markers or `served model unavailable`
+fails even after a turn. ACP must report explicit serving evidence such as
+a positive per-model call count. A CLI returning only aggregate tokens
+will fail this check. The commands above and MCP flow were exercised
+against a fake Grok executable in `test/grok5.test.ts`, including success
+and refusal. Live availability is recorded below.
+
+## Grok 5 subscription route check (2026-12-31)
+
+**Route passes on 1.0.122** with an exact singleton `models.allowed_models`
+and ACP. Selection with `-m` alone failed the gate.
+
+Prompt-free probes used the existing browser login. Each run started in a
+fresh empty directory with a separate socket. Redacted shell transcript
+(the function below shows the environment and socket used for each probe).
+
+```sh
+probe() (
+  dir=$(mktemp -d /private/tmp/g5.XXXXXX) || exit 1
+  cd "$dir" || exit 1
+  if [ "$#" = 1 ] && [ "$1" = models ]; then
+    set -- models --leader-socket "$dir/probe.sock"
+  fi
+  env -i HOME="$HOME" PATH="$PATH" GROK_HOME="$HOME/.grok" grok "$@"
+)
+probe --version
+# grok 1.0.122 (6601fc1d2a9d) [stable]
+probe --help
+probe models --help
+probe agent --help
+probe agent stdio --help
+probe models
+# You are logged in with grok.com.
+# Default model: grok-4.7
+# Available models:
+#   * grok-4.7 (default)
+#   - grok-4.7-build-fast
+#   - grok-4.6
+#   - grok-4.5
+```
+
+The catalog was identical on a network-enabled retry after a sandbox
+telemetry error. The CLI supplied no cache freshness or subscription tier
+evidence. The [CLI reference](https://docs.grok.com/build/cli/reference)
+documents model selection and disabling subagents. The
+[settings reference](https://docs.grok.com/build/settings/reference) is supplemented by the installed user guide.
+
+For each of `id=grok-4.6` and `id=grok-5-beta`, the ACP client launched
+both commands below, with `dir` set to the fresh working directory and the
+same clean environment as above.
+
+```sh
+grok --leader-socket "$dir/g.sock" --no-auto-update --no-subagents -m "$id" agent stdio
+grok --leader-socket "$dir/g.sock" --no-auto-update --no-subagents agent --no-leader -m "$id" stdio
+```
+
+The sandbox initially denied `session/new`. Outside it, all four runs gave
+the same results. Each setter used the returned session ID. Shown below
+are the JSON-RPC methods, arguments and selected response fields.
+
+```text
+initialize protocolVersion=1 clientCapabilities={}
+session/new cwd=<dir> mcpServers=[]
+  models.currentModelId=grok-4.7
+  configOptions IDs=[model, reasoning_effort] model.currentValue=grok-4.7
+session/set_config_option configId=model value=grok-4.6
+  model.currentValue=grok-4.6
+session/set_config_option configId=model value=grok-4.5
+  model.currentValue=grok-4.5
+session/set_config_option configId=model value=grok-5-beta
+  -32602 Invalid params
+```
+
+A separate probe with top-level `-m grok-4.6` also returned `-32602 Invalid params`
+for `configId=model_lock value=grok-4.6`. That speculative key was absent
+from the advertised options.
+
+**Allowlist retest.** The installed user guide under `~/.grok/docs/user-guide/`
+describes `models.allowed_models` in 26-config-reference.md, the ACP model
+setter in 15-agent-mode.md and higher-priority enterprise pins in
+11-custom-models.md. The running binary still reported 1.0.122 stable.
+The retest used a fresh directory per configuration,
+first without an overlay, then with this diagnostic setting from
+05-configuration.md added to `env -i` for both commands.
+
+```sh
+GROK_CONFIG='{"models":{"default":"grok-4.6","allowed_models":["grok-4.6"]}}'
+env -i HOME="$HOME" PATH="$PATH" GROK_HOME="$HOME/.grok" GROK_CONFIG="$GROK_CONFIG" \
+  grok --leader-socket "$dir/a.sock" --no-auto-update models
+env -i HOME="$HOME" PATH="$PATH" GROK_HOME="$HOME/.grok" GROK_CONFIG="$GROK_CONFIG" \
+  grok --leader-socket "$dir/a.sock" --no-auto-update --no-subagents agent --no-leader stdio
+```
+
+After sandbox error -32603 on session/new, repeated outside the sandbox.
+Same initialize and session/new parameters as above. Redacted results in order.
+
+| Probe | Control | Singleton |
+| --- | --- | --- |
+| models (both logged in with grok.com) | four IDs above | only grok-4.6 |
+| new currentModelId / model.currentValue | 4.7 / 4.7 | 4.6 / 4.6, sole option |
+| set_config_option model grok-4.6 | 4.6 | 4.6 |
+| model grok-4.5, then grok-4.7 | 4.5, then 4.7 | -32602 both |
+| model grok-5-beta | -32602 | -32602 |
+| session/set_model modelId=grok-4.5 | success | -32602 |
+
+The pinned run also emitted `_x.ai/models/update` with
+`currentModelId=grok-4.6`, `_x.ai/session_notification` with
+`sessionUpdate=model_changed model_id=grok-4.6`, and
+`session/update` with `sessionUpdate=config_option_update`.
+
+With grok-5-beta as both default and sole allowed ID, models exited 1 and
+ACP exited before initialize. A fresh unauthenticated GROK_HOME with the
+4.6 settings in config.toml listed only 4.6 but lacked the login line and
+session/new returned -32000. The overlay was for diagnosis only. Production
+requires the account's own pin and never passes either overlay variable.
+These probes establish CLI selection, readback and switch rejection.
+They cannot establish what the backend actually served.
+
+**Live Grok 5 verification NOT DONE.** No Grok 5 ID appeared.
+With an empty SDD config and the existing browser login,
+`bun --no-env-file src/cli/sdd.ts list-models grok5` returned
+`grok5: could not list models — Grok 5 not available on this account (candidates: none)`. The
+[ACP handshake](https://docs.grok.com/build/cli/headless-scripting)
+ended before `session/prompt`. No task, synthetic prompt or paid API
+request was sent. Served-model reporting remains unverified.
 
 ## Decision providers (`decide`)
 

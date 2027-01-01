@@ -1,4 +1,8 @@
 #!/usr/bin/env bun
+import { z } from "zod";
+import { createDispatchTool } from "../tools/dispatch.ts";
+import { createWaitTool } from "../tools/wait.ts";
+import { createResultTool } from "../tools/result.ts";
 /**
  * `sdd` CLI entrypoint — non-MCP parity for scripts, CI, Omni Floor, Codex, AGY, and humans.
  *
@@ -87,6 +91,7 @@ Commands:
   decide ${DECIDE_ARGS}
                                Run a metered decision batch
   list-adapters                List discovered adapters and PATH presence
+  dispatch <adapter> <prompt> [--account NAME] [--model ID] [--cwd DIR] [--add-dir DIR] [--effort LEVEL]
   list-models [adapter]        Show live/static model catalogs
   account list|add|set|login|use|status|remove|env [adapter] [name] [options]
   account add <adapter> <name> [--login] [--activate] [--ambient|--dir <d>|--env-file <f>] [--plan <tier>] [--capacity <n|win=n>] [--reserve <pct>] [--priority <n>] [--explicit-only] [--label <text>] [--json]
@@ -1013,6 +1018,42 @@ export async function runCliCommand(
   const rt = createCliRuntime();
 
   try {
+    if (cmd === "dispatch") {
+      const dispatch = createDispatchTool(rt);
+      const { positionals, values } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          account: { type: "string" },
+          model: { type: "string" },
+          cwd: { type: "string" },
+          "add-dir": { type: "string" },
+          effort: { type: "string" },
+        },
+      });
+      const { "add-dir": addDir, ...opts } = values;
+      const input = z.object(dispatch.inputShape).safeParse({ ...opts, addDir, adapter: positionals[0], prompt: positionals[1] });
+      if (positionals.length !== 2 || !input.success) {
+        io.stderr("Expected dispatch <adapter> <prompt> with valid options\n");
+        return 2;
+      }
+      const started = await dispatch.handler(input.data);
+      const jobId = started.structuredContent?.jobId;
+      if (typeof jobId !== "string") {
+        io.stderr(textOf(started) + "\n");
+        return 1;
+      }
+      const wait = createWaitTool(rt);
+      const result = createResultTool(rt);
+      while (true) {
+        const waited = await wait.handler({ jobIds: [jobId] });
+        const response = waited.isError ? waited : await result.handler({ jobId });
+        if (response.structuredContent?.status === "running") continue;
+        io.stdout(textOf(response) + "\n");
+        return response.structuredContent?.status === "done" ? 0 : 1;
+      }
+    }
+
     if (cmd === "list-adapters") {
       const res = await createListAdaptersTool(rt).handler({});
       io.stdout(`${textOf(res)}\n`);

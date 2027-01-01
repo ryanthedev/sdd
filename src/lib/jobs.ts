@@ -1,3 +1,4 @@
+import { grokEnvironment } from "./grok5.ts";
 /**
  * JobStore — the core of the hexagon. It owns the one dangerous capability in
  * this system: spawning a caller-controlled work unit as a child process. Every
@@ -816,7 +817,9 @@ export class JobStore {
       cwd,
       detached: true, // new process group → cancel/shutdown can kill the whole group
       stdio: ["ignore", "pipe", "pipe"],
-      env: buildChildEnv(adapter.envAllowlist, nextDepth, process.env, account), // filtered when allowlist declared; never written to log
+      env: adapter.name === "grok5"
+        ? { ...grokEnvironment(account), SDD_DEPTH: String(nextDepth) }
+        : buildChildEnv(adapter.envAllowlist, nextDepth, process.env, account), // filtered when allowlist declared; never written to log
       shell: false, // explicit: the prompt is data, never interpreted by a shell
     });
 

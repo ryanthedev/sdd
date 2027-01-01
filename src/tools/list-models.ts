@@ -1,3 +1,4 @@
+import { loadOptionalAccounts, resolveAccount } from "../lib/accounts.ts";
 /**
  * list_models — report the models (and per-model effort levels / service tiers)
  * each harness advertises, without running a work unit.
@@ -57,7 +58,7 @@ export function createListModelsTool(rt: Runtime): ToolModule<typeof inputShape>
             code: "unknown_adapter",
           });
         }
-        const report = await reportFor(adapter, refresh);
+        const report = await reportFor(rt, adapter, refresh);
         return ok(renderReport(report), { reports: [report] });
       }
 
@@ -67,7 +68,7 @@ export function createListModelsTool(rt: Runtime): ToolModule<typeof inputShape>
         return ok("no discovered adapter reports available models.", { reports: [] });
       }
 
-      const reports = await Promise.all(capable.map((a) => reportFor(a, refresh)));
+      const reports = await Promise.all(capable.map((a) => reportFor(rt, a, refresh)));
       const unsupported: Report[] = all
         .filter((a) => !capable.includes(a))
         .map((a) => ({ adapter: a.name, supported: false as const }));
@@ -81,11 +82,19 @@ export function createListModelsTool(rt: Runtime): ToolModule<typeof inputShape>
   };
 }
 
-async function reportFor(adapter: Adapter, refresh: boolean): Promise<Report> {
+async function reportFor(rt: Runtime, adapter: Adapter, refresh: boolean): Promise<Report> {
   if (!hasModelDiscovery(adapter)) {
     return { adapter: adapter.name, supported: false };
   }
-  const result = await readAdapterModels(adapter, { refresh });
+  let account;
+  if (adapter.name === "grok5") {
+    try {
+      account = resolveAccount(loadOptionalAccounts(rt.accountsConfigPath), adapter.name);
+    } catch {
+      return { adapter: adapter.name, supported: true, ok: false, error: "Invalid grok5 OAuth account" };
+    }
+  }
+  const result = await readAdapterModels(adapter, { ...account, refresh });
   return result.ok
     ? { adapter: adapter.name, supported: true, ok: true, snapshot: result.snapshot }
     : { adapter: adapter.name, supported: true, ok: false, error: result.error };

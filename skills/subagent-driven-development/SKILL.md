@@ -2,7 +2,7 @@
 name: subagent-driven-development
 description: >-
   Orchestration doctrine for delegating scoped work units to CLI agent
-  harnesses (claude, codex, agy, grok, kimi, qwen, mistral)
+  harnesses (claude, codex, agy, grok, grok5, kimi, qwen, mistral)
   through the sdd MCP server's seventeen tools (accounts, dispatch, ensemble, status, result,
   wait, cancel, list_adapters, list_jobs, list_models, check_adapter, usage, gate,
   preflight, session, workflow, decide). Covers which adapter fits
@@ -138,6 +138,7 @@ Three more subagents cover the rest. `sdd:spend-watch` reports every meter in on
 
 | Job | Adapter |
 |---|---|
+| Subscription Grok 5 coding or review | Select `grok5` explicitly. Run `list_models` first. Stop on `Grok 5 not available on this account`. Requires OAuth and a single pinned ID. Metered `grok` remains separate. |
 | Code review, second opinion | `claude`, `codex`, or the review roster (`grok`, `kimi`, `qwen`, `mistral`); use `profile:"review"` for the advisory review instruction |
 | Deep review — subtle correctness, security-sensitive code | `codex` with `effort:"high"`/`"xhigh"`/`"max"`/`"persistent"` (`gpt-6.3-astra` default) or `claude` with `model:"opus"` (`claude-opus-5-5`) / `model:"fable"` (`claude-fable-5-2`), `effort:"high"` |
 | Fast/cheap spot-check | `dispatch(adapter:"auto", profile:"fast")` (claude `haiku`, codex `gpt-6-luna`, agy `gemini-helium-low`), or `codex` with `effort:"low"` (optionally `serviceTier:"priority"`) |

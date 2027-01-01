@@ -1,6 +1,6 @@
 # Harness roster — capabilities & auth
 
-A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all twelve, and reports a `kinds` list for any harness that does more than one thing.
+A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all thirteen, and reports a `kinds` list for any harness that does more than one thing.
 
 The load-bearing distinction: **a harness that shows up in `list_adapters` with `binaryPresent: true` is INSTALLED, not necessarily USABLE.** `binaryPresent` is a `Bun.which` PATH check and nothing more — it cannot see whether the CLI is logged in, has an active subscription, or has an API key in the environment. The honest way to tell whether a harness will actually run is `check_adapter(name)`, which runs a real minimal probe through the dispatch path and reports what happened. See [Auth is not presence](#auth-is-not-presence) below.
 
@@ -14,6 +14,7 @@ SDD emits no permission-bypass flags (`--dangerously-skip-permissions`, `--yolo`
 |---|---|---|---|---|
 | `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; native Claude permissions; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
 | `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); uses Codex permissions on fresh and resumed jobs; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
+| `grok5` | Grok Build ACP | `grok` | Explicit prepaid coding/review, text only, no effort. Missing serving evidence fails with `served model unavailable`. | [grok.com OAuth and exact account pin](../../../docs/reference.md#grok-5-subscription-jobs) |
 | `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; native grok permissions; supports `model` (live via `list_models`) and `addDir` | `XAI_API_KEY` env var |
 | `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; `kimi -p` applies its own automatic approval (SDD sets no approval flag); supports `model` (`-m`) and `addDir` | `MOONSHOT_API_KEY` env var |
 | `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; native qwen permissions | `DASHSCOPE_API_KEY` env var |
@@ -71,7 +72,7 @@ They differ along two axes:
 | `claude` | `image`, `pdf` | `images[]` are listed in the prompt and their parent dirs added with `--add-dir` |
 | `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
 | `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own `read_file` tool |
-| `agy` `image` / `vision`, `grok` (`default`) | none | Refused with `unsupported_modality` |
+| `agy` `image` / `vision`, `grok` (`default`), `grok5` | none | Refused with `unsupported_modality` |
 | `grok` `image` | `image` | Up to 5 PNG, JPEG or WebP pictures |
 | `grok` `video` | `image`, `video` | Images as frames or references, or one MP4 to edit or extend |
 | `image-api` | `image` | Up to 10 PNG, JPEG or WebP pictures |

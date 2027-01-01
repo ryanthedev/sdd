@@ -1,4 +1,6 @@
-import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { checkGrokConfig, grokEnvironment, oauthLine, readCatalog } from "../lib/grok5.ts";
+import { tmpdir } from "node:os";
+import { mkdtempSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs, parseEnv, type ParseArgsOptionsConfig } from "node:util";
@@ -61,6 +63,7 @@ function directoryKind(adapter: string) {
       return "claude_config_dir";
     case "codex":
       return "codex_home";
+    case "grok5": return "grok_home";
     case "agy":
       return "agy_home";
   }
@@ -284,6 +287,23 @@ export async function runAuth(cmd: string[], env: NodeJS.ProcessEnv, interactive
 
 async function auth(pool: ResolvedAccount, login: boolean, run = runAuth, stdoutToStderr = false) {
   const { adapter, envOverrides, envFile } = pool;
+  if (adapter === "grok5") {
+    const env = grokEnvironment(pool);
+    if (!login && run === runAuth) {
+      const { code, raw } = await readCatalog(env);
+      return { authenticated: code === 0 && oauthLine.test(raw) };
+    }
+    checkGrokConfig(env.GROK_HOME);
+    const dir = mkdtempSync(join(tmpdir(), "g5-"));
+    try {
+      const cmd = ["grok", "--leader-socket", join(dir, "s"), "--no-auto-update", login ? "login" : "models"];
+      const result = await run(cmd, env, login, stdoutToStderr);
+      if (login && result.code !== 0) throw new Error("Interactive login failed");
+      return { authenticated: result.code === 0 && (login || oauthLine.test(result.text)) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   if (envFile) {
     const vars = parseEnv(readAccountEnvFile(envFile));
     return { authenticated: !!vars[keyName(adapter)]?.trim() };
@@ -467,6 +487,7 @@ interface StatusRow {
   account?: string;
   kind: AccountEntry["kind"];
   authenticated: boolean;
+  authError?: string;
   identity?: string;
   planTier: string | null;
   status: CandidateEvaluation["status"] | null;
@@ -532,7 +553,13 @@ async function evaluateStatus(
   });
   const rows: StatusRow[] = [];
   for (const pool of pools) {
-    const info = await auth(pool, false, deps.run);
+    let authError: string | undefined;
+    const info = await auth(pool, false, deps.run).catch((error: unknown) => {
+      if (pool.adapter !== "grok5") throw error;
+      authError = error instanceof Error && error.message.startsWith("grok5:")
+        ? error.message : "grok5: unable to verify OAuth login";
+      return { authenticated: false, identity: undefined, planTier: undefined };
+    });
     const hit = evaluated.get(pool);
     const ev = hit?.ev ?? null;
     const c = ev?.quota ? summaryConstraint(ev.quota) : null;
@@ -541,6 +568,7 @@ async function evaluateStatus(
       ...(pool.account !== undefined && { account: pool.account }),
       kind: pool.kind,
       authenticated: info.authenticated,
+      ...(authError && { authError }),
       ...(info.identity !== undefined && { identity: info.identity }),
       planTier: pool.planTier ?? ev?.quota?.planTier ?? info.planTier ?? null,
       status: ev?.status ?? null,
@@ -549,7 +577,7 @@ async function evaluateStatus(
       usableUnits: c?.capacity ? c.usableUnits : null,
       unit: c?.capacity?.unit ?? null,
       resetsAt: c?.resetsAt ?? null,
-      reason: ev?.reason ?? "not a routable adapter (no quota evaluation)",
+      reason: authError ?? ev?.reason ?? "not a routable adapter (no quota evaluation)",
       ...(hit?.model !== undefined && { effectiveModel: hit.model }),
       evaluation: ev,
       observation: hit?.obs ?? null,
@@ -569,6 +597,7 @@ const pct = (n: number | null) => (n === null ? "unknown" : `${n}%`);
 const units = (n: number | null) => (n === null ? "?" : n.toFixed(2));
 
 function authText(r: StatusRow) {
+  if (r.authError) return r.authError;
   return r.authenticated ? (r.identity ?? "authenticated") : "not authenticated";
 }
 
@@ -599,6 +628,7 @@ function capacityView(report: StatusReport) {
   for (const r of report.rows) {
     const quota = r.evaluation?.quota;
     lines.push(`${label(r)}  tier ${r.planTier ?? "unknown"}${quota ? ` (${quota.planSource})` : ""}  ${r.status ?? "-"}`);
+    if (r.authError) lines.push("    " + r.authError);
     if (!quota || !quota.constraints.length) lines.push("    no quota windows observed");
     else for (const c of quota.constraints) lines.push(constraintLine(c, report.nowMs));
   }
@@ -682,6 +712,7 @@ function paceView(report: StatusReport) {
     const measured = pace.length > 0 && pace.every((p) => p.rise24hPct !== null);
     const gate24h = r.evaluation?.used24hPct;
     lines.push(`${label(r)}  ${r.status ?? "-"}${measured && typeof gate24h === "number" ? `  gate 24h +${gate24h}%` : ""}`);
+    if (r.authError) lines.push("    " + r.authError);
     if (!pace.length) lines.push("    no judged quota windows");
     for (const p of pace) {
       lines.push(
@@ -856,6 +887,7 @@ export async function runAccount(argv: readonly string[], deps: AccountDeps = {}
     }
     if (!name) throw new UsageError("Expected account name");
     const file = typeof v["env-file"] === "string" ? v["env-file"] : undefined;
+    if (adapter === "grok5" && file !== undefined) throw new UsageError("grok5 refuses env_file accounts");
     const dir = typeof v.dir === "string" ? v.dir : undefined;
     const ambient = v.ambient === true;
     const kind = directoryKind(adapter);

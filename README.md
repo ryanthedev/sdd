@@ -8,6 +8,8 @@ Manage named accounts with `sdd account` (`add --login`, `set --plan/--capacity`
 
 Runs standalone as a Claude Code / AGY plugin, from scripts via the `sdd` CLI or the loopback `/v1` HTTP API on `127.0.0.1:9080` (typed client: `sdd/client`; job events over SSE at `/v1/events`), or underneath [Omni Floor](https://github.com/ryanthedev/floor) at the software-factory layer.
 
+For [subscription-only Grok 5](docs/reference.md#grok-5-subscription-jobs), run `sdd list-models grok5` with your grok.com browser login. If it reports `Grok 5 not available on this account`, dispatch stops before sending text. The opt-in `grok5` adapter requires an exact model pin and served-model evidence. Use `grok` for metered API-key text, images and video.
+
 ## Install
 
 ```bash
@@ -25,7 +27,6 @@ bun run sdd plugin list
 ```
 
 ## Docs
-
 - **Tools, adapters, billing & CLI:** [docs/reference.md](docs/reference.md) · [Adapter plugin bundles](docs/reference.md#adapter-plugin-bundles)
 - **HTTP API & `SddHttpClient`:** [docs/reference.md](docs/reference.md#local-http-api-v1-and-sddhttpclient)
 - **Usage & budget contract:** [docs/usage-contract.md](docs/usage-contract.md)

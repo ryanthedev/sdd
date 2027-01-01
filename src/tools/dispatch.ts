@@ -81,7 +81,7 @@ export const inputShape = {
     .min(1)
     .optional()
     .describe(
-      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, kimi), e.g. "gpt-6.3-astra", "opus", "fable", "gemini-4-neon-high". ' +
+      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, grok5, kimi), e.g. "gpt-6.3-astra", "opus", "fable", "gemini-4-neon-high". ' +
         "Call list_models to see live model ids. Ignored by adapters that don't read it.",
     ),
   effort: z
@@ -573,6 +573,9 @@ export function createDispatchTool(
       // a capability that would drop it.
       const paramsError = validateDispatchParams(args.params, unit.paramSchema);
       if (paramsError) return err(paramsError, { code: "invalid_params" });
+      if (resolved.effort !== undefined && adapter.effortLevels?.length === 0) {
+        return err(adapter.name + ": effort unsupported", { code: "unsupported_effort" });
+      }
       const unitMissing = missingModalities(unit, wantedModalities);
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 

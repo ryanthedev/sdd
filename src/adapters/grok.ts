@@ -1,3 +1,4 @@
+import { parseModels } from "./_grok-models.ts";
 /**
  * grok adapter. The `default` kind (text) runs the xAI Grok Build CLI; the media
  * kinds call xAI's media API directly and live in `_grok-media.ts`.
@@ -17,7 +18,7 @@
  * `-m <model>`. Omitting it keeps the CLI's default model
  * (grok-4.20-*-non-reasoning today). Available ids come from `grok models`.
  */
-import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
 import type { Capability, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
@@ -71,21 +72,7 @@ export const readModels: ModelsProbe = {
   args: ["models"],
 };
 
-/**
- * Parse `grok models` stdout (`* <id> (default)` and `- <id>` lines).
- * Tolerant: skips headers and blank lines.
- */
-export function parseModels(raw: unknown): ModelInfo[] {
-  if (typeof raw !== "string") return [];
-  const out: ModelInfo[] = [];
-  for (const line of raw.split("\n")) {
-    const match = /^\s*([*-])\s+([a-z0-9][a-z0-9._/-]*)(?:\s+\(([^)]+)\))?\s*$/i.exec(line);
-    if (!match) continue;
-    const isDefault = match[1] === "*" || match[3]?.toLowerCase() === "default";
-    out.push({ id: match[2]!, ...(isDefault ? { isDefault: true } : {}) });
-  }
-  return out;
-}
+export { parseModels };
 
 export const capabilities: Record<string, Capability> = {
   [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
