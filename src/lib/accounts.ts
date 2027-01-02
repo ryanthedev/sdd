@@ -24,7 +24,7 @@ const routing = {
 export type AccountCapacity = z.infer<typeof capacitySchema>;
 const entrySchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...routing, kind: z.literal("ambient") }),
-  z.strictObject({ ...routing, kind: z.enum(["claude_config_dir", "codex_home", "agy_home"]), dir: localPath }),
+  z.strictObject({ ...routing, kind: z.enum(["claude_config_dir", "codex_home", "agy_home", "grok_home"]), dir: localPath }),
   z.strictObject({ ...routing, kind: z.literal("env_file"), envFile: localPath }),
 ]);
 const schema = z.strictObject({
@@ -174,6 +174,10 @@ export function resolveAccount(config: AccountsConfig, adapter: string, requeste
   if (account === undefined) return { adapter, kind: "ambient", poolKey: key, extraArgs: [] };
   const entry = own(own(config.accounts, adapter) ?? {}, account);
   if (!entry) throw new Error("Unknown account " + key);
+  if (adapter === "grok5" && entry.kind !== "ambient" && entry.kind !== "grok_home") {
+    throw new Error("grok5 requires grok_home or ambient OAuth, refusing " + entry.kind);
+  }
+  if (entry.kind === "grok_home" && adapter !== "grok5") throw new Error("grok_home requires grok5");
   const result: ResolvedAccount = { adapter, account, kind: entry.kind, poolKey: poolKey(adapter, account, entry), extraArgs: [] };
   if (entry.explicitOnly !== undefined) result.explicitOnly = entry.explicitOnly;
   if (entry.priority !== undefined) result.priority = entry.priority;
@@ -184,6 +188,7 @@ export function resolveAccount(config: AccountsConfig, adapter: string, requeste
     case "ambient": return result;
     case "env_file": return { ...result, envFile: entry.envFile, envFileOverridesAmbient: true };
     case "claude_config_dir": return { ...result, envOverrides: { CLAUDE_CONFIG_DIR: entry.dir } };
+    case "grok_home": return { ...result, envOverrides: { GROK_HOME: entry.dir } };
     case "codex_home": return { ...result, envOverrides: { CODEX_HOME: entry.dir } };
     case "agy_home": {
       const home = homedir();
@@ -213,7 +218,7 @@ export function accountShellExports(resolved: ResolvedAccount): string[] {
 }
 
 export const isolationKeys: ReadonlySet<string> = new Set([
-  "CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+  "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "HOME", "GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
 ]);
 
 function copyCapacity(capacity: AccountCapacity): AccountCapacity {

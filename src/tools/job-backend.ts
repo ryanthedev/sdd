@@ -86,7 +86,7 @@ export interface JobQueries {
 /** In-process plane: the dispatch tool routes locally, then `spawn`s the resolved unit. */
 export interface LocalJobPlane extends JobQueries {
   readonly plane: "local";
-  spawn(unit: WorkUnit, prompt: string, opts: DispatchOpts): string;
+  spawn(unit: WorkUnit, prompt: string, opts: DispatchOpts, binding?: import("../lib/jobs.ts").DispatchBinding): string;
 }
 
 /** Daemon plane: the raw dispatch args are forwarded; routing happens in the daemon. */
@@ -141,8 +141,8 @@ export class LocalJobBackend implements LocalJobPlane {
   readonly plane = "local" as const;
   constructor(readonly jobStore: JobStore) {}
 
-  spawn(unit: WorkUnit, prompt: string, opts: DispatchOpts): string {
-    return this.jobStore.dispatch(unit, prompt, opts);
+  spawn(unit: WorkUnit, prompt: string, opts: DispatchOpts, binding?: import("../lib/jobs.ts").DispatchBinding): string {
+    return this.jobStore.dispatch(unit, prompt, opts, binding);
   }
 
   async get(jobId: string): Promise<Job | undefined> {
@@ -435,6 +435,7 @@ function dispatchSuccess(res: DispatchResponse): ToolResult {
   }
   return ok(res.message, {
     jobId: res.jobId,
+    ...(res.notificationId && { origin: res.origin, notificationId: res.notificationId }),
     adapter: res.adapter,
     ...(res.account && { account: res.account }),
     ...(res.profile !== undefined ? { profile: res.profile } : {}),
@@ -491,7 +492,14 @@ export class DaemonJobBackend implements DaemonJobPlane {
     // From here on the request may have reached the daemon: no retry, no local fallback.
     let res: DispatchResponse;
     try {
-      res = await this.#client.dispatch(request);
+      const token = args.wakeOrigin && !args.dryRun ? process.env.OMNI_CONV_TOKEN : undefined;
+      if (args.wakeOrigin && !args.dryRun && !token) {
+        return err("wake unavailable (missing_token)", { code: "wake_unavailable", reason: "missing_token" });
+      }
+      res = token ? await this.#client.dispatch(request, token) : await this.#client.dispatch(request);
+      if (token && (res.dryRun || !res.origin?.startsWith("conv:") || !res.notificationId)) {
+        throw new TypeError("missing wake receipt");
+      }
       const invalid = invalidDispatchReply(res, args.dryRun === true);
       // The daemon accepted the request but did not say which job it started:
       // the job may be running, so this is not a success and not a refusal.

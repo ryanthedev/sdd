@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCliCommand, type DaemonCliDeps } from "../src/cli/sdd.ts";
+import { createRuntimeExecutor } from "../src/daemon/executor.ts";
+import type { McpCheckResult } from "../src/daemon/http-api.ts";
 import type {
   DaemonManagerStatus,
   LaunchAgentInstallResult,
@@ -12,6 +14,8 @@ import type {
   StopDaemonResult,
 } from "../src/daemon/manager.ts";
 import type { SessionState, SessionTurnResult } from "../src/daemon/types.ts";
+import { startStandaloneWorker } from "../src/daemon/worker.ts";
+import { createRuntime } from "../src/tools/runtime.ts";
 
 const BUN = process.execPath;
 const CLI_PATH = fileURLToPath(new URL("../src/cli/sdd.ts", import.meta.url));
@@ -293,6 +297,112 @@ describe("sdd daemon CLI", () => {
     expect(downRes.stdout).toContain("sdd daemon: unhealthy");
   });
 
+  test("daemon check-mcp prints human + JSON health and exits 0 on healthy, 1 on failure", async () => {
+    const okResult: McpCheckResult = {
+      ok: true,
+      endpoint: "http://127.0.0.1:9080/mcp",
+      tokenSource: "env",
+      stateless: true,
+      initialize: { ok: true, status: 200, serverName: "sdd", serverVersion: "0.18.0", protocolVersion: "2025-06-18", sessionIdHeader: false },
+      toolsList: { ok: true, status: 200, toolCount: 17, tools: ["dispatch", "list_adapters"], sessionIdHeader: false },
+    };
+
+    const okHuman = await runCliInProcess(["daemon", "check-mcp"], {
+      checkMcpEndpoint: async () => okResult,
+    });
+    expect(okHuman.code).toBe(0);
+    expect(okHuman.stderr).toBe("");
+    expect(okHuman.stdout).toContain("sdd daemon mcp: ok (stateless)");
+    expect(okHuman.stdout).toContain("http://127.0.0.1:9080/mcp");
+    expect(okHuman.stdout).toContain("17 tools");
+
+    const okJson = await runCliInProcess(["daemon", "check-mcp", "--json"], {
+      checkMcpEndpoint: async () => okResult,
+    });
+    expect(okJson.code).toBe(0);
+    expect(JSON.parse(okJson.stdout)).toEqual(okResult);
+
+    const failResult: McpCheckResult = {
+      ok: false,
+      endpoint: "http://127.0.0.1:9080/mcp",
+      tokenSource: "missing",
+      stateless: false,
+      initialize: { ok: false, sessionIdHeader: false, error: "SDD_MCP_TOKEN not found" },
+      toolsList: { ok: false, sessionIdHeader: false, error: "skipped" },
+      error: "SDD_MCP_TOKEN not found",
+    };
+
+    const badHuman = await runCliInProcess(["daemon", "check-mcp"], {
+      checkMcpEndpoint: async () => failResult,
+    });
+    expect(badHuman.code).toBe(1);
+    expect(badHuman.stdout).toContain("sdd daemon mcp: failed");
+    expect(badHuman.stdout).toContain("SDD_MCP_TOKEN not found");
+
+    const badJson = await runCliInProcess(["daemon", "check-mcp", "--json"], {
+      checkMcpEndpoint: async () => failResult,
+    });
+    expect(badJson.code).toBe(1);
+    expect(JSON.parse(badJson.stdout)).toEqual(failResult);
+  });
+
+  test("daemon check-mcp subprocess verifies live stateless /mcp endpoint and never leaks the token", async () => {
+    const dir = freshDir("sdd-check-mcp-live-");
+    const adaptersDir = join(dir, "adapters");
+    mkdirSync(adaptersDir);
+    const runtime = createRuntime({
+      adaptersDir,
+      ledgerPath: join(dir, "ledger.jsonl"),
+      budgetPath: join(dir, "budget.json"),
+      cooldownPath: join(dir, "cooldowns.json"),
+      quotaSamplesPath: join(dir, "quota-samples.jsonl"),
+      routerConfigPath: join(dir, "router.json"),
+      routeHistoryPath: join(dir, "route-history.jsonl"),
+      jobStoreOptions: { logDir: join(dir, "logs") },
+    });
+    const token = "super-secret-live-mcp-token-42";
+    const worker = await startStandaloneWorker({
+      exec: createRuntimeExecutor(runtime),
+      port: 0,
+      api: { runtime, mcpToken: token },
+    });
+
+    try {
+      const env = makeSubprocessEnv({
+        SDD_DAEMON_HOST: "127.0.0.1",
+        SDD_WORKER_PORT: String(worker.port),
+      });
+      // Write token into ~/.config/sdd/.env (0600) so check-mcp discovers it locally.
+      const envFile = join(env.XDG_CONFIG_HOME!, "sdd", ".env");
+      writeFileSync(envFile, `SDD_MCP_TOKEN=${token}\n`, "utf8");
+      chmodSync(envFile, 0o600);
+
+      const okRes = await runCliSubprocess(["daemon", "check-mcp", "--json"], env);
+      expect(okRes.code).toBe(0);
+      expect(okRes.stderr).toBe("");
+      expect(okRes.stdout).not.toContain(token);
+      const parsed = JSON.parse(okRes.stdout) as McpCheckResult;
+      expect(parsed).toMatchObject({
+        ok: true,
+        endpoint: `${worker.url}/mcp`,
+        tokenSource: "env_file",
+        stateless: true,
+        initialize: { ok: true, serverName: "sdd", sessionIdHeader: false },
+        toolsList: { ok: true, sessionIdHeader: false },
+      });
+      expect(parsed.toolsList.toolCount).toBeGreaterThan(0);
+
+      // Wrong token in env overrides .env and fails with 401 -> exit 1.
+      const badRes = await runCliSubprocess(["daemon", "check-mcp", "--json"], { ...env, SDD_MCP_TOKEN: "wrong-token" });
+      expect(badRes.code).toBe(1);
+      expect(badRes.stdout).not.toContain("wrong-token");
+      expect(JSON.parse(badRes.stdout)).toMatchObject({ ok: false, initialize: { ok: false, status: 401 } });
+    } finally {
+      await worker.stop();
+      await runtime.jobStore.shutdown();
+    }
+  });
+
   test("daemon invalid CLI usage exits 2", async () => {
     const cases: string[][] = [
       ["daemon"],
@@ -428,7 +538,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
         "gpt-6.3-astra",
         "--effort",
         "high",
-        "--read-only",
         "--on-quota",
         "fallback",
         "--handoff",
@@ -454,7 +563,6 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
       cwd: "/tmp/repo",
       model: "gpt-6.3-astra",
       effort: "high",
-      readOnly: true,
       onQuota: "fallback",
       allowHandoff: true,
     });
@@ -598,7 +706,7 @@ describe("sdd session, workflow, and signal CLI (end-to-end subprocess)", () => 
   test("sdd --help documents daemon, session, workflow, and signal commands cleanly", async () => {
     const res = await runCliSubprocess(["--help"], makeSubprocessEnv());
     expect(res.code).toBe(0);
-    expect(res.stdout).toContain("daemon start|stop|status|install|uninstall [--json]");
+    expect(res.stdout).toContain("daemon start|stop|status|install|uninstall|check-mcp [--json]");
     expect(res.stdout).toContain("session turn <sessionId> <prompt>");
     expect(res.stdout).toContain("--on-quota fail|wait|fallback");
     expect(res.stdout).toContain("--handoff");

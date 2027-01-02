@@ -15,20 +15,17 @@
  * adapter's. No `danger-full-access`/full-access knob is ever emitted.
  */
 import type { AdapterResult, DispatchOpts } from "../types.ts";
-import type { FlatAdapterModule } from "./types.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
+import { resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "mistral";
 export const binary = "vibe";
-/** Verified against vibe 2.19.0: `--agent plan` selects the builtin non-writing plan agent. */
-export const supportsReadOnly = true;
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element.
-  const argv = readOnly ? ["vibe", "--agent", "plan"] : ["vibe", "--auto-approve"];
+  const argv = ["vibe"];
   if (addDir !== undefined) argv.push("--add-dir", addDir);
   argv.push("-p", prompt);
   return argv;
@@ -36,11 +33,11 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 export const envAllowlist: readonly string[] = ["MISTRAL_*", "VIBE_*"];
 
-const _check: FlatAdapterModule = { name, binary, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
+const _check: FlatAdapterModule = { name, binary, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

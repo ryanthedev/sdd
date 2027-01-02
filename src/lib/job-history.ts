@@ -81,6 +81,8 @@ function parseJobs(lines: string[]): Job[] {
       ) {
         out.push({
           id: parsed.id,
+          ...((parsed.termination === "cancelled" || parsed.termination === "timeout" || parsed.termination === "interrupted")
+            && { termination: parsed.termination }),
           adapter: parsed.adapter,
           ...(typeof parsed.account === "string" && { account: parsed.account }),
           kind: typeof parsed.kind === "string" ? parsed.kind : "default",
@@ -99,4 +101,12 @@ function parseJobs(lines: string[]): Job[] {
     }
   }
   return out.reverse(); // chronological order (oldest -> newest)
+}
+
+/** Read beyond the bounded in-memory cache when reconciling a durable binding. */
+export function historicalJob(historyPath: string, id: string): Job | undefined {
+  return jobsStore(historyPath, (db, source) => {
+    const row = db.query<{ data: string }, [string, string]>("SELECT data FROM jobs WHERE source=? AND id=?").get(source, id);
+    return row ? parseJobs([row.data])[0] : undefined;
+  });
 }

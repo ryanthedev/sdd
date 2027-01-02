@@ -22,7 +22,9 @@
  */
 import { buildOverview, type SddOverview } from "../lib/overview.ts";
 import { discoverPlugins, inspectPlugins, pluginDefaults } from "../lib/plugins.ts";
-import { isAbsolute } from "node:path";
+import { lstatSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { accountNameSchema } from "../lib/accounts.ts";
 import { accountMetadata, UnknownAccount, useAccount } from "../tools/accounts.ts";
@@ -35,6 +37,8 @@ import { hasModelDiscovery } from "../lib/models.ts";
 import { effectiveWeight, targetKey } from "../lib/task-profiles.ts";
 import { timingSafeEqual } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { WakeError } from "../lib/wake.ts";
+import { verifyOrigin, type WakeOutbox } from "./wakes.ts";
 import { createHttpMcpServer, readVersion } from "../register.ts";
 import { createCancelTool } from "../tools/cancel.ts";
 import { createDecideTool, inputShape as decideInputShape, type DecideToolDeps } from "../tools/decide.ts";
@@ -47,8 +51,9 @@ import { listAdapters, type Runtime } from "../tools/runtime.ts";
 import type { ToolResult } from "../tools/shared.ts";
 import { createWaitTool, inputShape as waitInputShape } from "../tools/wait.ts";
 import { stepSchema } from "../tools/workflow.ts";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { SessionError } from "./session.ts";
-import { DAEMON_SERVICE_NAMES, type DaemonClient } from "./client.ts";
+import { DAEMON_SERVICE_NAMES, defaultDaemonConfig, trimBase, type DaemonClient } from "./client.ts";
 import type { SessionState, SessionTurnRequest, SessionTurnResult } from "./types.ts";
 
 // ── Public types ────────────────────────────────────────────────────────────
@@ -87,6 +92,7 @@ export interface HttpApiDeps {
   mcpToken?: string;
   /** The Runtime every job-shaped route delegates to (JobStore, adapters dir, state paths). */
   runtime: Runtime;
+  wakes?: WakeOutbox;
   /** Session store. Undefined = not configured → 503 on those routes. */
   daemon?: HttpApiDaemonClient;
   /** Version reported by GET /v1/health. Defaults to the plugin manifest version. */
@@ -171,8 +177,6 @@ export interface AdapterReport {
   defaultKind?: string;
   capabilities: AdapterCapabilityReport[];
   modalities: AdapterModalities;
-  supportsReadOnly: boolean;
-  readOnlyNote?: string;
   supportsSessions: boolean;
   supportsLimits: boolean;
   supportsModels: boolean;
@@ -190,7 +194,6 @@ export interface ProfileTargetReport {
   model?: string;
   effort?: string;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   effectiveWeight: number;
   targetShare: number;
@@ -199,7 +202,6 @@ export interface ProfileTargetReport {
 export interface ProfileReport {
   name: string;
   description?: string;
-  readOnly?: boolean;
   kind?: string;
   targets: ProfileTargetReport[];
 }
@@ -308,7 +310,6 @@ const durableRequest = z.strictObject({
   effort: dispatchInputShape.effort,
   prompt: dispatchInputShape.prompt,
   timeoutMs: dispatchInputShape.timeoutMs.unwrap(),
-  readOnly: z.literal(true),
   outputSchema: dispatchInputShape.outputSchema.unwrap(),
   waitTimeoutMs: dispatchRequestSchema.shape.waitTimeoutMs,
 });
@@ -340,7 +341,6 @@ export const sessionTurnRequestSchema = z
     effort: effortSchema.optional(),
     kind: z.string().min(1).optional(),
     cwd: z.string().min(1).optional(),
-    readOnly: z.boolean().optional(),
     timeoutMs: z.number().int().positive().max(24 * 60 * 60 * 1000).optional(),
     onQuota: quotaPolicySchema.optional(),
     quotaPolicy: quotaPolicySchema.optional(),
@@ -357,8 +357,8 @@ export type SessionTurnHttpRequest = z.output<typeof sessionTurnRequestSchema>;
  */
 const [dispatchStepVariant, sessionTurnStepVariant, sleepStepVariant, waitSignalStepVariant, decideStepVariant] = stepSchema.options;
 export const strictStepSchema = z.discriminatedUnion("kind", [
-  dispatchStepVariant.strict(),
-  sessionTurnStepVariant.strict(),
+  z.strictObject(dispatchStepVariant.shape),
+  z.strictObject(sessionTurnStepVariant.shape),
   sleepStepVariant.strict(),
   waitSignalStepVariant.strict(),
   decideStepVariant.strict(),
@@ -619,6 +619,7 @@ async function readJsonObject(request: Request, maxBytes: number): Promise<Recor
     throw new HttpError(400, "invalid_json", "request body is not valid JSON");
   }
   if (!isRecord(parsed)) throw new HttpError(400, "invalid_json", "request body must be a JSON object");
+  if (containsReadOnlyKey(parsed)) throw new HttpError(400, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE);
   return parsed;
 }
 
@@ -757,7 +758,6 @@ function profilesReport(rt: Runtime): ProfilesResponse {
         ...(t.model !== undefined ? { model: t.model } : {}),
         ...(t.effort !== undefined ? { effort: t.effort } : {}),
         ...(t.kind !== undefined ? { kind: t.kind } : {}),
-        ...(t.readOnly !== undefined ? { readOnly: t.readOnly } : {}),
         ...(t.serviceTier !== undefined ? { serviceTier: t.serviceTier } : {}),
         effectiveWeight: w,
         targetShare: w > 0 && total > 0 ? w / total : 0,
@@ -766,7 +766,6 @@ function profilesReport(rt: Runtime): ProfilesResponse {
     return {
       name: p.name,
       ...(p.description !== undefined ? { description: p.description } : {}),
-      ...(p.readOnly !== undefined ? { readOnly: p.readOnly } : {}),
       ...(p.kind !== undefined ? { kind: p.kind } : {}),
       targets,
     };
@@ -783,7 +782,7 @@ async function daemonCall<T>(label: string, call: () => Promise<T>): Promise<T> 
   try {
     return await call();
   } catch (e) {
-    if (e instanceof SessionError) throw new HttpError(e.code, "session_failed", e.message);
+    if (e instanceof SessionError) throw new HttpError(e.code, e.reasonCode ?? "session_failed", e.message);
     log(redactSecrets(`http-api: daemon ${label} unreachable: ${e instanceof Error ? e.message : String(e)}`));
     throw new HttpError(503, "daemon_unavailable", `sdd daemon is unreachable for ${label}`);
   }
@@ -863,6 +862,13 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   // Every route executes on the daemon's own JobStore, whatever job plane the
   // injected runtime carries: an HTTP request is never forwarded to HTTP again.
   const rt = withLocalJobBackend(deps.runtime);
+  const requestRuntime = (request: Request): Runtime => ({
+    ...rt,
+    prepareWake: async () => {
+      if (!deps.wakes) throw new WakeError("worker_unavailable");
+      return deps.wakes.binding(await verifyOrigin(request.headers.get("x-omni-conv-token")));
+    },
+  });
   const maxBodyBytes = deps.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) {
     throw new RangeError(`maxBodyBytes must be a positive integer, got ${maxBodyBytes}`);
@@ -969,8 +975,6 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
         ...(a.defaultKind !== undefined ? { defaultKind: a.defaultKind } : {}),
         capabilities: capabilityReports(a),
         modalities: { ...(a.modalities ?? {}) },
-        supportsReadOnly: a.supportsReadOnly === true,
-        ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
         supportsSessions: a.supportsSessions === true,
         supportsLimits: a.readLimits !== undefined && a.parseLimits !== undefined,
         supportsModels: hasModelDiscovery(a),
@@ -1011,10 +1015,29 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     return toolResponse(await tool.handler(toolArgs), { fallbackCode: "decide_failed" });
   };
 
+  const wakeList: RouteHandler = async () => {
+    if (!deps.wakes) return fail(503, "wake_unavailable", "worker_unavailable");
+    return json(200, { ok: true, ...deps.wakes.list() });
+  };
+  const wakeMutation = (op: "add" | "retry"): RouteHandler => async ctx => {
+    try {
+      if (!deps.wakes) throw new WakeError("worker_unavailable");
+      const origin = await verifyOrigin(ctx.request.headers.get("x-omni-conv-token"));
+      const input = await body(ctx);
+      const notifications = op === "add"
+        ? deps.wakes.add(parseWith(z.strictObject({ jobIds: z.array(z.string().min(1)).min(1) }), input).jobIds, origin)
+        : [deps.wakes.retry(parseWith(z.strictObject({ notificationId: z.string().min(1) }), input).notificationId, origin)];
+      return json(200, { ok: true, notifications });
+    } catch (e) {
+      if (!(e instanceof WakeError)) throw e;
+      return fail(422, "wake_unavailable", e.message, { details: { reason: e.reason } });
+    }
+  };
+
   const dispatch: RouteHandler = async (ctx) => {
     const args: DispatchRequest = parseWith(dispatchRequestSchema, await body(ctx));
     const { wait, waitTimeoutMs, callerDepth, idempotencyKey, ...toolArgs } = args;
-    const dispatchTool = createDispatchTool(rt, { callerDepth, idempotencyKey });
+    const dispatchTool = createDispatchTool(requestRuntime(ctx.request), { callerDepth, idempotencyKey });
     const r = await dispatchTool.handler(toolArgs);
     if (r.isError === true || wait !== true) return toolResponse(r, { okStatus: args.dryRun ? 200 : 202, fallbackCode: "dispatch_failed" });
     const started = r.structuredContent ?? {};
@@ -1117,8 +1140,16 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
   };
 
 
-  const unsupported: RouteHandler = async () =>
-    fail(501, "unsupported", "Workflow and signal execution has been retired");
+  const unsupported: RouteHandler = async (ctx) => {
+    if (ctx.request.method === "POST") {
+      try {
+        await body(ctx);
+      } catch (e) {
+        if (e instanceof HttpError && e.code === READ_ONLY_REMOVED_CODE) throw e;
+      }
+    }
+    return fail(501, "unsupported", "Workflow and signal execution has been retired");
+  };
 
   const routes: Route[] = [
     compileRoute("/v1/health", { GET: health }),
@@ -1130,6 +1161,9 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/profiles", { GET: profiles }),
     compileRoute("/v1/gate", { POST: gate }),
     compileRoute("/v1/decide", { POST: decide }),
+    compileRoute("/v1/wake/add", { POST: wakeMutation("add") }),
+    compileRoute("/v1/wake/list", { GET: wakeList }),
+    compileRoute("/v1/wake/retry", { POST: wakeMutation("retry") }),
     compileRoute("/v1/dispatch", { POST: dispatch }),
     compileRoute("/v1/events", { GET: events }),
     compileRoute("/v1/jobs", { GET: jobsList }),
@@ -1169,8 +1203,8 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     routes.push(
       compileRoute("/v1/dispatches", { GET: async ctx => {
         refuseQuery(ctx);
-        const adapters = listAdapters(rt).filter(a => a.supportsReadOnly && binaryPresent(a.binary ?? a.name)).map(a => a.name);
-        return json(200, { ok: true, serviceId, protocol: 1, adapters });
+        const adapters = listAdapters(rt).filter(a => binaryPresent(a.binary ?? a.name)).map(a => a.name);
+        return json(200, { ok: true, serviceId, protocol: 2, adapters });
       } }),
       compileRoute("/v1/dispatches/:service/:key", {
         GET: async ctx => report(scope(ctx)),
@@ -1181,9 +1215,6 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
           if (reserved === "conflict") throw new HttpError(409, "idempotency_conflict", "Different request for this key");
           if (reserved === "claimed") {
             try {
-              if (!listAdapters(rt).some(a => a.name === args.adapter && a.supportsReadOnly)) {
-                throw Error("Requested read-only adapter is unavailable");
-              }
               const tool = createDispatchTool(rt, { durableKey: key });
               const reply = await tool.handler(args);
               if (reply.isError) journal.refuse(key, sanitizeErrorText(textOf(reply)));
@@ -1250,7 +1281,7 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
           }
           if (request.method !== "POST") return fail(405, "method_not_allowed", "POST required", { headers: { allow: "POST" } });
           const parsedBody = await readJsonObject(request, maxBodyBytes);
-          const server = createHttpMcpServer(rt, parsedBody);
+          const server = createHttpMcpServer(requestRuntime(request), parsedBody);
           const transport = new WebStandardStreamableHTTPServerTransport({
             sessionIdGenerator: undefined, enableJsonResponse: true,
           });
@@ -1270,5 +1301,312 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
         return fail(500, "internal_error", "internal error");
       }
     },
+  };
+}
+
+// ── Stateless HTTP /mcp smoke check ─────────────────────────────────────────
+
+export type McpTokenSource = "env" | "env_file" | "launch_agent" | "missing";
+
+export interface ResolvedMcpToken {
+  token: string | null;
+  source: McpTokenSource;
+}
+
+export interface ResolveLocalMcpTokenOptions {
+  env?: Readonly<Record<string, string | undefined>>;
+  envFilePath?: string;
+  launchAgentPlistPath?: string;
+}
+
+export interface McpCheckStepResult {
+  ok: boolean;
+  status?: number;
+  sessionIdHeader: boolean;
+  error?: string;
+}
+
+export interface McpInitializeCheck extends McpCheckStepResult {
+  serverName?: string;
+  serverVersion?: string;
+  protocolVersion?: string;
+}
+
+export interface McpToolsListCheck extends McpCheckStepResult {
+  toolCount?: number;
+  tools?: string[];
+}
+
+export interface McpCheckResult {
+  ok: boolean;
+  endpoint: string;
+  tokenSource: McpTokenSource;
+  stateless: boolean;
+  initialize: McpInitializeCheck;
+  toolsList: McpToolsListCheck;
+  error?: string;
+}
+
+export interface CheckMcpEndpointOptions extends ResolveLocalMcpTokenOptions {
+  /** Base daemon URL, e.g. `http://127.0.0.1:9080`. Defaults to `defaultDaemonConfig(env).workerUrl`. */
+  workerUrl?: string;
+  /** Explicit bearer token override (tests). */
+  token?: string;
+  /** Per-request timeout in ms. Default 5000. */
+  timeoutMs?: number;
+  /** Custom fetch implementation (tests). */
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
+}
+
+const MCP_DOTENV_TOKEN_RE = /^\s*(?:export\s+)?SDD_MCP_TOKEN\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))/;
+const MCP_PLIST_TOKEN_RE = /<key>SDD_MCP_TOKEN<\/key>\s*<string>([^<]*)<\/string>/;
+
+function readOwnerFile(path: string): string | null {
+  try {
+    const lst = lstatSync(path);
+    if (!lst.isFile() || lst.isSymbolicLink()) return null;
+    if (process.getuid && lst.uid !== process.getuid()) return null;
+    if (lst.mode & 0o022) return null;
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+/**
+ * Resolve the local `SDD_MCP_TOKEN` from (1) environment, (2) owner-only
+ * `${XDG_CONFIG_HOME:-~/.config}/sdd/.env`, or (3) the macOS worker
+ * LaunchAgent plist. Never throws.
+ */
+export function resolveLocalMcpToken(opts: ResolveLocalMcpTokenOptions = {}): ResolvedMcpToken {
+  const env = opts.env ?? process.env;
+  const fromEnv = env.SDD_MCP_TOKEN?.trim();
+  if (fromEnv) return { token: fromEnv, source: "env" };
+
+  const home = env.HOME && isAbsolute(env.HOME) ? env.HOME : homedir();
+  const xdgConfig = env.XDG_CONFIG_HOME && isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : join(home, ".config");
+  const envFile = opts.envFilePath ?? join(xdgConfig, "sdd", ".env");
+  const dotenvRaw = readOwnerFile(envFile);
+  if (dotenvRaw !== null) {
+    for (const line of dotenvRaw.split(/\r?\n/)) {
+      const m = MCP_DOTENV_TOKEN_RE.exec(line);
+      if (!m) continue;
+      const val = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+      if (val.length > 0) return { token: val, source: "env_file" };
+    }
+  }
+
+  const plistPath = opts.launchAgentPlistPath ?? join(home, "Library", "LaunchAgents", "dev.ryanthedev.sdd.worker.plist");
+  const plistRaw = readOwnerFile(plistPath);
+  if (plistRaw !== null) {
+    const m = MCP_PLIST_TOKEN_RE.exec(plistRaw);
+    if (m) {
+      const val = unescapeXml(m[1] ?? "").trim();
+      if (val.length > 0) return { token: val, source: "launch_agent" };
+    }
+  }
+
+  return { token: null, source: "missing" };
+}
+
+function extractRpcError(status: number, body: unknown, fallback: string): string {
+  if (isRecord(body)) {
+    if (typeof body.error === "string" && body.error.length > 0) return sanitizeErrorText(body.error);
+    if (isRecord(body.error) && typeof body.error.message === "string" && body.error.message.length > 0) {
+      return sanitizeErrorText(body.error.message);
+    }
+  }
+  return sanitizeErrorText(fallback || `HTTP ${status}`);
+}
+
+/**
+ * Probe a live stateless Streamable HTTP `/mcp` endpoint with `initialize` +
+ * `tools/list` using the local bearer token. Never leaks the token in results.
+ */
+export async function checkMcpEndpoint(opts: CheckMcpEndpointOptions = {}): Promise<McpCheckResult> {
+  const env = opts.env ?? process.env;
+  const baseUrl = opts.workerUrl ?? defaultDaemonConfig(env).workerUrl;
+  const endpoint = `${trimBase(baseUrl)}/mcp`;
+  const timeoutMs = opts.timeoutMs ?? 5_000;
+  const doFetch = opts.fetch ?? globalThis.fetch;
+
+  const resolved: ResolvedMcpToken = opts.token !== undefined
+    ? { token: opts.token.trim() || null, source: opts.token.trim() ? "env" : "missing" }
+    : resolveLocalMcpToken(opts);
+
+  if (resolved.token === null) {
+    const msg = "SDD_MCP_TOKEN not found in environment, ~/.config/sdd/.env, or LaunchAgent plist";
+    return {
+      ok: false,
+      endpoint,
+      tokenSource: "missing",
+      stateless: false,
+      initialize: { ok: false, sessionIdHeader: false, error: msg },
+      toolsList: { ok: false, sessionIdHeader: false, error: "skipped" },
+      error: msg,
+    };
+  }
+
+  const token = resolved.token;
+  const postRpc = async (
+    id: number,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<{ ok: true; status: number; sessionIdHeader: boolean; result: unknown } | { ok: false; status?: number; sessionIdHeader: boolean; error: string }> => {
+    let res: Response;
+    try {
+      res = await doFetch(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/json, text/event-stream",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      return {
+        ok: false,
+        sessionIdHeader: false,
+        error: sanitizeErrorText(e instanceof Error ? e.message : String(e)),
+      };
+    }
+
+    const sessionIdHeader = res.headers.has("mcp-session-id");
+    let rawText = "";
+    try {
+      rawText = await res.text();
+    } catch (e) {
+      return {
+        ok: false,
+        status: res.status,
+        sessionIdHeader,
+        error: sanitizeErrorText(e instanceof Error ? e.message : String(e)),
+      };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return {
+        ok: false,
+        status: res.status,
+        sessionIdHeader,
+        error: sanitizeErrorText(res.ok ? "non-JSON response from /mcp" : `HTTP ${res.status}: ${rawText || res.statusText}`),
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        sessionIdHeader,
+        error: `HTTP ${res.status}: ${extractRpcError(res.status, parsed, res.statusText)}`,
+      };
+    }
+
+    if (!isRecord(parsed)) {
+      return { ok: false, status: res.status, sessionIdHeader, error: "invalid JSON-RPC response" };
+    }
+    if (parsed.error !== undefined) {
+      return {
+        ok: false,
+        status: res.status,
+        sessionIdHeader,
+        error: extractRpcError(res.status, parsed, "JSON-RPC error"),
+      };
+    }
+    return { ok: true, status: res.status, sessionIdHeader, result: parsed.result };
+  };
+
+  const initRpc = await postRpc(1, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "sdd-check-mcp", version: readVersion() },
+  });
+
+  if (!initRpc.ok) {
+    return {
+      ok: false,
+      endpoint,
+      tokenSource: resolved.source,
+      stateless: !initRpc.sessionIdHeader,
+      initialize: {
+        ok: false,
+        ...(initRpc.status !== undefined ? { status: initRpc.status } : {}),
+        sessionIdHeader: initRpc.sessionIdHeader,
+        error: initRpc.error,
+      },
+      toolsList: { ok: false, sessionIdHeader: false, error: "skipped" },
+      error: initRpc.error,
+    };
+  }
+
+  const initResult = isRecord(initRpc.result) ? initRpc.result : {};
+  const serverInfo = isRecord(initResult.serverInfo) ? initResult.serverInfo : {};
+  const initialize: McpInitializeCheck = {
+    ok: true,
+    status: initRpc.status,
+    sessionIdHeader: initRpc.sessionIdHeader,
+    ...(typeof serverInfo.name === "string" ? { serverName: serverInfo.name } : {}),
+    ...(typeof serverInfo.version === "string" ? { serverVersion: serverInfo.version } : {}),
+    ...(typeof initResult.protocolVersion === "string" ? { protocolVersion: initResult.protocolVersion } : {}),
+  };
+
+  const listRpc = await postRpc(2, "tools/list", {});
+  let toolsList: McpToolsListCheck;
+  if (!listRpc.ok) {
+    toolsList = {
+      ok: false,
+      ...(listRpc.status !== undefined ? { status: listRpc.status } : {}),
+      sessionIdHeader: listRpc.sessionIdHeader,
+      error: listRpc.error,
+    };
+  } else {
+    const listResult = isRecord(listRpc.result) ? listRpc.result : {};
+    if (!Array.isArray(listResult.tools)) {
+      toolsList = {
+        ok: false,
+        status: listRpc.status,
+        sessionIdHeader: listRpc.sessionIdHeader,
+        error: "tools/list response missing tools array",
+      };
+    } else {
+      const tools = listResult.tools.flatMap((t) => (isRecord(t) && typeof t.name === "string" ? [t.name] : []));
+      toolsList = {
+        ok: true,
+        status: listRpc.status,
+        sessionIdHeader: listRpc.sessionIdHeader,
+        toolCount: tools.length,
+        tools,
+      };
+    }
+  }
+
+  const stateless = !initialize.sessionIdHeader && !toolsList.sessionIdHeader;
+  const ok = initialize.ok && toolsList.ok && stateless;
+  const error = ok
+    ? undefined
+    : toolsList.error ?? (!stateless ? "endpoint returned Mcp-Session-Id header; expected stateless MCP" : "MCP check failed");
+
+  return {
+    ok,
+    endpoint,
+    tokenSource: resolved.source,
+    stateless,
+    initialize,
+    toolsList,
+    ...(error !== undefined ? { error } : {}),
   };
 }

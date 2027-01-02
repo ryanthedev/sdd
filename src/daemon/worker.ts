@@ -3,7 +3,6 @@ import { createSessionStore, startQuotaPoller } from "./local-state.ts";
 import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
-import { governorDir } from "../lib/governor.ts";
 import { defaultJobHistoryPath } from "../lib/job-history.ts";
 import { appendLedger } from "../lib/ledger.ts";
 import { log } from "../lib/log.ts";
@@ -13,6 +12,7 @@ import { defaultPluginDirs } from "../lib/plugins.ts";
 import { createRuntime } from "../tools/runtime.ts";
 import { DAEMON_SERVICE_NAMES, defaultDaemonConfig, hostUrl } from "./client.ts";
 import { createRuntimeExecutor, type DaemonExecutor } from "./executor.ts";
+import { WakeOutbox } from "./wakes.ts";
 import { localHeaders, createHttpApiHandler, HTTP_API_PREFIX, remoteClientRefused, type HttpApiDeps } from "./http-api.ts";
 import { resolveDaemonConfig, type DaemonConfig } from "./types.ts";
 
@@ -150,12 +150,19 @@ export async function startStandaloneWorker(opts: WorkerOptions & { api: HttpApi
     client: () => ({ session }),
   };
   try {
-    const worker = await startWorker({ ...opts, api: { ...opts.api, daemon } });
+    const wakes = new WakeOutbox(db, runtime.jobStore);
+    const worker = await startWorker({ ...opts, api: { ...opts.api, daemon, wakes } });
+    try {
+      wakes.start();
+    } catch (error) {
+      await worker.stop();
+      throw error;
+    }
     const poller = startQuotaPoller(db, opts.exec, config.pollIntervalMs, runtime.accountsConfigPath);
     let stopped: Promise<void> | undefined;
     return {
       ...worker,
-      stop: () => stopped ??= Promise.all([worker.stop(), poller.stop()]).then(() => db.close()),
+      stop: () => stopped ??= Promise.all([worker.stop(), poller.stop(), wakes.stop()]).then(() => db.close()),
     };
   } catch (error) {
     db.close();
@@ -169,7 +176,6 @@ export async function runWorker(): Promise<void> {
   const runtime = createRuntime({
     accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
-    governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
     routeHistoryPath: defaultRouteHistoryPath(),

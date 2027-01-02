@@ -3,11 +3,7 @@
  * Pure data + pure functions, no I/O: JobStore (Phase 2) spawns `buildArgs`'
  * argv and feeds the captured stdout/stderr/exitCode into `parseResult`.
  *
- * The harness always runs under `--sandbox workspace-write`: it may edit the
- * tree it is dispatched into, and nothing outside it. `danger-full-access` is
- * never emitted. Whether it is safe to let codex edit a given tree right now —
- * and whether two jobs may share one — is the CALLER's decision, not this
- * adapter's.
+ * Codex enforces its configured permissions. Callers decide whether jobs can safely share a tree.
  *
  * Output split (verified against `codex exec --help` in this environment):
  * codex writes progress to STDERR and its final answer to STDOUT. `raw` is
@@ -36,7 +32,9 @@ import {
   parseImageResult,
   resolveImageOutputPath,
 } from "../lib/image-contract.ts";
-import { resolveMediaPaths, resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { detectStderrDenial, formatDenialSummary, scrubBypassHints } from "../lib/denial.ts";
+import { classifyFailure } from "../lib/error-classify.ts";
+import { resolveMediaPaths, resolveOptionalAddDir } from "../lib/path-barricade.ts";
 
 export const name = "codex";
 
@@ -53,7 +51,6 @@ const EFFORT_LEVELS: ReadonlySet<string> = new Set(effortLevels);
 /** Per-call service tier allowlist (`-c service_tier=<tier>`). */
 const SERVICE_TIERS: ReadonlySet<string> = new Set(["fast", "flex", "priority"]);
 
-export const supportsReadOnly = true;
 export const supportsSessions = true;
 
 const CONTRACT_SUFFIX =
@@ -73,38 +70,19 @@ export function injectContract(prompt: string): string {
 }
 
 /**
- * `codex exec [...flags] --sandbox workspace-write <prompt>` as an argv array
- * (argv[0] is the `codex` binary itself — JobStore spawns argv[0] with the rest
- * as args). Flag assembly is delegated to the shared buildCodexArgv so ordering
- * and the sandbox barricade live in one place.
- *
- * SECURITY (per-call allowlist): this trust boundary reads ONLY `opts.model`,
- * `opts.effort`, `opts.serviceTier`, `opts.readOnly`, `opts.addDir` and the
- * media keys (`images` validated by the path barricade; `audio`/`video`
- * refused) — never arbitrary configOverrides from opts. An open
- * `-c key=value` passthrough would let a caller emit
- * `-c sandbox_mode=danger-full-access` and subvert the `--sandbox` barricade.
- * `effort` maps to the single hardcoded key `model_reasoning_effort`, so a
- * caller can never choose the config key. Invalid values throw (loud failure
- * beats silently running at the wrong model/effort); the dispatch tool
- * surfaces the throw as a clean MCP error.
+ * Build a prompt-last argv. Only allowlisted effort and service tier values
+ * reach fixed -c keys. Arbitrary overrides could change the user's permissions.
  */
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  return buildCodexArgv(prompt, toArgvConfig(opts, true));
+  return buildCodexArgv(prompt, toArgvConfig(opts));
 }
 
 /**
- * The per-call allowlist, shared by EVERY codex kind.
- *
- * Extracted so the image kind cannot drift into its own copy: this is the trust
- * boundary described above, and two copies means one of them eventually stops
- * rejecting `sandbox_mode=danger-full-access`.
+ * Both Codex kinds share the same per-call allowlist.
  */
-function toArgvConfig(opts: DispatchOpts, allowReadOnly: boolean): CodexArgvConfig {
+function toArgvConfig(opts: DispatchOpts): CodexArgvConfig {
   const cfg: CodexArgvConfig = {};
   if (inTempDir(opts.cwd)) cfg.skipGitRepoCheck = true;
-  const readOnly = resolveReadOnly(name, opts, allowReadOnly);
-  if (readOnly) cfg.readOnly = true;
   const addDir = resolveOptionalAddDir(name, opts);
   if (addDir !== undefined) cfg.addDir = addDir;
   rejectUnsupportedMedia(opts);
@@ -201,8 +179,8 @@ function rejectUnsupportedMedia(opts: DispatchOpts): void {
  * codex refuses to run outside a git repository unless told `--skip-git-repo-check`. That guard exists so codex
  * never edits files git cannot give back, and outside the temp dirs it stays on. Inside them there is nothing to
  * give back: a dispatch into a scratch folder (a video-ingest run writing a report page into /tmp, 2026-10-29)
- * is the whole point, and refusing it made codex useless there. Lexical on purpose: adapters do no I/O, and a
- * symlink out of /tmp still lands under the workspace-write sandbox rooted at that cwd.
+ * is the whole point, and refusing it made codex useless there. This lexical check only controls the git guard.
+ * Codex decides which paths are writable.
  */
 const TEMP_ROOTS = [...new Set([tmpdir(), "/tmp", "/private/tmp"].map((p) => resolve(p)))];
 
@@ -287,8 +265,8 @@ function codexFailureSummary(stderr: string, exitCode: number, jsonlError?: stri
       "dispatch codex with a git-repo cwd, or dispatch it in a folder under /tmp (where the check is skipped)."
     );
   }
-  const tail = stderrTail(stripContractEcho(stderr), 600);
-  const jsonlDetail = jsonlError ? stderrTail(jsonlError, 600) : "";
+  const tail = scrubBypassHints(stderrTail(stripContractEcho(stderr), 600));
+  const jsonlDetail = jsonlError ? scrubBypassHints(stderrTail(jsonlError, 600)) : "";
   if (jsonlDetail && tail && !tail.includes(jsonlDetail)) {
     const combined = stderrTail(`${jsonlDetail} (${tail})`, 600);
     return `codex exited ${exitCode}: ${combined}`;
@@ -373,15 +351,22 @@ function parseCodexJsonl(stdout: string): CodexJsonl | null {
   return matched ? { vendorSessionId, lastAgentMessage, lastError } : null;
 }
 
+function codexDenialSummary(stderr: string, error: string | undefined, ctx?: RunContext): string | undefined {
+  const code = classifyFailure(error ?? "", stderr);
+  if (code === "quota" || code === "rate_limit") return undefined;
+  const denied = detectStderrDenial(error ?? "") ?? detectStderrDenial(stderr);
+  return denied === undefined ? undefined : formatDenialSummary(name, denied, ctx);
+}
+
 /** Extract + validate the contract markers from stdout; `raw` is always stdout-only (see header). */
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
   const jsonl = parseCodexJsonl(stdout);
   const session = jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {};
 
   if (exitCode !== 0) {
     return {
       status: "failed",
-      summary: codexFailureSummary(stderr, exitCode, jsonl?.lastError),
+      summary: codexDenialSummary(stderr, jsonl?.lastError, ctx) ?? codexFailureSummary(stderr, exitCode, jsonl?.lastError),
       artifacts: [],
       raw: stdout,
       ...session,
@@ -389,10 +374,12 @@ export function parseResult(stdout: string, stderr: string, exitCode: number): A
   }
 
   const text = jsonl ? (jsonl.lastAgentMessage ?? "") : stdout;
-  if (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text)) {
+  if (ctx?.opts.contract !== "none" && (!VERDICT_RE.test(text) || !FINDINGS_RE.test(text))) {
     return {
       status: "failed",
-      summary: "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
+      summary:
+        codexDenialSummary(stderr, jsonl?.lastError, ctx) ??
+        "codex output is missing the required contract marker(s) (VERDICT:/## Findings)",
       artifacts: [],
       raw: stdout,
       ...session,
@@ -620,9 +607,8 @@ function toResetCredits(raw: unknown): UsageSnapshot["resetCredits"] {
  * image contract works unchanged here: the destination travels in the prompt,
  * and `parseImageResult` stats the file rather than trusting the harness.
  *
- * Sandbox: `workspace-write` (the same as the default kind, via
- * `buildCodexArgv`) is what lets the child write the PNG at all. An absolute
- * `outputPath` outside the cwd is the caller's explicit choice; the barricade
+ * Codex permissions must allow writing the requested PNG.
+ * An absolute `outputPath` outside the cwd is the caller's explicit choice; the barricade
  * in `resolveImageOutputPath` only stops a RELATIVE path from escaping.
  */
 const IMAGE_MARKER = "CODEX_IMAGE_SAVED";
@@ -690,9 +676,7 @@ export function parseModels(raw: unknown): ModelInfo[] {
 
 function buildImageArgs(prompt: string, opts: DispatchOpts): string[] {
   const outPath = resolveImageOutputPath(name, opts);
-  // Model/effort/serviceTier still apply; readOnly is rejected because image
-  // generation must write the PNG.
-  return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts, false));
+  return buildCodexArgv(appendSavePath(prompt, outPath), toArgvConfig(opts));
 }
 
 export function parseUsage(stdout: string, _stderr: string, ctx?: RunContext): UsageRecord | null {
@@ -714,6 +698,7 @@ export const capabilities: Record<string, Capability> = {
       const result = parseImageResult(name, IMAGE_MARKER_RE, text, exitCode, diagStderr, ctx);
       return {
         ...result,
+        summary: result.status === "failed" ? codexDenialSummary(stderr, jsonl?.lastError, ctx) ?? result.summary : result.summary,
         raw: stdout,
         ...(jsonl ? { text } : {}),
         ...(jsonl?.vendorSessionId ? { vendorSessionId: jsonl.vendorSessionId } : {}),
@@ -736,7 +721,6 @@ const _check: MultiAdapterModule = {
   capabilities,
   defaultKind,
   effortLevels,
-  supportsReadOnly,
   supportsSessions,
   envAllowlist,
   modalities,

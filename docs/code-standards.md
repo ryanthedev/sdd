@@ -26,7 +26,7 @@ import { log } from "../lib/log.ts";
 log("adapter loaded:", name);
 ```
 
-**Never let a caller's opts reach codex's `-c` config passthrough.** An open `key=value` passthrough would let a caller emit `sandbox_mode=danger-full-access` and defeat the `--sandbox` barricade.
+**Never let a caller's opts reach codex's `-c` config passthrough.** An open `key=value` passthrough would let a caller override the user's Codex permissions.
 ```typescript
 // BAD — arbitrary caller-controlled config keys
 if (opts.configOverrides) cfg.configOverrides = opts.configOverrides as Record<string, string>;
@@ -64,7 +64,7 @@ function pushOptionalStringFlag(flags: string[], opts: DispatchOpts, key: string
 export const name = "grok";
 
 export function buildArgs(prompt: string, _opts: DispatchOpts): string[] {
-  return ["grok", "--always-approve", "-p", prompt]; // flags then prompt — prompt is always last
+  return ["grok", "-p", prompt]; // flags then prompt — prompt is always last
 }
 export const injectContract = injectReviewContract;      // shared helper, not reimplemented
 export function parseResult(stdout: string, _stderr: string, exitCode: number): AdapterResult {
@@ -211,8 +211,8 @@ New adapter → `src/adapters/<name>.ts` + `test/adapter-<name>.test.ts`. New to
 
 - **Bun runtime, `bun test` only** — no Jest/Vitest/ts-node. `.ts` files run directly, no build step.
 - **Adapter discovery is a directory scan (`readdirSync` + synchronous `createRequire`), not a hand-maintained registry.** Adding an adapter is dropping a file, never editing a list. `discover.ts` never throws — a malformed adapter file is a stderr warning and a skip, because a bad third-party-ish adapter file must never crash the MCP server.
-- **The JobStore imposes no concurrency policy — every dispatch runs immediately, in parallel.** No job is refused because another is already running in the same `cwd`; the server does not model which jobs read and which write. Agent harnesses are unconditionally permissive (codex `--sandbox workspace-write`, agy `--dangerously-skip-permissions`, grok `--always-approve`, qwen `--yolo`, mistral `--auto-approve`; kimi emits none — it refuses one alongside `-p` — yet its one-shot mode is permissive regardless), so any dispatched harness may edit the tree it is handed. Serializing jobs that would collide on one tree — or handing them separate `cwd`s — is the caller's decision. See `src/lib/jobs.ts:15`.
-- **One adapter per harness; tiers are per-call opts, not variant files.** codex's model and reasoning effort come from `opts.model`/`opts.effort` on the dispatch call, allowlisted in `codex.ts` so a caller can never reach an arbitrary `-c key=value` (which could escalate `--sandbox workspace-write`). Pinned variant adapters were removed — a file per model/effort combination is a roster to maintain, not a capability.
+- **The JobStore imposes no concurrency policy — every dispatch runs immediately, in parallel.** No job is refused because another is already running in the same `cwd`; the server does not model which jobs read and which write. SDD emits no permission-bypass flags and lets each harness enforce its own configured permissions and native sandbox (`agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval). Obsolete `readOnly` requests are rejected with `read_only_removed`. Serializing jobs that would collide on one tree — or handing them separate `cwd`s — is the caller's decision. See `src/lib/jobs.ts:15`.
+- **One adapter per harness; tiers are per-call opts, not variant files.** codex's model and reasoning effort come from `opts.model`/`opts.effort` on the dispatch call, allowlisted in `codex.ts` so a caller can never reach an arbitrary `-c key=value`. Pinned variant adapters were removed — a file per model/effort combination is a roster to maintain, not a capability.
 - **An adapter DECLARES I/O, it never performs it.** The account-limits capability is the pattern: `readLimits` is a pure literal describing a JSON-RPC call and `parseLimits` is a pure normalizer, while `src/lib/limits.ts` does the spawning. Both halves or neither — discovery rejects a file that exports only one.
 - **External artifact paths (e.g. an `image` kind's PNG output) land outside the source tree**, at an absolute path the caller names — `buildArgs` resolves it to an absolute path itself rather than delegating that resolution to the harness. See `src/lib/image-contract.ts`.
 - Zod for MCP tool input validation (`src/tools/dispatch.ts` `inputShape`) — this is the schema boundary a raw MCP client actually hits; TypeScript types alone don't validate JSON-RPC payloads at runtime.
@@ -226,7 +226,7 @@ New adapter → `src/adapters/<name>.ts` + `test/adapter-<name>.test.ts`. New to
 - The `_check: Adapter = {...}` compile-time port-conformance proof pattern
 
 **`src/adapters/_codex-shared.ts` + `src/adapters/codex.ts`** — demonstrates:
-- The shared-extraction pattern: one helper (`buildCodexArgv`) owns flag spelling, flag ORDER, and the sandbox barricade, so the ordering invariant exists in exactly one place
+- The shared-extraction pattern: one helper (`buildCodexArgv`) owns flag spelling, flag ORDER, and prompt placement, so the ordering invariant exists in exactly one place
 - The declared-capability pattern: `readLimits` (data) + `parseLimits` (pure function), performed elsewhere
 - Payload normalizers that DEGRADE rather than throw, and never report an unquantified window as `0%`
 - `_`-prefix convention keeping a helper out of adapter discovery

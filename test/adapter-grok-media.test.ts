@@ -60,7 +60,6 @@ describe("image", () => {
       [{ params: { resolution: "4k" } }, /resolution must be one of/],
       [{ params: { aspect_ratio: "7:3" } }, /aspect_ratio must be one of/],
       [{ images: ["1", "2", "3", "4", "5", "6"] }, /at most 5 input pictures/],
-      [{ readOnly: true }, /readOnly/],
       [{ outputSchema: {} }, /outputSchema/],
       [{ isolation: "worktree" }, /isolation/],
     ];
@@ -157,7 +156,6 @@ describe("video", () => {
         [{ video: clip, params: { mode: "edit", [name]: 5 } }, /does not apply to mode edit, which takes: no parameters/]),
       [{ video: clip, params: { mode: "extend", resolution: "720p" } }, /does not apply to mode extend/],
       ...[1, 11].map((duration): [DispatchOpts, RegExp] => [{ video: clip, params: { mode: "extend", duration } }, /from 2 to 10/]),
-      [{ readOnly: true }, /readOnly/],
       [{ outputSchema: {} }, /outputSchema/],
       [{ isolation: "worktree" }, /isolation/],
     ];

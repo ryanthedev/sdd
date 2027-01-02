@@ -71,7 +71,7 @@ const BASE = {
     review: {
       targets: [
         { adapter: "alpha", model: "alpha-big", effort: "high", serviceTier: "priority" },
-        { adapter: "beta", model: "beta-pro", effort: "xhigh", readOnly: true },
+        { adapter: "beta", model: "beta-pro", effort: "xhigh" },
         { adapter: "gamma", model: "gamma-1" },
       ],
     },
@@ -145,7 +145,7 @@ describe("dispatch profiles", () => {
     });
     expect(r.isError).toBeUndefined();
     expect(payload(r).adapter).toBe("beta");
-    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "xhigh", readOnly: true });
+    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "xhigh" });
     expect(history(f.historyPath)[0]).toMatchObject({ adapter: "beta" });
   });
 
@@ -170,7 +170,7 @@ describe("dispatch profiles", () => {
     const r = await createDispatchTool(f.rt).handler({ adapter: "beta", profile: "review", effort: "low", prompt: "p", cwd: f.dir });
     expect(r.isError).toBeUndefined();
     expect(payload(r).adapter).toBe("beta");
-    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "low", readOnly: true });
+    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "low" });
     // Explicit-adapter dispatch never writes auto-route history.
     expect(history(f.historyPath)).toEqual([]);
   });
@@ -189,7 +189,7 @@ describe("dispatch profiles", () => {
     expect(r.isError).toBeUndefined();
     expect(payload(r).adapter).toBe("beta");
     expect(payload(r).routedFrom).toBe("alpha");
-    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "xhigh", readOnly: true });
+    expect(f.calls[0]?.opts).toEqual({ cwd: f.dir, model: "beta-pro", effort: "xhigh" });
   });
 
   test("fallback without a profile drops the primary's model and serviceTier", async () => {

@@ -9,14 +9,13 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSavedFileResult, type SavedExtension } from "../lib/image-contract.ts";
 import { isJsonObject } from "../lib/json-schema.ts";
-import { realpathOrNearest, resolveReadOnly } from "../lib/path-barricade.ts";
+import { realpathOrNearest } from "../lib/path-barricade.ts";
 import { ERROR_CODES, InvalidParamsError, type AdapterResult, type DispatchOpts, type UsageRecord } from "../types.ts";
 import type { RunContext } from "./types.ts";
 import { parseUsageMarker } from "./_usage-marker.ts";
 
 /** Refuse dispatch options that only make sense for an agent. `noun` is what the kind makes. */
 export function refuseAgentOpts(name: string, noun: string, opts: DispatchOpts): void {
-  resolveReadOnly(name, opts, false);
   if (opts.outputSchema !== undefined) {
     throw new InvalidParamsError(`${name}: outputSchema is not supported: it would change the prompt, and a ${noun} cannot answer it`);
   }

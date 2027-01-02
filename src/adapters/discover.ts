@@ -137,20 +137,17 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     missing.push("effortLevels");
   }
 
-  const supportsReadOnly = mod.supportsReadOnly;
-  if (supportsReadOnly !== undefined && typeof supportsReadOnly !== "boolean") {
-    missing.push("supportsReadOnly");
+  if (mod.supportsReadOnly !== undefined) {
+    log(`adapter "${String(name ?? "unknown")}": obsolete export "supportsReadOnly" is ignored (readOnly mode was removed)`);
+  }
+  if (mod.readOnlyNote !== undefined) {
+    log(`adapter "${String(name ?? "unknown")}": obsolete export "readOnlyNote" is ignored (readOnly mode was removed)`);
   }
 
-  // Optional session capability flag; present → must be a boolean, like `supportsReadOnly`.
+  // Optional session capability flag; present → must be a boolean.
   const supportsSessions = mod.supportsSessions;
   if (supportsSessions !== undefined && typeof supportsSessions !== "boolean") {
     missing.push("supportsSessions");
-  }
-
-  const readOnlyNote = mod.readOnlyNote;
-  if (readOnlyNote !== undefined && typeof readOnlyNote !== "string") {
-    missing.push("readOnlyNote");
   }
 
   const models = mod.models;
@@ -208,8 +205,6 @@ function toAdapter(mod: Record<string, unknown>): Adapter | { missing: string[] 
     readLimits: isLimitsProbe(readLimits) ? readLimits : undefined,
     parseLimits: typeof parseLimits === "function" ? (parseLimits as Adapter["parseLimits"]) : undefined,
     effortLevels: Array.isArray(effortLevels) ? (effortLevels as readonly string[]) : undefined,
-    supportsReadOnly: typeof supportsReadOnly === "boolean" ? supportsReadOnly : undefined,
-    readOnlyNote: typeof readOnlyNote === "string" ? readOnlyNote : undefined,
     models: isModelInfoList(models) ? models : undefined,
     envAllowlist: Array.isArray(envAllowlist) ? (envAllowlist as readonly string[]) : undefined,
     readModels: isModelsProbe(readModels) ? readModels : undefined,

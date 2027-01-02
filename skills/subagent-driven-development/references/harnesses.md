@@ -1,24 +1,25 @@
 # Harness roster — capabilities & auth
 
-A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all twelve, and reports a `kinds` list for any harness that does more than one thing.
+A *harness* here is an external CLI (`codex`, `agy`, and friends) that `sdd` spawns as a child process in the current working tree to do one bounded task — review, second opinion, implementation, image generation, or a step of the video pipeline — and report back a structured `{status, summary, artifacts, raw}` result. Each harness is wrapped by an adapter in `src/adapters/`; `list_adapters` enumerates all thirteen, and reports a `kinds` list for any harness that does more than one thing.
 
 The load-bearing distinction: **a harness that shows up in `list_adapters` with `binaryPresent: true` is INSTALLED, not necessarily USABLE.** `binaryPresent` is a `Bun.which` PATH check and nothing more — it cannot see whether the CLI is logged in, has an active subscription, or has an API key in the environment. The honest way to tell whether a harness will actually run is `check_adapter(name)`, which runs a real minimal probe through the dispatch path and reports what happened. See [Auth is not presence](#auth-is-not-presence) below.
 
 ## Capability table
 
-By default every agent harness runs permissively (so it can act headlessly without blocking on TTY prompts). Pass `readOnly: true` on `dispatch` to run in native non-writing mode where supported: `claude` (`--permission-mode plan`), `codex` (`--sandbox read-only`), `agy` (`--sandbox --mode plan` plus a deny list; reads files by exact path only, so name the files or paste the diff or command output into the prompt; see the agy gotcha in SKILL.md), `grok` (`--sandbox read-only --permission-mode plan`; plan mode alone lets shell writes through, and temp dirs and the grok home folder stay writable), and `mistral` (`--agent plan`). `kimi` (whose CLI refuses `--plan` alongside `-p`) and `qwen` reject `readOnly: true` loudly rather than silently running permissively. Whether two writable jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
+SDD emits no permission-bypass flags (`--dangerously-skip-permissions`, `--yolo`, `--auto-approve`, `--always-approve`, etc.) and lets each harness enforce its own configured permissions and native sandbox (`agy` keeps `--sandbox`; `kimi -p` applies its own automatic approval which SDD does not set). The former `readOnly` mode has been removed (`read_only_removed`). For reviews, use `profile: "review"` or `ensemble` (advisory instruction, not enforcement). Whether two jobs can safely share a `cwd` is still the caller's call — the server serializes nothing.
 
 ### Agent harnesses
 
 | Adapter | Provider / CLI | PATH binary | What it's for | Auth requirement |
 |---|---|---|---|---|
-| `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), `readOnly:true` (`--permission-mode plan`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
-| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); runs `--sandbox workspace-write` (or `--sandbox read-only` with `readOnly:true`); supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
-| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; supports `model` (live via `list_models`), `readOnly:true` (`--sandbox read-only --permission-mode plan`), and `addDir` | `XAI_API_KEY` env var |
-| `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; supports `model` (`-m`) and `addDir`; rejects `readOnly:true` (CLI refuses `--plan` with `-p`) | `MOONSHOT_API_KEY` env var |
-| `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; rejects `readOnly:true` | `DASHSCOPE_API_KEY` env var |
-| `mistral` | Mistral Vibe, `vibe -p` | `vibe` (name ≠ binary) | Review / second opinion; supports `readOnly:true` (`--agent plan`) and `addDir` | `MISTRAL_API_KEY` env var |
-| `agy` | General review/implement harness, `agy --print` | `agy` | Review AND implement; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max`), `readOnly:true` (`--sandbox --mode plan` plus a deny list; reads files by exact path only (agy reports no listing or search tool), so name the files or paste the diff; no shell, writes, MCP or URL fetches; plan files may land under `~/.gemini/antigravity-cli/brain/`, unverified under the deny list), and `addDir` | agy's own login flow; verify with `check_adapter` |
+| `claude` | Anthropic Claude Code (`claude -p`, `--no-session-persistence`) | `claude` | Review / second opinion / implement; native Claude permissions; supports `model` (`opus`/`sonnet`/`fable`/`haiku` — Claude 5.5/5.2 generation — or full ID), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | Claude Code's own login flow or `ANTHROPIC_API_KEY`; verify with `check_adapter` |
+| `codex` | OpenAI Codex (`codex exec`) | `codex` | Review / second opinion / implement (`gpt-6.3-astra` default); uses Codex permissions on fresh and resumed jobs; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max\|ultra\|persistent`), `serviceTier` (`fast\|flex\|priority`), and `addDir` | codex's own login flow (ChatGPT/OpenAI account or key); verify with `check_adapter` |
+| `grok5` | Grok Build ACP | `grok` | Explicit prepaid coding/review, text only, no effort. Missing serving evidence fails with `served model unavailable`. | [grok.com OAuth and exact account pin](../../../docs/reference.md#grok-5-subscription-jobs) |
+| `grok` | xAI Grok Build CLI (`grok -p`) | `grok` | Review / second opinion; native grok permissions; supports `model` (live via `list_models`) and `addDir` | `XAI_API_KEY` env var |
+| `kimi` | Moonshot Kimi (`kimi-code`, `kimi -p`) | `kimi` | Review / second opinion; `kimi -p` applies its own automatic approval (SDD sets no approval flag); supports `model` (`-m`) and `addDir` | `MOONSHOT_API_KEY` env var |
+| `qwen` | Alibaba Qwen Code (gemini-cli lineage), `qwen -p` | `qwen` | Review / second opinion; native qwen permissions | `DASHSCOPE_API_KEY` env var |
+| `mistral` | Mistral Vibe, `vibe -p` | `vibe` (name ≠ binary) | Review / second opinion; native vibe permissions; supports `addDir` | `MISTRAL_API_KEY` env var |
+| `agy` | General review/implement harness, `agy --print --sandbox` | `agy` | Review AND implement; runs under `--sandbox` with native agy permissions; supports `model` (live via `list_models`), `effort` (`low\|medium\|high\|xhigh\|max`), and `addDir` | agy's own login flow; verify with `check_adapter` |
 
 ### Artifact producers
 
@@ -51,7 +52,7 @@ Orchestrated by the [`video-ingest`](../../video-ingest/SKILL.md) skill — read
 
 `codex`, `grok`, `kimi`, `qwen`, and `mistral` are **interchangeable second-opinion harnesses**. They share the same output contract — a `VERDICT:` line plus a `## Findings` section — so any one of them can stand in for another, and they fan out cleanly in parallel for an *ensemble* review: dispatch several against the same target in one turn, then `wait` on the batch and compare their findings.
 
-Review is what you *ask* them for, not what they are *limited to*: each still runs permissively and could write to the tree. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
+Review is an advisory instruction, not permission enforcement: each harness enforces its own configured permissions and native sandbox (`kimi -p` applies its own automatic approval) and could still write to the tree if its permissions allow it. Fanning them out at the same target is fine — none of them is supposed to edit anything — but don't overlap them with an implementation job in the same `cwd`.
 
 They differ along two axes:
 
@@ -70,8 +71,8 @@ They differ along two axes:
 |---|---|---|
 | `claude` | `image`, `pdf` | `images[]` are listed in the prompt and their parent dirs added with `--add-dir` |
 | `codex` (`default`, `image`) | `image` | Attached with `-i`; a path containing a comma is refused |
-| `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own file reads, including under `readOnly` |
-| `agy` `image` / `vision`, `grok` (`default`) | none | Refused with `unsupported_modality` |
+| `agy` (`default`) | `image`, `pdf`, `audio`, `video` | Read via agy's own `read_file` tool |
+| `agy` `image` / `vision`, `grok` (`default`), `grok5` | none | Refused with `unsupported_modality` |
 | `grok` `image` | `image` | Up to 5 PNG, JPEG or WebP pictures |
 | `grok` `video` | `image`, `video` | Images as frames or references, or one MP4 to edit or extend |
 | `image-api` | `image` | Up to 10 PNG, JPEG or WebP pictures |
@@ -87,7 +88,7 @@ Three harnesses resume their own vendor session, which is what the `session` too
 | Harness | How a later turn resumes | Limits |
 |---|---|---|
 | `claude` | `--resume <id>`; a fixed new id via `--session-id`; `--fork-session` to branch | Setting both a new id and a resume id needs `forkSession` |
-| `codex` | `codex exec resume <id>` (JSONL output carries the thread id) | Sandbox is passed as `-c sandbox_mode=…` on resume |
+| `codex` | `codex exec resume <id>` (JSONL output carries the thread id) | Codex controls permissions on resume |
 | `agy` (`default` kind) | `--conversation <id>` with `--output-format json` (verified agy 1.6.1) | agy picks the id itself: `sessionId` and `forkSession` are refused. `image`/`vision` stay stateless |
 
 One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without the daemon, `session(action:"turn")` still resumes in-process (`mode: "standalone"`), but its state dies with the server.
@@ -105,7 +106,7 @@ One-shot jobs stay stateless (`claude` adds `--no-session-persistence`). Without
 - **Login-flow harnesses** (`codex`, `agy` — including their `image`/`vision` kinds, which share the same binary and account) fail if the underlying CLI isn't logged in or the subscription/quota is inactive.
 - **The video-pipeline adapters** (`yt-dlp`, `whisper`, `ffmpeg-frames`, `shazam`) have no auth gate at all — but they are also not managed by `bun install`, so their gate is the preflight check (`bun run src/lib/preflight.ts`), not `check_adapter`.
 
-None of this is visible to `list_adapters`. The honest verification is **`check_adapter(name)`** — it runs a minimal live probe through the normal dispatch path and reports what actually happened, surfacing the CLI's own auth/quota error text on failure. Because the probe runs a real (permissive) harness, it defaults to a **fresh throwaway temp cwd** when the caller names no `cwd`, so any write it makes lands off-tree; a caller-supplied `cwd` is honored as-is. Its status ladder:
+None of this is visible to `list_adapters`. The honest verification is **`check_adapter(name)`** — it runs a minimal live probe through the normal dispatch path and reports what actually happened, surfacing the CLI's own auth/quota error text on failure. Because the probe runs a real harness under its native permissions, it defaults to a **fresh throwaway temp cwd** when the caller names no `cwd`, so any write it makes lands off-tree; a caller-supplied `cwd` is honored as-is. Its status ladder:
 
 | Status | Meaning |
 |---|---|
@@ -124,7 +125,7 @@ A job's terminal state is decided by exit code **and** the adapter's `parseResul
 | Harness(es) | Required output contract |
 |---|---|
 | `claude`, `codex`, `grok`, `kimi`, `qwen`, `mistral` | A `VERDICT:` line **plus** a `## Findings` section (`src/lib/review-contract.ts`). Missing either → `failed`. `claude` checks the same markers inside its JSON envelope's `result` on a stateful turn. |
-| `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: stopped with no verdict: it auto-denied a tool needing the "<permission>" permission`, `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), and `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
+| `agy` | Last line of output exactly `AGY_RESULT: DONE` or `AGY_RESULT: FAILED`. Parsed by **last** match (the harness may echo the injected instruction first). Failure summaries put the cause in the first 300 chars: `agy: permission denied for "<permission>" (headless mode cannot prompt); available paths: ...` (never repeating bypass-flag hints), `agy: missing AGY_RESULT marker (exit N)` (stderr/stdout tails), `agy: reported FAILED: <the model's stated cause>` (bare `agy: reported FAILED` when it said nothing before the marker), and `agy: exited with code N` (marker present, non-zero exit). |
 | `agy` `kind:"image"` | `AGY_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. A marker with no file on disk → `failed`. |
 | `codex` `kind:"image"` | `CODEX_IMAGE_SAVED: <absolute path>` **and** the file must exist on disk. Same shared contract (`src/lib/image-contract.ts`), same on-disk proof. |
 | `image-api` | `IMAGE_SAVED: <absolute path>` plus a `SDD_IMAGE_API_RESULT:` line, the PNG on disk, and the requested size (`nano-banana-3`: the requested aspect within 2%). A paid picture that misses this is `failed` but kept, and named in `artifacts`. |

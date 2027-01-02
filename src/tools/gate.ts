@@ -31,6 +31,8 @@ import {
   readPacingSamples,
   readRecentAdapterCounts,
 } from "../lib/credit-policy.ts";
+import { defaultRouterConfigPath } from "../lib/credit-policy.ts";
+import { readOnlyProfileError } from "../lib/read-only-removed.ts";
 import { applyExcludeFilter, getTaskProfile } from "../lib/task-profiles.ts";
 import { loadBudget, readLedgerStrict, spendSince, summarizeSpend } from "../lib/ledger.ts";
 import { readAdapterLimits, readCachedAdapterLimits } from "../lib/limits.ts";
@@ -325,7 +327,25 @@ export async function runGate(
   { config, all } = gateContext(rt),
 ): Promise<GateDecision> {
   const probeStartMs = Date.now();
-  const profileName = args.profile ?? args.task ?? "default";
+  const explicitProfile = args.profile ?? args.task;
+  const profileName = explicitProfile ?? "default";
+  const selectsProfile = explicitProfile !== undefined || !args.adapter || args.adapter === "auto";
+  if (selectsProfile && config.obsoleteReadOnlyProfiles?.has(profileName)) {
+    const cfgPath = config.configPath ?? rt.routerConfigPath ?? defaultRouterConfigPath();
+    const task = profileName === "review" || profileName === "code" || profileName === "spec" ? profileName : "default";
+    return {
+      allow: false,
+      decision: "STOP",
+      policyRefusal: true,
+      adapter: args.adapter ?? "auto",
+      profile: profileName,
+      task,
+      tier: "prepaid",
+      reason: readOnlyProfileError(profileName, cfgPath),
+      headroomPct: null,
+      candidates: [],
+    };
+  }
   const byName = new Map(all.map((a) => [a.name, a]));
 
   const profile = getTaskProfile(config.profiles, profileName);

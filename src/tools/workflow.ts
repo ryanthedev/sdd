@@ -1,5 +1,6 @@
 import { dispatchParams } from "./params.ts";
 import { z } from "zod";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import type { Runtime } from "./runtime.ts";
 import { err, type ToolModule } from "./shared.ts";
 
@@ -11,7 +12,7 @@ const stepBase = {
   continueOnError: z.boolean().optional().describe("Record a failure and keep running later steps."),
 };
 
-const dispatchStep = z.object({
+const dispatchStep = z.looseObject({
   ...stepBase,
   kind: z.literal("dispatch"),
   params: dispatchParams,
@@ -25,7 +26,6 @@ const dispatchStep = z.object({
   model: z.string().min(1).optional(),
   effort: effort.optional(),
   cwd: z.string().optional(),
-  readOnly: z.boolean().optional(),
   images: z.array(z.string().min(1)).optional(),
   audio: z.array(z.string().min(1)).optional(),
   video: z.array(z.string().min(1)).optional(),
@@ -38,7 +38,7 @@ const dispatchStep = z.object({
   maxQuotaWaitMs: z.number().int().positive().optional(),
 });
 
-const sessionTurnStep = z.object({
+const sessionTurnStep = z.looseObject({
   ...stepBase,
   kind: z.literal("session_turn"),
   sessionId: z.string().min(1),
@@ -49,7 +49,6 @@ const sessionTurnStep = z.object({
   effort: effort.optional(),
   dispatchKind: z.string().min(1).optional(),
   cwd: z.string().optional(),
-  readOnly: z.boolean().optional(),
   timeoutMs: z.number().int().positive().optional(),
   onQuota: onQuota.optional(),
   fallback: z.array(z.string().min(1)).optional(),
@@ -134,6 +133,11 @@ export const description = "Workflow and signal execution has been retired.";
 export function createWorkflowTool(_rt: Runtime): ToolModule<typeof inputShape> {
   return {
     name, title, description, inputShape,
-    handler: async () => err("Unsupported: " + description, { code: "unsupported" }),
+    handler: async (args) => {
+      if (containsReadOnlyKey(args)) {
+        return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+      }
+      return err("Unsupported: " + description, { code: "unsupported" });
+    },
   };
 }

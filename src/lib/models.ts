@@ -1,3 +1,4 @@
+import { catalog, grokEnvironment } from "./grok5.ts";
 /**
  * Model-catalog reader — executes an adapter's declarative `ModelsProbe` (or
  * returns its static `models` list) and returns a normalized `ModelsSnapshot`.
@@ -74,6 +75,14 @@ export async function readAdapterModels(
   adapter: ModelsCapableAdapter,
   opts: ReadModelsOptions = {},
 ): Promise<ModelsResult> {
+  if (adapter.name === "grok5") {
+    try {
+      const models = await catalog(grokEnvironment(opts), opts.timeoutMs);
+      return { ok: true, snapshot: { adapter: adapter.name, models, fetchedAt: Date.now(), source: "live" } };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "grok5 catalog failed" };
+    }
+  }
   const probe = adapter.readModels;
   const parse = adapter.parseModels;
 

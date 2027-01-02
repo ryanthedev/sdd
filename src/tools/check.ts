@@ -99,15 +99,10 @@ export function createCheckTool(rt: Runtime, callerDepth?: number): ToolModule<t
 
       // Live probe: run PROBE_PROMPT through the normal dispatch path.
       //
-      // Isolation is STRUCTURAL, and unconditional. A probeable adapter is an
-      // agent harness launched with its approval flag on (codex `--sandbox
-      // workspace-write`, agy `--dangerously-skip-permissions`, the API-key CLIs
-      // `--yolo`/`--auto-approve`), so nothing in the prompt can stop one from
-      // mutating whatever tree it lands in — only the cwd we hand it can. When
-      // the caller names no cwd, the probe therefore runs in a fresh throwaway
-      // temp dir, so any write lands off-tree rather than in the user's working
-      // directory. A caller-supplied cwd is always honored (their explicit
-      // choice); no temp dir is created, git-initialized, or cleaned in that case.
+      // A probe runs with the harness's configured permissions. A disposable
+      // cwd keeps ordinary relative writes off the caller's tree, but does
+      // not constrain access elsewhere. With an explicit cwd, skip temp
+      // directory creation, git initialization and cleanup.
       const ownsTempCwd = args.cwd === undefined;
       const probeCwd = args.cwd ?? (await makeProbeCwd());
       try {

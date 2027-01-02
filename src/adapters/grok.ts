@@ -1,3 +1,4 @@
+import { parseModels } from "./_grok-models.ts";
 /**
  * grok adapter. The `default` kind (text) runs the xAI Grok Build CLI; the media
  * kinds call xAI's media API directly and live in `_grok-media.ts`.
@@ -17,26 +18,20 @@
  * `-m <model>`. Omitting it keeps the CLI's default model
  * (grok-4.20-*-non-reasoning today). Available ids come from `grok models`.
  */
-import type { AdapterModalities, AdapterResult, DispatchOpts, ModelInfo } from "../types.ts";
+import type { AdapterModalities, AdapterResult, DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND } from "./types.ts";
-import type { Capability, ModelsProbe, MultiAdapterModule } from "./types.ts";
+import type { Capability, ModelsProbe, MultiAdapterModule, RunContext } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
-import { resolveOptionalAddDir, resolveReadOnly } from "../lib/path-barricade.ts";
+import { resolveOptionalAddDir } from "../lib/path-barricade.ts";
 import { image, video } from "./_grok-media.ts";
 
 export const name = "grok";
-export const supportsReadOnly = true;
-export const readOnlyNote = "temp dirs and the grok home folder stay writable";
 
 export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  const readOnly = resolveReadOnly(name, opts, true);
   const addDir = resolveOptionalAddDir(name, opts);
   // All flags precede `-p` so the prompt stays the LAST argv element (a flag
   // placed after the prompt is absorbed as prompt text).
-  // Plan mode alone does not stop a shell write (measured: `touch` succeeded); the sandbox does.
-  const argv = readOnly
-    ? ["grok", "--sandbox", "read-only", "--permission-mode", "plan"]
-    : ["grok", "--always-approve"];
+  const argv = ["grok"];
   const { model } = opts;
   if (model !== undefined) {
     if (typeof model !== "string" || model.length === 0) {
@@ -63,8 +58,8 @@ export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 /**
@@ -77,21 +72,7 @@ export const readModels: ModelsProbe = {
   args: ["models"],
 };
 
-/**
- * Parse `grok models` stdout (`* <id> (default)` and `- <id>` lines).
- * Tolerant: skips headers and blank lines.
- */
-export function parseModels(raw: unknown): ModelInfo[] {
-  if (typeof raw !== "string") return [];
-  const out: ModelInfo[] = [];
-  for (const line of raw.split("\n")) {
-    const match = /^\s*([*-])\s+([a-z0-9][a-z0-9._/-]*)(?:\s+\(([^)]+)\))?\s*$/i.exec(line);
-    if (!match) continue;
-    const isDefault = match[1] === "*" || match[3]?.toLowerCase() === "default";
-    out.push({ id: match[2]!, ...(isDefault ? { isDefault: true } : {}) });
-  }
-  return out;
-}
+export { parseModels };
 
 export const capabilities: Record<string, Capability> = {
   [DEFAULT_KIND]: { buildArgs, injectContract, parseResult },
@@ -114,8 +95,6 @@ const _check: MultiAdapterModule = {
   name,
   capabilities,
   defaultKind,
-  supportsReadOnly,
-  readOnlyNote,
   envAllowlist,
   readModels,
   parseModels,

@@ -39,6 +39,7 @@ import {
   computeWeightedDeficitRank,
   DEFAULT_ROUTING_MODE,
   type EffortLevel,
+  findObsoleteReadOnlyProfiles,
   getTaskProfile,
   mergeTaskProfiles,
   type ProfileTarget,
@@ -101,6 +102,10 @@ export interface RouterConfig {
   routingMode: RoutingMode;
   /** How accounts of one harness are ranked against each other (router.json `accountRouting`). */
   accountRouting: AccountRoutingConfig;
+  /** Profiles in router.json that still declare obsolete `readOnly` (refused when selected). */
+  obsoleteReadOnlyProfiles?: ReadonlySet<string>;
+  /** Path of the router.json file loaded, for error messages. */
+  configPath?: string;
 }
 
 export interface QuotaSample {
@@ -211,6 +216,7 @@ export const DEFAULT_ROUTER_CONFIG: RouterConfig = {
     codex: "prepaid",
     agy: "prepaid",
     grok: "metered",
+    grok5: "prepaid",
     kimi: "metered",
     qwen: "metered",
     mistral: "metered",
@@ -309,6 +315,7 @@ export function mergeRouterConfig(raw: unknown, plugins?: PluginDefaults): Route
     weights: {},
     routingMode: DEFAULT_ROUTING_MODE,
     accountRouting: { ...DEFAULT_ACCOUNT_ROUTING, profiles: {} },
+    obsoleteReadOnlyProfiles: findObsoleteReadOnlyProfiles(raw),
   };
 
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
@@ -391,7 +398,7 @@ export function loadRouterConfig(configPath?: string, plugins?: PluginDefaults):
     return mergeRouterConfig(null, plugins);
   }
   try {
-    return mergeRouterConfig(JSON.parse(text), plugins);
+    return { ...mergeRouterConfig(JSON.parse(text), plugins), configPath };
   } catch {
     log(`router: malformed JSON in ${configPath}, using defaults`);
     return mergeRouterConfig(null, plugins);
@@ -877,6 +884,8 @@ export function evaluateCandidate(
   opts: { model?: string; kind?: string } = {},
 ): CandidateEvaluation {
   const result = evaluateHealth(obs, samples, config, nowMs, opts);
+  // A cooldown or policy refusal blocks dispatch without measuring Grok quota.
+  if (obs.adapter === "grok5" && !obs.snapshot) result.headroomPct = null;
   if (obs.account !== undefined) result.account = obs.account;
   if (obs.poolKey !== undefined) result.poolKey = obs.poolKey;
   if (obs.explicitOnly !== undefined) result.explicitOnly = obs.explicitOnly;

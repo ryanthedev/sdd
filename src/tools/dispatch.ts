@@ -11,11 +11,19 @@ import { dispatchParams } from "./params.ts";
 import { z } from "zod";
 import { validateDispatchParams } from "../lib/json-schema.ts";
 import { missingModalities, requestedModalities, type MediaModality } from "../lib/modalities.ts";
+import {
+  containsReadOnlyKey,
+  READ_ONLY_REMOVED_CODE,
+  READ_ONLY_REMOVED_MESSAGE,
+  ReadOnlyRemovedError,
+  readOnlyProfileError,
+} from "../lib/read-only-removed.ts";
+import { applyReviewInstruction, isReviewInstructionProfile } from "../lib/review-contract.ts";
 import { InvalidParamsError, type DispatchOpts } from "../types.ts";
 import { DEFAULT_KIND, resolveWorkUnit, type Adapter, type WorkUnit } from "../adapters/types.ts";
 import { IdempotencyConflictError } from "../lib/jobs.ts";
 import { loadOptionalAccounts, routingAccounts } from "../lib/accounts.ts";
-import { accountRankingFor, appendRouteSelection, loadRouterConfig, rankAccountEvaluations, tierRankOf } from "../lib/credit-policy.ts";
+import { accountRankingFor, appendRouteSelection, defaultRouterConfigPath, loadRouterConfig, rankAccountEvaluations, tierRankOf } from "../lib/credit-policy.ts";
 import {
   agyModelPinsEffort,
   applyExcludeFilter,
@@ -27,6 +35,7 @@ import {
   type TaskProfile,
 } from "../lib/task-profiles.ts";
 import { runGate } from "./gate.ts";
+import { WakeError } from "../lib/wake.ts";
 import { jobBackendOf } from "./job-backend.ts";
 import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
 import { err, friendlyMessage, ok, type ToolModule } from "./shared.ts";
@@ -40,6 +49,7 @@ export const description =
   "is given, so deciding which jobs can safely share a cwd — and serializing the ones that can't — is YOUR job.";
 
 export const inputShape = {
+  wakeOrigin: z.boolean().optional().describe("Start a paid Omni turn in the verified native origin when this daemon job ends."),
   account: z.string().min(1).optional(),
   adapter: z
     .string()
@@ -71,7 +81,7 @@ export const inputShape = {
     .min(1)
     .optional()
     .describe(
-      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, kimi), e.g. "gpt-6.3-astra", "opus", "fable", "gemini-4-neon-high". ' +
+      'Adapter-specific: model to run for adapters that support model selection (claude, codex, agy, grok, grok5, kimi), e.g. "gpt-6.3-astra", "opus", "fable", "gemini-4-neon-high". ' +
         "Call list_models to see live model ids. Ignored by adapters that don't read it.",
     ),
   effort: z
@@ -80,14 +90,6 @@ export const inputShape = {
     .describe(
       "Adapter-specific: reasoning-effort level. Accepted values vary by harness (codex: low..persistent; agy and claude: low..max) — " +
         "each adapter enforces its own allowlist and rejects unsupported values loudly. Ignored by adapters that don't read it.",
-    ),
-  readOnly: z
-    .boolean()
-    .optional()
-    .describe(
-      "Run in native read-only / plan mode where supported (claude --permission-mode plan, codex --sandbox read-only, " +
-        "agy --mode plan plus a deny list, grok --sandbox read-only --permission-mode plan, mistral --agent plan). Adapters that cannot enforce read-only reject it loudly. " +
-        "agy readOnly reads files by exact path only; shell, writes, MCP and URL fetches are denied, so name the files or paste the diff into the prompt.",
     ),
   serviceTier: z
     .enum(["fast", "flex", "priority"])
@@ -202,7 +204,7 @@ export const inputShape = {
     .optional()
     .describe(
       'Task profile name (built-in: default, fast, spec, code, review, deep, vision, image, visual, audio, video, transcribe; or router.json `profiles`). Wins over `task`. ' +
-        'With adapter "auto" the winning target supplies model/effort/kind/readOnly/serviceTier defaults; with an explicit adapter, ' +
+        'With adapter "auto" the winning target supplies model/effort/kind/serviceTier defaults; with an explicit adapter, ' +
         "that adapter's target in the profile fills unset options. Explicit args always win for the primary choice. Unknown names are refused.",
     ),
   exclude: z
@@ -213,6 +215,10 @@ export const inputShape = {
     .boolean()
     .optional()
     .describe('When adapter is "auto", allow routing to metered API-key adapters if no prepaid adapter is healthy. Default false.'),
+  contract: z.enum(["default", "none"]).optional()
+    .describe('Use the adapter contract by default. Set "none" for Claude or Codex text output without review markers.'),
+  strictMcpConfig: z.boolean().optional()
+    .describe("Run Claude with an empty MCP configuration and ignore ambient MCP servers."),
   outputSchema: z
     .record(z.string(), z.unknown())
     .optional()
@@ -249,11 +255,17 @@ export function createDispatchTool(
     description,
     inputShape,
     handler: async (args: Input) => {
+      if (containsReadOnlyKey(args)) {
+        return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+      }
       const backend = jobBackendOf(rt);
       // Daemon plane: the daemon runs this same handler (routing, gate, route-history
       // commit) against its own JobStore. Hand the raw args over before any local
       // routing so nothing is gated or committed twice.
       if (backend.plane === "daemon") return backend.dispatch(args, { callerDepth, idempotencyKey });
+      if (args.wakeOrigin && !args.dryRun && !rt.prepareWake) {
+        return err("wake unavailable (local_plane)", { code: "wake_unavailable", reason: "local_plane" });
+      }
       const wantedModalities = requestedModalities(args);
       const refuseModality = (unit: WorkUnit, missing: readonly MediaModality[]) => {
         const supporting = supportingTargets(listAdapters(rt), wantedModalities);
@@ -274,7 +286,12 @@ export function createDispatchTool(
       // explicitly named profile that doesn't exist is refused, never guessed.
       const explicitProfile = args.profile ?? args.task;
       const profileName = explicitProfile ?? "default";
+      const selectsProfile = explicitProfile !== undefined || args.adapter === "auto";
       const routerConfig = loadRouterConfig(rt.routerConfigPath, pluginDefaults(discoverPlugins(rt.pluginDirs)));
+      if (selectsProfile && routerConfig.obsoleteReadOnlyProfiles?.has(profileName)) {
+        const cfgPath = routerConfig.configPath ?? rt.routerConfigPath ?? defaultRouterConfigPath();
+        return err(readOnlyProfileError(profileName, cfgPath), { code: READ_ONLY_REMOVED_CODE });
+      }
       const profiles = routerConfig.profiles;
       const profile: TaskProfile | undefined = getTaskProfile(profiles, profileName);
       if (explicitProfile !== undefined && !profile) {
@@ -309,7 +326,6 @@ export function createDispatchTool(
         const unit = resolveWorkUnit(candidate, kindFor(candidate.name));
         if ("error" in unit) return false;
         if (missingModalities(unit, wantedModalities).length > 0) return false;
-        if (args.readOnly === true && candidate.supportsReadOnly !== true) return false;
         if (args.effort !== undefined && candidate.effortLevels && !candidate.effortLevels.includes(args.effort)) {
           return false;
         }
@@ -321,7 +337,6 @@ export function createDispatchTool(
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(args.effort !== undefined ? { effort: args.effort } : {}),
         ...(args.kind !== undefined ? { kind: args.kind } : {}),
-        ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
         ...(args.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
       };
       // Options applied to the final dispatch. Without a profile this stays the
@@ -500,15 +515,14 @@ export function createDispatchTool(
             adapter = picked;
             // Switch to the fallback's OWN spec — the exact healthy target the
             // gate evaluated: the primary's model / serviceTier never cross
-            // harnesses. kind + readOnly are caller requirements and carry
-            // over; a caller effort carries over only when the fallback accepts
+            // harnesses. kind is a caller requirement and carries over;
+            // a caller effort carries over only when the fallback accepts
             // it (compatible() checked) and its model doesn't pin a tier.
             const own = targetPinsOptions(pickedTarget) ? pickedTarget : { adapter: chosenName };
             const { adapter: _a, ...spec } = resolveTargetOptions(
               own,
               {
                 ...(args.kind !== undefined ? { kind: args.kind } : {}),
-                ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
               },
               explicitProfile !== undefined ? profile : undefined,
             );
@@ -532,7 +546,6 @@ export function createDispatchTool(
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         ...(resolved.model !== undefined ? { model: resolved.model } : {}),
         ...(resolved.effort !== undefined ? { effort: resolved.effort } : {}),
-        ...(resolved.readOnly !== undefined ? { readOnly: resolved.readOnly } : {}),
         ...(resolved.serviceTier !== undefined ? { serviceTier: resolved.serviceTier } : {}),
         ...(args.outputPath !== undefined ? { outputPath: args.outputPath } : {}),
         ...(args.outputDir !== undefined ? { outputDir: args.outputDir } : {}),
@@ -543,6 +556,8 @@ export function createDispatchTool(
         ...(args.addDir !== undefined ? { addDir: args.addDir } : {}),
         ...(args.sleepRequests !== undefined ? { sleepRequests: args.sleepRequests } : {}),
         ...(args.isolation !== undefined ? { isolation: args.isolation } : {}),
+        ...(args.contract !== undefined ? { contract: args.contract } : {}),
+        ...(args.strictMcpConfig !== undefined ? { strictMcpConfig: args.strictMcpConfig } : {}),
         ...(args.outputSchema !== undefined ? { outputSchema: args.outputSchema } : {}),
         ...(args.images !== undefined ? { images: args.images } : {}),
         ...(args.audio !== undefined ? { audio: args.audio } : {}),
@@ -559,20 +574,29 @@ export function createDispatchTool(
       // a capability that would drop it.
       const paramsError = validateDispatchParams(args.params, unit.paramSchema);
       if (paramsError) return err(paramsError, { code: "invalid_params" });
+      if (resolved.effort !== undefined && adapter.effortLevels?.length === 0) {
+        return err(adapter.name + ": effort unsupported", { code: "unsupported_effort" });
+      }
       const unitMissing = missingModalities(unit, wantedModalities);
       if (unitMissing.length > 0) return refuseModality(unit, unitMissing);
 
+      const effectivePrompt = isReviewInstructionProfile(explicitProfile)
+        ? applyReviewInstruction(args.prompt)
+        : args.prompt;
+
       try {
         if (args.dryRun) {
-          const preview = assessSpend(rt, unit, args.prompt, opts);
+          const preview = assessSpend(rt, unit, effectivePrompt, opts);
           return ok(`dry run for "${adapter.name}"`, { dryRun: true, ...account, adapter: adapter.name, kind: unit.kind, ...preview });
         }
-        const jobId = backend.spawn(unit, args.prompt, opts);
+        const binding = args.wakeOrigin ? await rt.prepareWake?.() : undefined;
+        const jobId = backend.spawn(unit, effectivePrompt, opts, binding);
         // Route-history commit only after a successful spawn of an auto-routed target.
         if (commitTarget) appendRouteSelection({ profile: profileName, target: commitTarget }, rt.routeHistoryPath);
         const note = routedFrom ? ` (routed from ${routedFrom}: ${routeReason})` : "";
         return ok(`dispatched "${adapter.name}" as ${jobId}${note}`, {
           jobId,
+          ...binding?.receipt(jobId),
           ...account,
           adapter: adapter.name,
           ...(explicitProfile !== undefined ? { profile: profileName } : {}),
@@ -582,7 +606,13 @@ export function createDispatchTool(
           ...(routedFrom ? { routedFrom, routeReason } : {}),
         });
       } catch (e) {
-        const code = e instanceof BudgetRefused || e instanceof InvalidParamsError ? e.code : e instanceof IdempotencyConflictError ? "idempotency_conflict" : "dispatch_failed";
+        if (e instanceof WakeError) return err(e.message, { code: "wake_unavailable", reason: e.reason });
+        const code =
+          e instanceof ReadOnlyRemovedError || e instanceof BudgetRefused || e instanceof InvalidParamsError
+            ? e.code
+            : e instanceof IdempotencyConflictError
+              ? "idempotency_conflict"
+              : "dispatch_failed";
         return err(`dispatch failed: ${friendlyMessage(e)}`, { code });
       }
     },

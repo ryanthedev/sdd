@@ -243,12 +243,6 @@ export interface Adapter {
   /** Exact `opts.effort` values this adapter accepts, surfaced by `list_adapters`. */
   effortLevels?: readonly string[];
 
-  /** Whether this adapter enforces `opts.readOnly: true` natively (plan / read-only sandbox). */
-  supportsReadOnly?: boolean;
-
-  /** What readOnly still allows, surfaced by `list_adapters` as `readOnly (<note>)`. */
-  readOnlyNote?: string;
-
   /** Optional static model list for harnesses whose CLI has no `models` probe (e.g. claude aliases). */
   models?: readonly ModelInfo[];
 
@@ -303,8 +297,6 @@ export interface FlatAdapterModule extends Capability {
   readLimits?: LimitsProbe;
   parseLimits?(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetchedAt">;
   effortLevels?: readonly string[];
-  supportsReadOnly?: boolean;
-  readOnlyNote?: string;
   models?: readonly ModelInfo[];
   envAllowlist?: readonly string[];
   readModels?: ModelsProbe;
@@ -322,8 +314,6 @@ export interface MultiAdapterModule {
   readLimits?: LimitsProbe;
   parseLimits?(raw: unknown): Omit<UsageSnapshot, "adapter" | "fetchedAt">;
   effortLevels?: readonly string[];
-  supportsReadOnly?: boolean;
-  readOnlyNote?: string;
   models?: readonly ModelInfo[];
   envAllowlist?: readonly string[];
   readModels?: ModelsProbe;

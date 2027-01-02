@@ -106,13 +106,11 @@ describe("DEFAULT_TASK_PROFILES", () => {
     }
   });
 
-  test("review is read-only; vision and image set their kinds; image has no readOnly", () => {
-    expect(DEFAULT_TASK_PROFILES.review?.readOnly).toBe(true);
+  test("vision and image set their kinds", () => {
     expect(DEFAULT_TASK_PROFILES.vision?.kind).toBe("vision");
     expect(DEFAULT_TASK_PROFILES.image?.kind).toBe("image");
     for (const t of DEFAULT_TASK_PROFILES.image?.targets ?? []) {
       expect(t.kind).toBe("image");
-      expect(t.readOnly).toBeUndefined();
     }
     expect(adapterNames(DEFAULT_TASK_PROFILES.image)).toEqual(["codex", "agy"]);
   });
@@ -153,7 +151,7 @@ describe("mergeTaskProfiles", () => {
     const merged = mergeTaskProfiles({});
     merged.default!.targets[0]!.model = "mutated";
     merged.default!.targets.push({ adapter: "grok" });
-    merged.review!.readOnly = false;
+    merged.review!.description = "mutated";
     expect(JSON.stringify(DEFAULT_TASK_PROFILES)).toBe(snapshot);
     const merged2 = mergeTaskProfiles({ routeOrder: { review: ["claude"] } });
     merged2.review!.targets[0]!.effort = "low";
@@ -177,7 +175,6 @@ describe("mergeTaskProfiles", () => {
     // Known adapters keep their default target options; unknown ones are bare.
     expect(merged.review?.targets[1]).toEqual({ adapter: "grok" });
     expect(merged.review?.targets[2]).toEqual(DEFAULT_TASK_PROFILES.review!.targets[0]!);
-    expect(merged.review?.readOnly).toBe(true);
     // Non-legacy profiles are untouched.
     for (const k of ["fast", "deep", "vision", "image"]) expect(merged[k]).toEqual(DEFAULT_TASK_PROFILES[k]!);
     // And ranking is strict profile order (no weights).
@@ -200,7 +197,6 @@ describe("mergeTaskProfiles", () => {
       profiles: { review: { targets: [{ adapter: "agy", model: "gemini-4-neon-high" }] } },
     });
     expect(merged.review?.targets).toEqual([{ adapter: "agy", model: "gemini-4-neon-high" }]);
-    expect(merged.review?.readOnly).toBe(true);
   });
 
   test("user profiles add new names and override scalars", () => {
@@ -209,7 +205,7 @@ describe("mergeTaskProfiles", () => {
       {
         profiles: {
           cheap: { description: "  cheap stuff ", targets: ["kimi", { adapter: "qwen", weight: 2 }] },
-          deep: { description: "custom deep", readOnly: true },
+          deep: { description: "custom deep" },
           vision: { kind: "vision2" },
           bogus: "nope",
           empty: { targets: [] },
@@ -220,7 +216,6 @@ describe("mergeTaskProfiles", () => {
     expect(merged.cheap).toEqual({ name: "cheap", description: "cheap stuff", targets: [{ adapter: "kimi" }, { adapter: "qwen", weight: 2 }] });
     expect(merged.deep?.targets).toEqual(DEFAULT_TASK_PROFILES.deep!.targets);
     expect(merged.deep?.description).toBe("custom deep");
-    expect(merged.deep?.readOnly).toBe(true);
     expect(merged.vision?.kind).toBe("vision2");
     expect(merged.bogus).toBeUndefined();
     expect(merged.empty).toBeUndefined();
@@ -484,24 +479,21 @@ describe("lookup, exclude and override helpers", () => {
   test("resolveTargetOptions: caller > target > profile; undefined never clobbers", () => {
     const review = DEFAULT_TASK_PROFILES.review!;
     const t = review.targets[0]!;
-    expect(resolveTargetOptions(t, {}, review)).toEqual({ adapter: "codex", model: "gpt-6.3-astra", effort: "high", readOnly: true });
-    expect(resolveTargetOptions(t, { model: undefined, effort: undefined, readOnly: undefined }, review)).toEqual({
+    expect(resolveTargetOptions(t, {}, review)).toEqual({ adapter: "codex", model: "gpt-6.3-astra", effort: "high" });
+    expect(resolveTargetOptions(t, { model: undefined, effort: undefined }, review)).toEqual({
       adapter: "codex",
       model: "gpt-6.3-astra",
       effort: "high",
-      readOnly: true,
     });
-    expect(resolveTargetOptions(t, { effort: "persistent", readOnly: false, serviceTier: "priority" }, review)).toEqual({
+    expect(resolveTargetOptions(t, { effort: "persistent", serviceTier: "priority" }, review)).toEqual({
       adapter: "codex",
       model: "gpt-6.3-astra",
       effort: "persistent",
-      readOnly: false,
       serviceTier: "priority",
     });
-    expect(resolveTargetOptions({ adapter: "agy", kind: "vision", readOnly: false }, { kind: "image" }, { kind: "x", readOnly: true })).toEqual({
+    expect(resolveTargetOptions({ adapter: "agy", kind: "vision" }, { kind: "image" }, { kind: "x" })).toEqual({
       adapter: "agy",
       kind: "image",
-      readOnly: false,
     });
     expect(resolveTargetOptions({ adapter: "claude", weight: 3 })).toEqual({ adapter: "claude" });
   });

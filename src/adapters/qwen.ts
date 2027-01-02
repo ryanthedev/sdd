@@ -11,23 +11,19 @@
  * adapter's. No `danger-full-access`/full-access knob is ever emitted.
  */
 import type { AdapterResult, DispatchOpts } from "../types.ts";
-import type { FlatAdapterModule } from "./types.ts";
-import { resolveReadOnly } from "../lib/path-barricade.ts";
+import type { FlatAdapterModule, RunContext } from "./types.ts";
 import { injectReviewContract, parseReviewResult } from "../lib/review-contract.ts";
 
 export const name = "qwen";
-export const supportsReadOnly = false;
 
-export function buildArgs(prompt: string, opts: DispatchOpts): string[] {
-  resolveReadOnly(name, opts, false);
-  // The approval flag precedes `-p` so the prompt stays the LAST argv element.
-  return ["qwen", "--yolo", "-p", prompt];
+export function buildArgs(prompt: string, _opts: DispatchOpts): string[] {
+  return ["qwen", "-p", prompt];
 }
 
 export const injectContract = injectReviewContract;
 
-export function parseResult(stdout: string, stderr: string, exitCode: number): AdapterResult {
-  return parseReviewResult(name, stdout, exitCode, stderr);
+export function parseResult(stdout: string, stderr: string, exitCode: number, ctx?: RunContext): AdapterResult {
+  return parseReviewResult(name, stdout, exitCode, stderr, ctx);
 }
 
 export const envAllowlist: readonly string[] = [
@@ -40,5 +36,5 @@ export const envAllowlist: readonly string[] = [
   "BAILIAN_TOKEN_PLAN_API_KEY",
 ];
 
-const _check: FlatAdapterModule = { name, supportsReadOnly, envAllowlist, buildArgs, injectContract, parseResult };
+const _check: FlatAdapterModule = { name, envAllowlist, buildArgs, injectContract, parseResult };
 void _check;

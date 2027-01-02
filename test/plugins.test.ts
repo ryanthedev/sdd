@@ -139,11 +139,11 @@ test("reject traversal, unsafe helpers and linked bundles before running module 
 test("user profile overrides preserve plugin targets and do not mutate defaults", () => {
   const plugins = discoverPlugins([dir]);
   const path = join(root, "router.json");
-  writeFileSync(path, JSON.stringify({ profiles: { smoke: { readOnly: true } }, billingTier: { offline: "prepaid" } }));
+  writeFileSync(path, JSON.stringify({ profiles: { smoke: { description: "custom desc" } }, billingTier: { offline: "prepaid" } }));
   const config = loadRouterConfig(path, pluginDefaults(plugins));
-  expect(config.profiles.smoke).toMatchObject({ ...profile, readOnly: true });
+  expect(config.profiles.smoke).toMatchObject({ ...profile, description: "custom desc" });
   expect(config.billingTier.offline).toBe("prepaid");
-  expect(plugins.profiles.smoke?.readOnly).toBeUndefined();
+  expect(plugins.profiles.smoke?.description).toBeUndefined();
   expect(plugins.billingTier.offline).toBe("metered");
 });
 

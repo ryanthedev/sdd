@@ -21,6 +21,7 @@ import { defaultJobHistoryPath } from "./lib/job-history.ts";
 import { appendLedger } from "./lib/ledger.ts";
 import { log } from "./lib/log.ts";
 import { defaultPidRegistryPath } from "./lib/pid-registry.ts";
+import { containsReadOnlyKey, READ_ONLY_REMOVED_CODE, READ_ONLY_REMOVED_MESSAGE } from "./lib/read-only-removed.ts";
 import { createAccountsTool } from "./tools/accounts.ts";
 import { createCancelTool } from "./tools/cancel.ts";
 import { createCheckTool } from "./tools/check.ts";
@@ -33,11 +34,10 @@ import { createListJobsTool } from "./tools/list-jobs.ts";
 import { createListModelsTool } from "./tools/list-models.ts";
 import { createPreflightTool } from "./tools/preflight.ts";
 import { createResultTool } from "./tools/result.ts";
-import { governorDir } from "./lib/governor.ts";
 import { DaemonJobBackend, resolveJobPlane } from "./tools/job-backend.ts";
 import { defaultPluginDirs } from "./lib/plugins.ts";
 import { createRuntime, type Runtime } from "./tools/runtime.ts";
-import { friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
+import { err, friendlyMessage, type ToolExtra, type ToolModule, type ToolResult } from "./tools/shared.ts";
 import { createSessionTool } from "./tools/session.ts";
 import { createStatusTool } from "./tools/status.ts";
 import { createUsageTool } from "./tools/usage.ts";
@@ -107,15 +107,22 @@ export function createHttpMcpServer(runtime: Runtime, message: unknown): McpServ
   return server;
 }
 
+const READ_ONLY_GUARDED_TOOLS = new Set(["dispatch", "ensemble", "session", "workflow"]);
+
 function registerTools(server: McpServer, runtime: Runtime, http = false, context?: z.output<typeof callerContext>) {
   const tools = buildTools(runtime, context);
 
   for (const tool of tools) {
+    const rawShape = http ? { ...tool.inputShape, ...callerContext.shape } : tool.inputShape;
+    const inputSchema = READ_ONLY_GUARDED_TOOLS.has(tool.name) ? z.looseObject(rawShape) : rawShape;
     server.registerTool(
       tool.name,
-      { title: tool.title, description: tool.description, inputSchema: http ? { ...tool.inputShape, ...callerContext.shape } : tool.inputShape },
-      async (args, extra) => {
+      { title: tool.title, description: tool.description, inputSchema },
+      async (args: unknown, extra: ToolExtra) => {
         try {
+          if (READ_ONLY_GUARDED_TOOLS.has(tool.name) && containsReadOnlyKey(args)) {
+            return err(READ_ONLY_REMOVED_MESSAGE, { code: READ_ONLY_REMOVED_CODE });
+          }
           return await tool.invoke(args, extra);
         } catch (e) {
           log(`${tool.name} failed:`, friendlyMessage(e));
@@ -141,7 +148,6 @@ export async function startServer(): Promise<void> {
   const runtime = createRuntime({
     accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
-    governorDir: governorDir(),
     cooldownPath,
     quotaSamplesPath: defaultQuotaSamplesPath(),
     routeHistoryPath: defaultRouteHistoryPath(),

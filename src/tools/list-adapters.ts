@@ -19,7 +19,7 @@ export const name = "list_adapters";
 export const title = "List discovered adapters";
 export const description =
   "Lists every adapter discovered under the adapters directory with binaryPresent (whether the CLI is on PATH), " +
-  "kinds (when a harness supports more than one), supported effortLevels, supportsReadOnly, supportsModels, supportsSessions " +
+  "kinds (when a harness supports more than one), supported effortLevels, supportsModels " +
   "(call list_models to see live model ids), supportsSessions (resumable sessions), and input modalities (image/pdf/audio/video) when declared. Call this before dispatch to see what's available.";
 
 export const inputShape = {};
@@ -47,8 +47,6 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         kinds: Object.keys(a.capabilities),
         capabilities: capabilityReports(a),
         ...(a.effortLevels !== undefined ? { effortLevels: [...a.effortLevels] } : {}),
-        ...(a.supportsReadOnly !== undefined ? { supportsReadOnly: a.supportsReadOnly } : {}),
-        ...(a.readOnlyNote !== undefined ? { readOnlyNote: a.readOnlyNote } : {}),
         supportsModels: hasModelDiscovery(a),
         ...(a.modalities !== undefined ? { modalities: { ...a.modalities } } : {}),
         ...(a.supportsSessions !== undefined ? { supportsSessions: a.supportsSessions } : {}),
@@ -59,7 +57,6 @@ export function createListAdaptersTool(rt: Runtime): ToolModule<typeof inputShap
         const extras: string[] = [];
         if (a.kinds.length > 1) extras.push(`kinds: ${a.kinds.join(", ")}`);
         if (a.effortLevels && a.effortLevels.length > 0) extras.push(`effort: ${a.effortLevels.join("|")}`);
-        if (a.supportsReadOnly === true) extras.push(a.readOnlyNote ? `readOnly (${a.readOnlyNote})` : "readOnly");
         if (a.supportsModels) extras.push("models");
         const media = MODALITY_KEYS.filter((m) => a.modalities?.[m] === true);
         if (media.length > 0) extras.push(`modalities: ${media.join(", ")}`);

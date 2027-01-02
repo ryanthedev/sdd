@@ -40,7 +40,6 @@ import { loadOptionalAccounts, routingAccounts, type ResolvedAccount } from "../
 import { formatSnapshot, readAdapterLimits } from "../lib/limits.ts";
 import { allActiveCooldowns } from "../lib/cooldown.ts";
 import { appendQuotaSample } from "../lib/credit-policy.ts";
-import { readGovernor, renderGovernor } from "../lib/governor.ts";
 import type { UsageSnapshot } from "../types.ts";
 import { findAdapter, listAdapters, type Runtime } from "./runtime.ts";
 import { err, ok, type ToolModule } from "./shared.ts";
@@ -55,9 +54,7 @@ export const description =
   "unknownCostJobs (jobs whose cost could not be determined; the dollar sums already charge each one a " +
   "fail-closed $0.25, so they are not lower bounds). Quota reads cost no tokens and run no work unit. Call it before a large fan-out, or when " +
   "a job fails in a way that smells like a quota wall or a budget refusal. Omit `adapter` to report every " +
-  "harness that can answer; the rest are listed as unsupported, and, when the user's Claude usage governor is " +
-  "installed, the output also leads with a governor block (Claude weekly %, 24h use, RUN/STOP, stale flag) so " +
-  "Claude, Gemini and codex usage come from this one tool. Pass `recent` (1-50) to instead get job " +
+  "harness that can answer; the rest are listed as unsupported. Pass `recent` (1-50) to instead get job " +
   "history: the last N ledger rows (ts, adapter, kind, state, durationMs, costUsd, summary), optionally for one adapter. " +
   "Pass `breakdown: true` (with optional `days`, 1-90, default 7) to instead see how much the per-call-billed harnesses " +
   "(the gemini decision model) are being used: per local day and per project (cwd folded to a repo, temp dirs grouped), " +
@@ -184,12 +181,7 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
       const all = listAdapters(rt);
       const limitCapable = all.filter(hasLimits);
       const spendCapable = all.filter((a) => hasSpend(a, budget, ledger()));
-      // The user's Claude usage governor, when installed: Claude, Gemini and codex in one answer.
-      // Opt-in per runtime (server wiring passes the real dir), so tests never read the machine's governor.
-      const governor = rt.governorDir ? readGovernor(rt.governorDir) : null;
-      const govLines = governor ? [renderGovernor(governor)] : [];
       if (limitCapable.length === 0 && spendCapable.length === 0) {
-        if (governor) return ok(govLines.join("\n"), { reports: [], governor });
         return ok("no discovered adapter reports account limits.", { reports: [] });
       }
 
@@ -205,7 +197,6 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
       });
 
       const lines = [
-        ...govLines,
         ...limitReports.map(renderReport),
         ...spendReports.flatMap(renderSpendEntry),
         ...cooldownLines,
@@ -215,7 +206,6 @@ export function createUsageTool(rt: Runtime): ToolModule<typeof inputShape> {
       }
       return ok(lines.join("\n"), {
         reports: [...limitReports, ...spendReports, ...unsupported],
-        ...(governor ? { governor } : {}),
         ...(Object.keys(cooldownMap).length > 0 ? { cooldowns: cooldownMap } : {}),
       });
     },

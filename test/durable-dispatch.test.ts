@@ -20,14 +20,14 @@ function fixture() {
   mkdirSync(adaptersDir);
   const code = "require('node:fs').appendFileSync('spawns','1');console.log(JSON.stringify({text:'x'.repeat(4096)}));";
   writeFileSync(join(adaptersDir, "sample.ts"), [
-    'export const name="sample", binary="sh", supportsReadOnly=true, effortLevels=["high"];',
+    'export const name="sample", binary="sh", effortLevels=["high"];',
     'export function injectContract(p){return p}',
-    'export function buildArgs(p, opts){ if(!opts.readOnly) throw Error("missing read-only"); return [' +
+    'export function buildArgs(p){ return [' +
       JSON.stringify(process.execPath) + ',"-e",' + JSON.stringify(code) + '+(p.startsWith("wait")?"setInterval(()=>{},5000)":"")] }',
     'export function parseResult(stdout){return {status:"done",summary:stdout,raw:stdout,artifacts:[]}}',
   ].join("\n"));
-  const restart = () => {
-    const runtime = createRuntime({ adaptersDir, ledgerPath: join(root, "ledger"), budgetPath: join(root, "budget"), accountsConfigPath: join(root, "accounts.json"),
+  const restart = (builtIn = adaptersDir) => {
+    const runtime = createRuntime({ adaptersDir: builtIn, ledgerPath: join(root, "ledger"), budgetPath: join(root, "budget"), accountsConfigPath: join(root, "accounts.json"),
       jobStoreOptions: { durablePath: join(root, "dispatch.db"), logDir: join(root, "logs") } });
     runtimes.push(runtime);
     const service = createHttpApiHandler({ runtime, version: "test" });
@@ -41,8 +41,8 @@ function fixture() {
   };
   const counts = () => existsSync(join(root, "spawns")) ? readFileSync(join(root, "spawns"), "utf8").length : 0;
   const input = { cwd: root, adapter: "sample", model: "test", effort: "high", prompt: "Test",
-    outputSchema: { type: "object", required: ["text"] }, readOnly: true, timeoutMs: 15000, waitTimeoutMs: 5000 };
-  return { restart, counts, input };
+    outputSchema: { type: "object", required: ["text"] }, timeoutMs: 15000, waitTimeoutMs: 5000 };
+  return { restart, counts, input, adaptersDir };
 }
 
 test("a damaged service journal can never forget an acknowledged stop", async () => {
@@ -78,7 +78,7 @@ test("an exception before admission leaves a confirmed failure", async () => {
 test("a lost launch response survives a new runtime with the full structured result and no second spawn", async () => {
   const { restart, counts, input } = fixture();
   const call = restart(), info = await call("");
-  expect(info).toMatchObject({ code: 200, protocol: 1 });
+  expect(info).toMatchObject({ code: 200, protocol: 2, adapters: ["sample"] });
   const path = "/" + info.serviceId + "/trial:research:2";
   const first = await call(path, input);
   expect(first).toMatchObject({ code: 200, key: "trial:research:2", adapter: "sample", status: "done",
@@ -116,16 +116,42 @@ test("an active key belongs to a single launcher and cancellation is confirmed o
   expect(runtimes[1]!.jobStore.list()).toHaveLength(0);
 });
 
-test("a refusal persists and a request for another service, invalid schema or write access starts nothing", async () => {
+test("a refusal persists and a request for another service, invalid schema or removed read-only mode starts nothing", async () => {
   const { restart, counts, input } = fixture();
   const call = restart(), path = "/" + (await call("")).serviceId + "/bad";
   expect((await call("/other/bad", input)).code).toBe(409);
-  expect((await call(path, { ...input, readOnly: false })).code).toBe(400);
+  for (const readOnly of [true, false]) {
+    expect(await call(path, { ...input, readOnly })).toMatchObject({ code: 400, error: expect.stringContaining("readOnly mode has been removed") });
+  }
   expect((await call(path, { ...input, fallback: ["sample"] })).code).toBe(400);
+  expect(await call(path)).toMatchObject({ status: "unknown" });
   const refused = await call(path, { ...input, adapter: "missing" });
   expect(refused).toMatchObject({ status: "failed", adapter: "missing" });
   expect(await restart()(path)).toEqual(refused);
   expect(counts()).toBe(0);
+});
+
+test("a durable request runs a custom adapter next to the built-in ones", async () => {
+  const { restart, counts, input, adaptersDir } = fixture();
+  const before = process.env.SDD_ADAPTER_DIRS;
+  process.env.SDD_ADAPTER_DIRS = adaptersDir;
+  try {
+    const call = restart(join(import.meta.dir, "../src/adapters")), info = await call("");
+    expect(info.adapters).toContain("sample");
+    expect(await call("/" + info.serviceId + "/custom", input)).toMatchObject({ status: "done", adapter: "sample" });
+    expect(counts()).toBe(1);
+  } finally {
+    if (before === undefined) delete process.env.SDD_ADAPTER_DIRS;
+    else process.env.SDD_ADAPTER_DIRS = before;
+  }
+});
+
+test("starts that arrive together for one key launch one agent", async () => {
+  const { restart, counts, input } = fixture();
+  const a = restart(), b = restart(), path = "/" + (await a("")).serviceId + "/together";
+  await Promise.all([a, b, a, b].map(call => call(path, input)));
+  expect(await restart()(path, input)).toMatchObject({ status: "done" });
+  expect(counts()).toBe(1);
 });
 
 // A real folder with a link beside it, so the result does not depend on where the temporary folder is.

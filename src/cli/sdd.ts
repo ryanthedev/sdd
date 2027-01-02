@@ -1,4 +1,8 @@
 #!/usr/bin/env bun
+import { z } from "zod";
+import { createDispatchTool } from "../tools/dispatch.ts";
+import { createWaitTool } from "../tools/wait.ts";
+import { createResultTool } from "../tools/result.ts";
 /**
  * `sdd` CLI entrypoint — non-MCP parity for scripts, CI, Omni Floor, Codex, AGY, and humans.
  *
@@ -13,8 +17,8 @@
  *   sdd gate [adapter] [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
- *   sdd daemon start|stop|status|install|uninstall [--json]
- *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+ *   sdd daemon start|stop|status|install|uninstall|check-mcp [--json]
+ *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
  *   sdd session status <sessionId> [--json]
  *   sdd session close <sessionId> [--json]
  *   sdd workflow status <runId> [--json]
@@ -29,6 +33,7 @@ import {
   type DaemonClient,
   type DaemonClientConfig,
 } from "../daemon/client.ts";
+import { checkMcpEndpoint, type McpCheckResult } from "../daemon/http-api.ts";
 import {
   daemonStatus,
   installLaunchAgents,
@@ -56,6 +61,7 @@ import {
   type RouterConfig,
   type TaskKind,
 } from "../lib/credit-policy.ts";
+import { READ_ONLY_REMOVED_MESSAGE } from "../lib/read-only-removed.ts";
 import { preflight } from "../lib/preflight.ts";
 import {
   EFFORT_LEVELS,
@@ -85,6 +91,7 @@ Commands:
   decide ${DECIDE_ARGS}
                                Run a metered decision batch
   list-adapters                List discovered adapters and PATH presence
+  dispatch <adapter> <prompt> [--account NAME] [--model ID] [--cwd DIR] [--add-dir DIR] [--effort LEVEL]
   list-models [adapter]        Show live/static model catalogs
   account list|add|set|login|use|status|remove|env [adapter] [name] [options]
   account add <adapter> <name> [--login] [--activate] [--ambient|--dir <d>|--env-file <f>] [--plan <tier>] [--capacity <n|win=n>] [--reserve <pct>] [--priority <n>] [--explicit-only] [--label <text>] [--json]
@@ -101,9 +108,9 @@ Commands:
   route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
                                Pick the healthiest prepaid adapter/target for a task profile
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
-  daemon start|stop|status|install|uninstall [--json]
-                               Manage the standalone sdd daemon and LaunchAgents
-  session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--read-only] [--on-quota fail|wait|fallback] [--handoff] [--json]
+  daemon start|stop|status|install|uninstall|check-mcp [--json]
+                               Manage the standalone sdd daemon, LaunchAgents, and HTTP /mcp health
+  session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
                                Show durable session state from the running sdd daemon
@@ -116,13 +123,14 @@ Commands:
   status [--json] [--refresh] [--url <url>]
                                Show quota, jobs, spend and plugin health
   plugin list | doctor | inspect <name> | init <name> [--dir <path>]  [--json]
+  wake add <jobId...> | wake list [--json] | wake retry <notificationId>
   wait ${WAIT_ARGS}
                                Block on daemon jobs via /v1/jobs/wait (exit 0 done, 1 failed, 2 usage/unknown/daemon down, 124 timeout)
   --help, -h                   Show this help
 `;
 
 const VALID_TASKS = new Set<TaskKind>(["default", "review", "code", "spec"]);
-const DAEMON_SUBCOMMANDS = ["start", "stop", "status", "install", "uninstall"] as const;
+const DAEMON_SUBCOMMANDS = ["start", "stop", "status", "install", "uninstall", "check-mcp"] as const;
 type DaemonSubcommand = (typeof DAEMON_SUBCOMMANDS)[number];
 const SESSION_ADAPTERS = ["auto", "claude", "codex", "agy"] as const;
 type SessionAdapter = (typeof SESSION_ADAPTERS)[number];
@@ -135,7 +143,6 @@ interface ProfileTargetReport {
   model?: string;
   effort?: EffortLevel;
   kind?: string;
-  readOnly?: boolean;
   serviceTier?: string;
   key: string;
   effectiveWeight: number;
@@ -145,7 +152,6 @@ interface ProfileTargetReport {
 interface ProfileReport {
   name: string;
   description?: string;
-  readOnly?: boolean;
   kind?: string;
   targets: ProfileTargetReport[];
 }
@@ -195,13 +201,11 @@ function buildProfilesOutput(config: RouterConfig, configPath: string): Profiles
       if (t.model !== undefined) entry.model = t.model;
       if (t.effort !== undefined) entry.effort = t.effort;
       if (t.kind !== undefined) entry.kind = t.kind;
-      if (t.readOnly !== undefined) entry.readOnly = t.readOnly;
       if (t.serviceTier !== undefined) entry.serviceTier = t.serviceTier;
       return entry;
     });
     const report: ProfileReport = { name: p.name, targets };
     if (p.description !== undefined) report.description = p.description;
-    if (p.readOnly !== undefined) report.readOnly = p.readOnly;
     if (p.kind !== undefined) report.kind = p.kind;
     return report;
   });
@@ -218,7 +222,6 @@ function formatProfilesOutput(out: ProfilesOutput): string {
   const lines: string[] = [`routingMode: ${out.routingMode}`];
   for (const p of out.profiles) {
     const tags: string[] = [];
-    if (p.readOnly) tags.push("readOnly");
     if (p.kind) tags.push(`kind=${p.kind}`);
     const tagStr = tags.length > 0 ? ` [${tags.join(", ")}]` : "";
     const descStr = p.description ? ` — ${p.description}` : "";
@@ -228,7 +231,6 @@ function formatProfilesOutput(out: ProfilesOutput): string {
       const opts: string[] = [];
       if (t.effort) opts.push(`effort=${t.effort}`);
       if (t.kind) opts.push(`kind=${t.kind}`);
-      if (t.readOnly) opts.push("readOnly");
       if (t.serviceTier) opts.push(`tier=${t.serviceTier}`);
       const optStr = opts.length > 0 ? ` ${opts.join(" ")}` : "";
       const pct = `${Math.round(t.targetShare * 100)}%`;
@@ -243,7 +245,6 @@ function formatPanelTargetLine(t: ResolvedTargetOptions): string {
   const parts = [t.model ? `${t.adapter}:${t.model}` : t.adapter];
   if (t.effort) parts.push(`effort=${t.effort}`);
   if (t.kind) parts.push(`kind=${t.kind}`);
-  if (t.readOnly) parts.push("readOnly");
   if (t.serviceTier) parts.push(`tier=${t.serviceTier}`);
   return parts.join(" ");
 }
@@ -416,6 +417,7 @@ export interface DaemonCliDeps {
   defaultDaemonConfig: typeof defaultDaemonConfig;
   probeDaemonHealth: typeof probeDaemonHealth;
   createDaemonClient: typeof createDaemonClient;
+  checkMcpEndpoint: typeof checkMcpEndpoint;
 }
 
 const DEFAULT_CLI_IO: CliIo = {
@@ -432,6 +434,7 @@ const DEFAULT_DAEMON_CLI_DEPS: DaemonCliDeps = {
   defaultDaemonConfig,
   probeDaemonHealth,
   createDaemonClient,
+  checkMcpEndpoint,
 };
 
 function errorMessage(err: unknown): string {
@@ -487,7 +490,6 @@ interface ParsedSessionTurnArgs {
   cwd?: string;
   model?: string;
   effort?: DaemonEffort;
-  readOnly: boolean;
   onQuota?: QuotaPolicy;
   handoff: boolean;
   json: boolean;
@@ -501,7 +503,6 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
   let cwd: string | undefined;
   let model: string | undefined;
   let effort: DaemonEffort | undefined;
-  let readOnly = false;
   let onQuota: QuotaPolicy | undefined;
   let handoff = false;
   let json = false;
@@ -541,12 +542,14 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
     const flag = eqIdx >= 0 ? cur.slice(0, eqIdx) : cur;
     const inlineVal = eqIdx >= 0 ? cur.slice(eqIdx + 1) : undefined;
 
-    if (flag === "--read-only" || flag === "--handoff" || flag === "--json") {
+    if (flag === "--read-only") {
+      return { ok: false, error: `--read-only is no longer supported: ${READ_ONLY_REMOVED_MESSAGE}` };
+    }
+    if (flag === "--handoff" || flag === "--json") {
       if (inlineVal !== undefined) {
         return { ok: false, error: `${flag} does not take a value` };
       }
-      if (flag === "--read-only") readOnly = true;
-      else if (flag === "--handoff") handoff = true;
+      if (flag === "--handoff") handoff = true;
       else json = true;
       continue;
     }
@@ -621,7 +624,6 @@ function parseSessionTurnArgs(args: readonly string[]): ParseResult<ParsedSessio
       ...(cwd !== undefined ? { cwd } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
-      readOnly,
       ...(onQuota !== undefined ? { onQuota } : {}),
       handoff,
       json,
@@ -727,6 +729,36 @@ function formatDaemonUninstall(entries: LaunchAgentUninstallEntry[]): string {
   return lines.join("\n");
 }
 
+function formatDaemonCheckMcp(result: McpCheckResult): string {
+  const initMeta: string[] = [];
+  if (result.initialize.serverName) {
+    initMeta.push(result.initialize.serverVersion ? `${result.initialize.serverName} v${result.initialize.serverVersion}` : result.initialize.serverName);
+  }
+  if (result.initialize.protocolVersion) initMeta.push(`protocol ${result.initialize.protocolVersion}`);
+  initMeta.push(result.initialize.sessionIdHeader ? "returned Mcp-Session-Id" : "no Mcp-Session-Id");
+
+  const initLine = result.initialize.ok
+    ? `ok (${initMeta.join(", ")})`
+    : `failed (${result.initialize.error ?? "unknown error"})`;
+  const toolsLine = result.toolsList.ok
+    ? `ok (${result.toolsList.toolCount ?? 0} tools${result.toolsList.sessionIdHeader ? ", returned Mcp-Session-Id" : ""})`
+    : result.toolsList.error === "skipped"
+      ? "skipped"
+      : `failed (${result.toolsList.error ?? "unknown error"})`;
+
+  const lines: string[] = [
+    `sdd daemon mcp: ${result.ok ? "ok (stateless)" : "failed"}`,
+    `  Endpoint:   ${result.endpoint}`,
+    `  Token:      ${result.tokenSource}`,
+    `  Initialize: ${initLine}`,
+    `  Tools:      ${toolsLine}`,
+  ];
+  if (!result.ok && result.error) {
+    lines.push(`  Error:      ${result.error}`);
+  }
+  return lines.join("\n");
+}
+
 function formatSessionTurn(result: SessionTurnResult): string {
   const { turn } = result;
   const target = turn.model ? `${turn.adapter}:${turn.model}` : turn.adapter;
@@ -819,6 +851,12 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
       io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonInstall(result, config.workerUrl)}\n`);
       return 0;
     }
+    if (subcommand === "check-mcp") {
+      const config = deps.defaultDaemonConfig();
+      const result = await deps.checkMcpEndpoint({ workerUrl: config.workerUrl });
+      io.stdout(json ? `${JSON.stringify(result, null, 2)}\n` : `${formatDaemonCheckMcp(result)}\n`);
+      return result.ok ? 0 : 1;
+    }
     const entries = await deps.uninstallLaunchAgents();
     io.stdout(json ? `${JSON.stringify(entries, null, 2)}\n` : `${formatDaemonUninstall(entries)}\n`);
     return 0;
@@ -852,7 +890,6 @@ async function handleSessionCommand(args: readonly string[], deps: DaemonCliDeps
       ...(v.cwd !== undefined ? { cwd: resolve(v.cwd) } : {}),
       ...(v.model !== undefined ? { model: v.model } : {}),
       ...(v.effort !== undefined ? { effort: v.effort } : {}),
-      ...(v.readOnly ? { readOnly: true } : {}),
       ...(v.onQuota !== undefined ? { onQuota: v.onQuota } : {}),
       ...(v.handoff ? { allowHandoff: true } : {}),
     };
@@ -935,6 +972,7 @@ export async function runCliCommand(
   if (cmd === "account") return runAccount(rest, io);
   if (cmd === "status") return runStatus(rest, io);
   if (cmd === "plugin") return runPlugin(rest, io);
+  if (cmd === "wake") return (await import("./wake.ts")).runWake(rest, io);
   if (cmd === "wait") return runWait(rest, io, opts.wait);
 
   if (cmd === "preflight") {
@@ -980,6 +1018,42 @@ export async function runCliCommand(
   const rt = createCliRuntime();
 
   try {
+    if (cmd === "dispatch") {
+      const dispatch = createDispatchTool(rt);
+      const { positionals, values } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          account: { type: "string" },
+          model: { type: "string" },
+          cwd: { type: "string" },
+          "add-dir": { type: "string" },
+          effort: { type: "string" },
+        },
+      });
+      const { "add-dir": addDir, ...opts } = values;
+      const input = z.object(dispatch.inputShape).safeParse({ ...opts, addDir, adapter: positionals[0], prompt: positionals[1] });
+      if (positionals.length !== 2 || !input.success) {
+        io.stderr("Expected dispatch <adapter> <prompt> with valid options\n");
+        return 2;
+      }
+      const started = await dispatch.handler(input.data);
+      const jobId = started.structuredContent?.jobId;
+      if (typeof jobId !== "string") {
+        io.stderr(textOf(started) + "\n");
+        return 1;
+      }
+      const wait = createWaitTool(rt);
+      const result = createResultTool(rt);
+      while (true) {
+        const waited = await wait.handler({ jobIds: [jobId] });
+        const response = waited.isError ? waited : await result.handler({ jobId });
+        if (response.structuredContent?.status === "running") continue;
+        io.stdout(textOf(response) + "\n");
+        return response.structuredContent?.status === "done" ? 0 : 1;
+      }
+    }
+
     if (cmd === "list-adapters") {
       const res = await createListAdaptersTool(rt).handler({});
       io.stdout(`${textOf(res)}\n`);

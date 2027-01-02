@@ -21,23 +21,28 @@ test("codex adapter exports the Adapter port shape", () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// buildArgs: argv array, the one hardcoded sandbox, never a shell string.
+// buildArgs: argv array, never a shell string.
 // ─────────────────────────────────────────────────────────────────────────────
-test("buildArgs emits --json and the workspace-write sandbox and returns a plain argv array", () => {
+test("buildArgs emits --json and returns a plain argv array", () => {
   const argv = codex.buildArgs("review this diff", {});
   expect(Array.isArray(argv)).toBe(true);
   expect(argv.every((a) => typeof a === "string")).toBe(true);
-  expect(argv).toEqual(["codex", "exec", "--json", "--sandbox", "workspace-write", "review this diff"]);
+  expect(argv).toEqual(["codex", "exec", "--json", "review this diff"]);
 });
 
-test("buildArgs emits workspace-write unconditionally, whatever the opts", () => {
-  // read-only is not reachable: codex always runs where it can edit the tree it
-  // is dispatched into. Whether that is safe is the caller's call, not ours.
+test("buildArgs leaves permissions to Codex for every option combination", () => {
   for (const opts of [{}, { timeoutMs: 1000 }, { cwd: "/tmp" }, { model: "o3" }]) {
     const argv = codex.buildArgs("just review the fix", opts);
-    expect(argv[argv.length - 2]).toBe("workspace-write");
+    expect(argv).not.toContain("--sandbox");
+    expect(argv).not.toContain("-s");
+    for (const arg of argv) expect(arg).not.toContain("sandbox_mode");
     expect(argv).not.toContain("read-only");
   }
+});
+
+test("dispatch options cannot supply arbitrary Codex config keys or profiles", () => {
+  const opts = { model: "o3", configOverrides: { sandbox_mode: "danger-full-access", foo: "bar" }, profile: "other" };
+  expect(codex.buildArgs("p", opts)).toEqual(["codex", "exec", "-m", "o3", "--json", "p"]);
 });
 
 test("buildArgs never emits danger-full-access", () => {
@@ -53,51 +58,45 @@ test("buildArgs passes a shell-metacharacter prompt through as one literal argv 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 1 (codex model selection): shared buildCodexArgv — flag emission,
-// ordering (caller flags BEFORE --sandbox, prompt LAST), barricade.
+// ordering (prompt LAST), barricade.
 // ─────────────────────────────────────────────────────────────────────────────
 test("test_DW_1_1_buildCodexArgv_no_cfg_matches_codex_default_argv", () => {
-  expect(buildCodexArgv("p")).toEqual(["codex", "exec", "--sandbox", "workspace-write", "p"]);
+  expect(buildCodexArgv("p")).toEqual(["codex", "exec", "p"]);
   // Regression guard: the shared builder with json:true and the adapter's default path agree.
   expect(buildCodexArgv("p", { json: true })).toEqual(codex.buildArgs("p", {}));
 });
 
-test("test_DW_1_2_model_flag_precedes_sandbox_prompt_last", () => {
+test("test_DW_1_2_model_flag_precedes_prompt", () => {
   expect(buildCodexArgv("p", { model: "o3" })).toEqual([
     "codex",
     "exec",
     "-m",
     "o3",
-    "--sandbox",
-    "workspace-write",
     "p",
   ]);
 });
 
-test("test_DW_1_2_configOverrides_emit_dash_c_before_sandbox", () => {
+test("test_DW_1_2_configOverrides_emit_dash_c_before_prompt", () => {
   expect(buildCodexArgv("p", { configOverrides: { model_reasoning_effort: "high" } })).toEqual([
     "codex",
     "exec",
     "-c",
     "model_reasoning_effort=high",
-    "--sandbox",
-    "workspace-write",
     "p",
   ]);
 });
 
-test("test_DW_1_7_profile_flag_precedes_sandbox", () => {
+test("test_DW_1_7_profile_flag_precedes_prompt", () => {
   expect(buildCodexArgv("p", { profile: "x" })).toEqual([
     "codex",
     "exec",
     "-p",
     "x",
-    "--sandbox",
-    "workspace-write",
     "p",
   ]);
 });
 
-test("buildCodexArgv combines model, profile, and overrides in fixed order, all before --sandbox", () => {
+test("buildCodexArgv combines model, profile, and overrides in fixed order, all before the prompt", () => {
   expect(
     buildCodexArgv("p", {
       model: "o3",
@@ -115,8 +114,6 @@ test("buildCodexArgv combines model, profile, and overrides in fixed order, all 
     "model_reasoning_effort=low",
     "-c",
     "foo=bar",
-    "--sandbox",
-    "workspace-write",
     "p",
   ]);
 });
@@ -142,14 +139,12 @@ test("test_DW_1_3_codex_buildArgs_emits_model_and_effort_flags", () => {
     "-c",
     "model_reasoning_effort=high",
     "--json",
-    "--sandbox",
-    "workspace-write",
     "p",
   ]);
 });
 
 test("test_DW_1_4_no_params_argv_is_workspace_write", () => {
-  expect(codex.buildArgs("p", {})).toEqual(["codex", "exec", "--json", "--sandbox", "workspace-write", "p"]);
+  expect(codex.buildArgs("p", {})).toEqual(["codex", "exec", "--json", "p"]);
 });
 
 test("test_DW_1_6_shell_metachar_model_stays_single_literal_argv_element", () => {
@@ -163,7 +158,7 @@ test("test_DW_1_6_shell_metachar_model_stays_single_literal_argv_element", () =>
 
 test("codex.buildArgs with effort only emits -c but no -m", () => {
   const argv = codex.buildArgs("p", { effort: "low" });
-  expect(argv).toEqual(["codex", "exec", "-c", "model_reasoning_effort=low", "--json", "--sandbox", "workspace-write", "p"]);
+  expect(argv).toEqual(["codex", "exec", "-c", "model_reasoning_effort=low", "--json", "p"]);
   expect(argv).not.toContain("-m");
 });
 
@@ -177,8 +172,6 @@ test("codex.buildArgs accepts all six effort tiers and throws TypeError on inval
       "-c",
       `model_reasoning_effort=${effort}`,
       "--json",
-      "--sandbox",
-      "workspace-write",
       "p",
     ]);
   }
@@ -186,13 +179,12 @@ test("codex.buildArgs accepts all six effort tiers and throws TypeError on inval
   expect(() => codex.buildArgs("p", { effort: 3 })).toThrow(TypeError);
 });
 
-test("codex.buildArgs supports readOnly, serviceTier, and addDir while keeping sandbox barricade", () => {
+test("codex.buildArgs supports serviceTier and addDir in fixed order", () => {
   const argv = codex.buildArgs("review", {
     model: "gpt-6.2-astra",
     effort: "xhigh",
     serviceTier: "priority",
     addDir: "/abs/extra",
-    readOnly: true,
   });
   expect(argv).toEqual([
     "codex",
@@ -206,8 +198,6 @@ test("codex.buildArgs supports readOnly, serviceTier, and addDir while keeping s
     "--add-dir",
     "/abs/extra",
     "--json",
-    "--sandbox",
-    "read-only",
     "review",
   ]);
   expect(() => codex.buildArgs("p", { serviceTier: "turbo" })).toThrow(TypeError);
@@ -378,19 +368,16 @@ test("the image kind puts the save path in the prompt and keeps it last in argv"
   // No --image/--out flag exists on codex; the destination rides in the prompt.
   expect(argv).not.toContain("--out");
   expect(argv[argv.length - 1]).toContain("/abs/out.png");
-  // The sandbox barricade is not weakened for image work.
-  expect(argv).toContain("--sandbox");
-  expect(argv).toContain("workspace-write");
+  expect(argv.slice(0, -1)).toEqual(["codex", "exec", "--json"]);
 });
 
-test("the image kind still honors the model/effort allowlist, and still rejects bad values and readOnly", () => {
+test("the image kind still honors the model/effort allowlist and rejects bad values", () => {
   const argv = codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", model: "gpt-6.2-sol", effort: "xhigh" });
   expect(argv).toContain("-m");
   expect(argv).toContain("gpt-6.2-sol");
   expect(argv).toContain("model_reasoning_effort=xhigh");
   // Same trust boundary as the default kind — one shared allowlist, not a copy.
   expect(() => codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", effort: "bogus" })).toThrow(TypeError);
-  expect(() => codex.capabilities.image!.buildArgs("x", { outputPath: "/abs/o.png", readOnly: true })).toThrow(TypeError);
 });
 
 test("the image kind requires an outputPath rather than inventing one", () => {
@@ -424,7 +411,7 @@ test("test_codex_skips_the_git_repo_check_only_in_a_temp_dir", () => {
   for (const cwd of ["/tmp/video-ingest/DeYGHqrRzDy", "/private/tmp/x/site"]) {
     const a = argv(cwd);
     expect(a).toContain("--skip-git-repo-check");
-    expect(a.indexOf("--skip-git-repo-check")).toBeLessThan(a.indexOf("--sandbox"));
+    expect(a.indexOf("--skip-git-repo-check")).toBeLessThan(a.indexOf("--json"));
     expect(a.at(-1)).toBe("p");
   }
   for (const cwd of ["/nonexistent/user/repos/scratch", "/tmp", "/tmpfoo/x", "/tmp/../nonexistent/user"]) expect(argv(cwd)).not.toContain("--skip-git-repo-check");
@@ -444,27 +431,27 @@ test("discovery threads codex's image modality through", async () => {
   expect(found?.modalities).toEqual({ image: true });
 });
 
-test("buildCodexArgv emits one -i pair per image, in order, before --sandbox, prompt last", () => {
+test("buildCodexArgv emits one -i pair per image, in order, prompt last", () => {
   const argv = buildCodexArgv("PROMPT", { model: "m", addDir: "/d", images: ["/a.png", "/b.jpg"] });
-  expect(argv).toEqual(["codex", "exec", "-m", "m", "--add-dir", "/d", "-i", "/a.png", "-i", "/b.jpg", "--sandbox", "workspace-write", "PROMPT"]);
+  expect(argv).toEqual(["codex", "exec", "-m", "m", "--add-dir", "/d", "-i", "/a.png", "-i", "/b.jpg", "PROMPT"]);
 });
 
 test("buildCodexArgv with an empty image list emits no -i", () => {
-  expect(buildCodexArgv("p", { images: [] })).toEqual(["codex", "exec", "--sandbox", "workspace-write", "p"]);
+  expect(buildCodexArgv("p", { images: [] })).toEqual(["codex", "exec", "p"]);
 });
 
-test("codex.buildArgs resolves opts.images against cwd and places -i before --sandbox", () => {
+test("codex.buildArgs resolves opts.images against cwd and places -i before the prompt", () => {
   const cwd = "/nonexistent/user/repo";
   const argv = codex.buildArgs("look", { cwd, images: ["shots/a.png", "/abs/b.png"] });
-  const sandbox = argv.indexOf("--sandbox");
+  const promptIndex = argv.length - 1;
   expect(argv.at(-1)).toBe("look");
-  expect(argv.slice(sandbox - 4, sandbox)).toEqual(["-i", join(cwd, "shots/a.png"), "-i", "/abs/b.png"]);
-  for (let i = 0; i < argv.length; i++) if (argv[i] === "-i") expect(i).toBeLessThan(sandbox);
+  expect(argv.slice(promptIndex - 4, promptIndex)).toEqual(["-i", join(cwd, "shots/a.png"), "-i", "/abs/b.png"]);
+  for (let i = 0; i < argv.length; i++) if (argv[i] === "-i") expect(i).toBeLessThan(promptIndex);
 });
 
-test("the image kind also forwards opts.images before --sandbox", () => {
+test("the image kind also forwards opts.images before the prompt", () => {
   const argv = codex.capabilities.image!.buildArgs("restyle", { outputPath: "/abs/o.png", images: ["/abs/in.png"] });
-  expect(argv.indexOf("-i")).toBeLessThan(argv.indexOf("--sandbox"));
+  expect(argv.indexOf("-i")).toBe(argv.length - 3);
   expect(argv[argv.indexOf("-i") + 1]).toBe("/abs/in.png");
   expect(argv.at(-1)).toContain("/abs/o.png");
 });
@@ -509,7 +496,7 @@ test("codex exports supportsSessions = true and discovery threads it through", (
   expect(found?.supportsSessions).toBe(true);
 });
 
-test("buildCodexArgv emits --json before -i and --sandbox with prompt last", () => {
+test("buildCodexArgv emits --json before -i with prompt last", () => {
   expect(buildCodexArgv("PROMPT", { model: "o3", json: true, images: ["/a.png"] })).toEqual([
     "codex",
     "exec",
@@ -518,13 +505,11 @@ test("buildCodexArgv emits --json before -i and --sandbox with prompt last", () 
     "--json",
     "-i",
     "/a.png",
-    "--sandbox",
-    "workspace-write",
     "PROMPT",
   ]);
 });
 
-test("buildCodexArgv with resumeSessionId uses codex exec resume and -c sandbox_mode with prompt strictly last", () => {
+test("buildCodexArgv with resumeSessionId uses codex exec resume with prompt strictly last", () => {
   expect(
     buildCodexArgv("continue work", {
       model: "o3",
@@ -541,31 +526,9 @@ test("buildCodexArgv with resumeSessionId uses codex exec resume and -c sandbox_
     "-c",
     "model_reasoning_effort=high",
     "--json",
-    "-c",
-    "sandbox_mode=workspace-write",
     "0194f3a1-0000-7000-8000-000000000001",
     "continue work",
   ]);
-
-  const ro = buildCodexArgv("inspect", {
-    readOnly: true,
-    json: true,
-    resumeSessionId: "sess-ro",
-  });
-  expect(ro).toEqual([
-    "codex",
-    "exec",
-    "resume",
-    "--json",
-    "-c",
-    "sandbox_mode=read-only",
-    "sess-ro",
-    "inspect",
-  ]);
-  expect(ro).not.toContain("--sandbox");
-  expect(ro).not.toContain("-s");
-  expect(ro).not.toContain("danger-full-access");
-  expect(ro.at(-1)).toBe("inspect");
 });
 
 test("buildCodexArgv skips empty-string resumeSessionId", () => {
@@ -574,20 +537,19 @@ test("buildCodexArgv skips empty-string resumeSessionId", () => {
 
 test("codex.buildArgs emits --json on both stateful and ordinary stateless dispatches for usage telemetry", () => {
   const stateful = codex.buildArgs("review", { stateful: true, model: "o3" });
-  expect(stateful).toEqual(["codex", "exec", "-m", "o3", "--json", "--sandbox", "workspace-write", "review"]);
+  expect(stateful).toEqual(["codex", "exec", "-m", "o3", "--json", "review"]);
   expect(stateful).not.toContain("danger-full-access");
   expect(stateful.at(-1)).toBe("review");
 
   const stateless = codex.buildArgs("review", { stateful: false, model: "o3" });
-  expect(stateless).toEqual(["codex", "exec", "-m", "o3", "--json", "--sandbox", "workspace-write", "review"]);
+  expect(stateless).toEqual(["codex", "exec", "-m", "o3", "--json", "review"]);
 });
 
-test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json and sandbox_mode", () => {
+test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json", () => {
   const argv = codex.buildArgs("follow up", {
     resumeSessionId: "0194f3a1-1234-7000-8000-abcdef012345",
     model: "o3",
     effort: "medium",
-    readOnly: true,
   });
   expect(argv).toEqual([
     "codex",
@@ -598,8 +560,6 @@ test("codex.buildArgs with opts.resumeSessionId builds exec resume with --json a
     "-c",
     "model_reasoning_effort=medium",
     "--json",
-    "-c",
-    "sandbox_mode=read-only",
     "0194f3a1-1234-7000-8000-abcdef012345",
     "follow up",
   ]);

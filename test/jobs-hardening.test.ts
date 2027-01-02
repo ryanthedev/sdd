@@ -291,7 +291,7 @@ test("keyed retries reuse running and finished jobs, including reordered nested 
   expect(jobs.dispatch(unit, "p", { extra: { b: 2, a: 1 }, idempotencyKey: "secret" })).toBe(id);
   expect(() => jobs.dispatch(unit, "other", opts)).toThrow(/conflict/i);
   expect(() => jobs.dispatch({ ...unit, kind: "image" }, "p", opts)).toThrow(/conflict/i);
-  expect(() => jobs.dispatch(unit, "p", { ...opts, readOnly: true })).toThrow(/conflict/i);
+  expect(() => jobs.dispatch(unit, "p", { ...opts, serviceTier: "fast" })).toThrow(/conflict/i);
   await jobs.wait([id]);
   expect(jobs.dispatch(unit, "p", opts)).toBe(id);
   expect(jobs.eventsSince(0).events).toHaveLength(2);

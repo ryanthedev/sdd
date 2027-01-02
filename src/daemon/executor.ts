@@ -109,7 +109,6 @@ export type DaemonExecutorErrorCode =
   | "unknown_adapter"
   | "unknown_kind"
   | "unsupported_session"
-  | "unsupported_read_only"
   | "invalid_params"
   | "unsupported_modality"
   | "unsupported_effort"
@@ -251,11 +250,6 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
       if (wantsSession && adapter.supportsSessions !== true) {
         throw new DaemonExecutorError("unsupported_session", `adapter "${adapter.name}" does not support resumable sessions`);
       }
-      // Same refusals the dispatch tool's compatibility check applies: a caller
-      // requirement is never silently dropped on a harness that can't honor it.
-      if (input.readOnly === true && adapter.supportsReadOnly !== true) {
-        throw new DaemonExecutorError("unsupported_read_only", `adapter "${adapter.name}" does not enforce readOnly`);
-      }
       if (input.effort !== undefined) {
         if (adapter.effortLevels && !adapter.effortLevels.includes(input.effort)) {
           throw new DaemonExecutorError(
@@ -282,7 +276,6 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
         ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.effort !== undefined ? { effort: input.effort } : {}),
-        ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
         ...(input.serviceTier !== undefined ? { serviceTier: input.serviceTier } : {}),
         ...(input.stateful !== undefined ? { stateful: input.stateful } : {}),
         ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
@@ -397,7 +390,6 @@ export function createRuntimeExecutor(rt: Runtime, opts: RuntimeExecutorOptions 
           supportsLimits: a.readLimits !== undefined && a.parseLimits !== undefined,
         };
         if (a.defaultKind !== undefined) s.defaultKind = a.defaultKind;
-        if (a.supportsReadOnly !== undefined) s.supportsReadOnly = a.supportsReadOnly;
         if (a.supportsSessions !== undefined) s.supportsSessions = a.supportsSessions;
         if (a.effortLevels !== undefined) s.effortLevels = [...a.effortLevels];
         return s;
@@ -425,7 +417,6 @@ function toRouteTarget(t: ResolvedTargetOptions): RouteTarget {
   if (t.model !== undefined) out.model = t.model;
   if (t.effort !== undefined) out.effort = t.effort;
   if (t.kind !== undefined) out.kind = t.kind;
-  if (t.readOnly !== undefined) out.readOnly = t.readOnly;
   if (t.serviceTier !== undefined) out.serviceTier = t.serviceTier;
   return out;
 }
