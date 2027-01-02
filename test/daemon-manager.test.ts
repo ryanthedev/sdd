@@ -10,10 +10,15 @@ import {
   daemonStatus,
   defaultDaemonStateDir,
   installLaunchAgents,
+  installPlanner,
   parseDaemonPidFile,
+  PLANNER_LAUNCH_AGENT_LABEL,
+  plannerStateDir,
+  plannerStatus,
   startDaemon,
   stopDaemon,
   uninstallLaunchAgents,
+  uninstallPlanner,
   WORKER_LAUNCH_AGENT_LABEL,
   type CommandResult,
   type DaemonManagerDeps,
@@ -123,6 +128,8 @@ class FakeWorld {
   psFailure: string | null = null;
   /** `launchctl print` exits with this code (e.g. a launchd/permission failure). */
   printExit: number | null = null;
+  /** What the loaded planner service answers on its own port. */
+  plannerHealth: object = { ok: true, version: "t", services: [], protocol: 2, serviceId: "svc-1", commit: "abc" };
 
   constructor(readonly config: DaemonClientConfig) {}
 
@@ -145,6 +152,10 @@ class FakeWorld {
       const { workerUrl } = this.config;
       if (url === `${workerUrl}/healthz`) {
         return workerUp ? Response.json({ ok: true, version: "t", services: ["Session"] }) : new Response("down", { status: 503 });
+      }
+      if (url === "http://127.0.0.1:9081/healthz") {
+        if (!this.loaded.has(PLANNER_LAUNCH_AGENT_LABEL)) throw new Error("connection refused");
+        return Response.json(this.plannerHealth);
       }
       throw new Error(`unexpected fetch ${method} ${url}`);
     };
@@ -619,4 +630,104 @@ test("worker resolves relative adapter directories before changing working direc
   expect(readFileSync(workerPlist, "utf8")).toContain(`<string>${expected}</string>`);
   await startDaemon({ ...options, env });
   expect(world.spawns[0]?.env.SDD_ADAPTER_DIRS).toBe(expected);
+});
+
+// ── Planner service ─────────────────────────────────────────────────────────
+
+describe("planner service", () => {
+  const plist = () => join(agentsDir, `${PLANNER_LAUNCH_AGENT_LABEL}.plist`);
+  const planners = () => join(root, "planners");
+  /** No config: the planner must find its own address, also when the caller's shell names one. */
+  function plannerOpts() {
+    const { config: _ordinary, ...rest } = opts();
+    return { ...rest, stateDir: join(root, "planner-state"), env: {
+      ...rest.env, SDD_WORKER_PORT: "9080", SDD_DAEMON_HOST: "0.0.0.0", SDD_MCP_TOKEN: "secret", GH_TOKEN: "secret",
+      ANTHROPIC_API_KEY: "secret", OPENAI_API_KEY: "secret", SDD_EXTRA_ENV: "GH_TOKEN", XDG_STATE_HOME: "/x/state",
+    } };
+  }
+  beforeEach(() => {
+    mkdirSync(planners());
+    writeFileSync(join(planners(), "sample.ts"), [
+      'export const name = "sample", binary = "sh", effortLevels = ["high"];',
+      "export function injectContract(p) { return p; }",
+      'export function buildArgs(p) { return ["sh", p]; }',
+      'export function parseResult(raw) { return { status: "done", summary: raw, raw, artifacts: [] }; }',
+    ].join("\n"));
+  });
+
+  test("its data folder is beside the ordinary one", () => {
+    expect(plannerStateDir({}, "/Users/me")).toBe("/Users/me/.local/state/sdd-planner");
+    expect(plannerStateDir({ XDG_STATE_HOME: "/x/state" }, "/Users/me")).toBe("/x/state/sdd-planner");
+  });
+
+  test("one install writes a job of its own that starts at login and after a crash, and waits for the service", async () => {
+    const o = plannerOpts();
+    const result = await installPlanner(planners(), o);
+    expect(result).toEqual({
+      healthy: true, url: "http://127.0.0.1:9081", serviceId: "svc-1", protocol: 2, commit: "abc",
+      plist: plist(), agents: ["sample"], stateDir: o.stateDir, replaced: false,
+    });
+    expect(PLANNER_LAUNCH_AGENT_LABEL).toBe("dev.ryanthedev.sdd.planner");
+    expect(statSync(plist()).mode & 0o777).toBe(0o600);
+    expect(statSync(o.stateDir).mode & 0o777).toBe(0o700);
+    const xml = readFileSync(plist(), "utf8");
+    expect(xml).toContain(`<key>Label</key>\n  <string>${PLANNER_LAUNCH_AGENT_LABEL}</string>`);
+    expect(xml).toContain(["/fake/bin/bun", "run", "/repo/src/daemon/worker.ts", "--planner", o.stateDir]
+      .map(a => `<string>${a}</string>`).join("\n    "));
+    expect(xml).toContain("<key>RunAtLoad</key>\n  <true/>");
+    expect(xml).toContain("<key>KeepAlive</key>\n  <true/>");
+    // The whole environment: no token or key of the installing shell.
+    const env = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(xml)?.[1] ?? "";
+    expect([...env.matchAll(/<key>(.*?)<\/key>\s*<string>(.*?)<\/string>/g)].map(m => [m[1], m[2]])).toEqual([
+      ["SDD_DAEMON_HOST", "127.0.0.1"], ["SDD_WORKER_PORT", "9081"], ["SDD_ADAPTER_DIRS", planners()], ["PATH", "/usr/bin:/fake/bin"],
+    ]);
+    expect(xml).not.toContain("secret");
+  });
+
+  test("install, update and removal never touch the ordinary worker, and the data stays", async () => {
+    await installLaunchAgents(opts());
+    const ordinary = join(agentsDir, `${WORKER_LAUNCH_AGENT_LABEL}.plist`);
+    const before = readFileSync(ordinary, "utf8");
+    world.commands = [];
+    const o = plannerOpts();
+    await installPlanner(planners(), o);
+    writeFileSync(join(o.stateDir, "planner.db"), "data");
+    expect((await installPlanner(planners(), o)).replaced).toBe(true);
+    expect(await uninstallPlanner(o)).toEqual({ label: PLANNER_LAUNCH_AGENT_LABEL, plist: plist(), bootedOut: true, removedPlist: true });
+    expect(await plannerStatus(o)).toEqual({ healthy: false, url: "http://127.0.0.1:9081" });
+
+    expect(world.commands.length).toBeGreaterThan(0);
+    expect(world.commands.every(c => c[0] === "launchctl" && c.join(" ").includes(PLANNER_LAUNCH_AGENT_LABEL))).toBe(true);
+    expect(world.signals).toEqual([]);
+    expect(world.loaded).toEqual(new Set([WORKER_LAUNCH_AGENT_LABEL]));
+    expect(readFileSync(ordinary, "utf8")).toBe(before);
+    expect(existsSync(plist())).toBe(false);
+    expect(readFileSync(join(o.stateDir, "planner.db"), "utf8")).toBe("data");
+
+    // And the other way round.
+    await installPlanner(planners(), o);
+    await uninstallLaunchAgents(opts());
+    expect(world.loaded).toEqual(new Set([PLANNER_LAUNCH_AGENT_LABEL]));
+  });
+
+  test("a folder without agents that can run is refused before anything changes", async () => {
+    await installPlanner(planners(), plannerOpts());
+    world.commands = [];
+    const before = readFileSync(plist(), "utf8");
+    mkdirSync(join(root, "empty"));
+    for (const folder of ["empty", "missing"]) {
+      await expect(installPlanner(join(root, folder), plannerOpts())).rejects.toThrow(`no planner agents in ${join(root, folder)}`);
+    }
+    const o = plannerOpts();
+    o.deps.which = bin => bin === "sh" ? null : `/fake/bin/${bin}`;
+    await expect(installPlanner(planners(), o)).rejects.toThrow("with their program on PATH");
+    expect(world.commands).toEqual([]);
+    expect(readFileSync(plist(), "utf8")).toBe(before);
+  });
+
+  test("an answer without a service id is no planner service", async () => {
+    world.plannerHealth = { ok: true, version: "t", services: ["Session"] };
+    await expect(installPlanner(planners(), plannerOpts())).rejects.toThrow(/no planner service answers at http:\/\/127.0.0.1:9081 .*worker\.log/);
+    expect((await plannerStatus(plannerOpts())).healthy).toBe(false);
+  });
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import * as daemon from "../src/daemon/index.ts";
 import {
   createWorkerFetch,
   describeApiReach,
+  DURABLE_PROTOCOL,
   isLoopbackAddress,
   startWorker,
   type RequestPeer,
@@ -542,4 +543,116 @@ test("worker health alone determines readiness and malformed replies fail closed
   expect(await isDaemonHealthy(worker.url)).toBe(false);
   const bad = serveLocal(() => Response.json({ ok: false }));
   try { expect(await isDaemonHealthy(baseUrl(bad))).toBe(false); } finally { await bad.stop(true); }
+});
+
+describe("planner service process", () => {
+  const WORKER = join(import.meta.dir, "..", "src", "daemon", "worker.ts");
+  const started: Array<ReturnType<typeof Bun.spawn>> = [];
+  let root = "";
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  /** Process ids of the agents, one for each launch. */
+  const launches = () => existsSync(join(root, "launches")) ? readFileSync(join(root, "launches"), "utf8").split("\n").filter(Boolean).map(Number) : [];
+  afterEach(async () => {
+    for (const p of started.splice(0)) { p.kill("SIGKILL"); await p.exited; }
+    for (const pid of launches()) if (alive(pid)) process.kill(pid, "SIGKILL");
+    if (root) rmSync(root, { recursive: true, force: true });
+    root = "";
+  });
+
+  async function freePort(): Promise<number> {
+    const s = serveLocal(() => new Response());
+    const port = s.port ?? 0;
+    await s.stop(true);
+    return port;
+  }
+  const spawn = (port: number, args: string[], env: Record<string, string> = {}) => {
+    const p = Bun.spawn([process.execPath, "run", WORKER, ...args], {
+      cwd: root, stdout: "ignore", stderr: "pipe",
+      env: { HOME: root, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin", SDD_WORKER_PORT: String(port), ...env },
+    });
+    started.push(p);
+    return p;
+  };
+  const until = async <T>(get: () => Promise<T | undefined> | T | undefined, what: string): Promise<T> => {
+    for (const end = Date.now() + 15_000; Date.now() < end; await Bun.sleep(50)) {
+      const value = await get();
+      if (value !== undefined) return value;
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+  const json = async (url: string, body?: object): Promise<Record<string, unknown>> => {
+    const res = await fetch(url, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {});
+    return { ...await res.json() as Record<string, unknown>, code: res.status };
+  };
+  const answer = (port: number) => until(() => json(`http://127.0.0.1:${port}/healthz`).catch(() => undefined), `port ${port}`);
+
+  test("killed in the middle of a job it comes back with the same id and launches nothing again; the ordinary worker never notices", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "sdd-planner-")));
+    const data = join(root, "data"), agents = join(root, "agents");
+    mkdirSync(data);
+    mkdirSync(agents);
+    writeFileSync(join(agents, "slow.ts"), [
+      'export const name = "slow", binary = "sh", effortLevels = ["high"];',
+      "export function injectContract(p) { return p; }",
+      `export function buildArgs() { return ["sh", "-c", ${JSON.stringify(`echo $$ >> '${root}/launches'; exec sleep 60`)}]; }`,
+      'export function parseResult(raw) { return { status: "done", summary: raw, raw, artifacts: [] }; }',
+    ].join("\n"));
+    const ordinaryPort = await freePort(), port = await freePort();
+    const url = `http://127.0.0.1:${port}/v1/dispatches`;
+    const env = { SDD_ADAPTER_DIRS: agents };
+
+    const ordinary = spawn(ordinaryPort, []);
+    expect(await answer(ordinaryPort)).toEqual({ ok: true, version: expect.any(String), services: ["Session"], code: 200 });
+    expect((await json(`http://127.0.0.1:${ordinaryPort}/v1/dispatches`)).code).toBe(404);
+    const ordinaryId = (await json(`http://127.0.0.1:${ordinaryPort}/v1/health`)).instanceId;
+    const ordinaryData = join(root, ".local", "state", "sdd");
+    const ordinaryFiles = readdirSync(ordinaryData).sort();
+
+    const first = spawn(port, ["--planner", data], env);
+    const health = await answer(port);
+    const head = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "HEAD"]);
+    expect(health).toEqual({
+      ok: true, version: expect.any(String), services: [], code: 200,
+      protocol: DURABLE_PROTOCOL, serviceId: expect.any(String), commit: head.success ? head.stdout.toString().trim() : null,
+    });
+    expect((await json(`http://127.0.0.1:${port}/v1/health`)).services).toEqual([]);
+    const service = await json(url);
+    expect(service).toMatchObject({ protocol: DURABLE_PROTOCOL, serviceId: health.serviceId });
+    expect(service.adapters).toContain("slow");
+
+    const second = spawn(await freePort(), ["--planner", data], env);
+    expect(await second.exited).toBe(1);
+    expect(await new Response(second.stderr).text()).toContain(`another planner service uses ${data}`);
+
+    const job = { adapter: "slow", model: "m", prompt: "p", cwd: root, effort: "high", timeoutMs: 60_000, waitTimeoutMs: 10, outputSchema: { type: "object" } };
+    const key = `${url}/${health.serviceId}/story:plan:1`;
+    expect(await json(key, job)).toMatchObject({ code: 202, status: "running" });
+    const agent = await until(() => launches()[0], "the agent");
+    first.kill("SIGKILL");
+    await first.exited;
+    expect(alive(agent)).toBe(true);
+
+    // The same command, as launchd gives it after a crash. A lock left with the agent would refuse it.
+    spawn(port, ["--planner", data], env);
+    expect(await answer(port)).toEqual(health);
+    await until(() => alive(agent) ? undefined : true, "the end of the lost agent");
+    expect(await json(key)).toMatchObject({ status: "unknown" });
+    expect(await json(key, job)).toMatchObject({ status: "unknown" });
+    expect(launches()).toEqual([agent]);
+
+    expect(ordinary.exitCode).toBeNull();
+    expect((await json(`http://127.0.0.1:${ordinaryPort}/v1/health`)).instanceId).toBe(ordinaryId);
+    expect(readdirSync(ordinaryData).sort()).toEqual(ordinaryFiles);
+    const jobs = await json(`http://127.0.0.1:${ordinaryPort}/v1/jobs`);
+    expect(JSON.stringify(jobs)).not.toContain("slow");
+  }, 60_000);
+
+  test("a planner without its folder does not start as an ordinary worker", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "sdd-planner-")));
+    for (const args of [["--planner"], ["--planer", root]]) {
+      const p = spawn(await freePort(), args);
+      expect(await p.exited).not.toBe(0);
+    }
+    expect(existsSync(join(root, ".local"))).toBe(false);
+  }, 30_000);
 });

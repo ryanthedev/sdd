@@ -4,12 +4,16 @@ import { closeSync, openSync } from "node:fs";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, join, resolve } from "node:path";
+import { discoverAdapters } from "../adapters/discover.ts";
 import { defaultDaemonConfig, probeDaemonHealth, trimBase, type DaemonClientConfig, type DaemonHealth } from "./client.ts";
 import { DEFAULT_DAEMON_CONFIG } from "./types.ts";
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
 export const WORKER_LAUNCH_AGENT_LABEL = "dev.ryanthedev.sdd.worker";
+/** The planner service: a second worker that only o3b's planner talks to. */
+export const PLANNER_LAUNCH_AGENT_LABEL = "dev.ryanthedev.sdd.planner";
+export const PLANNER_PORT = 9081;
 export const DAEMON_PID_FILE = "daemon-pids.json";
 /** Per-state-dir lock serializing start/stop/install/uninstall across processes. */
 export const DAEMON_LOCK_FILE = "daemon.lock";
@@ -22,6 +26,11 @@ type Env = Readonly<Record<string, string | undefined>>;
 export function defaultDaemonStateDir(env: Env = process.env, home: string = homedir()): string {
   const stateHome = env.XDG_STATE_HOME || join(home, ".local", "state");
   return join(stateHome, "sdd");
+}
+
+/** A folder beside the ordinary worker's, so the two share no state. */
+export function plannerStateDir(env: Env = process.env, home: string = homedir()): string {
+  return `${defaultDaemonStateDir(env, home)}-planner`;
 }
 
 /** Strip `[...]` from an IPv6 literal and reject anything that cannot be a bare host. */
@@ -299,7 +308,7 @@ function loadLibC(): LibC {
   return libc;
 }
 
-function defaultTryLock(path: string): DaemonLock | null {
+export function defaultTryLock(path: string): DaemonLock | null {
   const c = loadLibC();
   const fd = openSync(path, "a", 0o600);
   if (c.flock(fd, LOCK_EX | LOCK_NB) === 0) {
@@ -842,36 +851,129 @@ async function installLocked(r: Resolved, opts: LaunchAgentOptions): Promise<Lau
     0o600, // EnvironmentVariables may contain the MCP bearer token.
   );
 
-  const domain = `gui/${deps.uid()}`;
+  return { ...await loadAgent(r, WORKER_LAUNCH_AGENT_LABEL, workerPlist), workerPlist };
+}
+
+/** Start the job in `plist`, in place of a loaded one with the same label. */
+async function loadAgent(r: Resolved, label: string, plist: string): Promise<{ domain: string; replaced: string[] }> {
+  const domain = `gui/${r.deps.uid()}`;
   const replaced: string[] = [];
-  for (const [label, plist] of [
-    [WORKER_LAUNCH_AGENT_LABEL, workerPlist],
-  ] as const) {
-    if (await isLoaded(r, domain, label)) {
-      await bootout(r, domain, label);
-      replaced.push(label);
-    }
-    const res = await launchctl(r, ["bootstrap", domain, plist]);
-    if (res.exitCode !== 0) throw commandError(`launchctl bootstrap ${domain} ${basename(plist)}`, res);
+  if (await isLoaded(r, domain, label)) {
+    await bootout(r, domain, label);
+    replaced.push(label);
   }
-  return { domain, workerPlist, replaced };
+  const res = await launchctl(r, ["bootstrap", domain, plist]);
+  if (res.exitCode !== 0) throw commandError(`launchctl bootstrap ${domain} ${basename(plist)}`, res);
+  return { domain, replaced };
 }
 
 export async function uninstallLaunchAgents(opts: LaunchAgentOptions = {}): Promise<LaunchAgentUninstallEntry[]> {
   const r = resolveOpts(opts);
-  return withLifecycleLock(r, () => uninstallLocked(r, opts));
+  return withLifecycleLock(r, async () => [await removeAgent(r, WORKER_LAUNCH_AGENT_LABEL, launchAgentsDirOf(opts))]);
 }
 
-async function uninstallLocked(r: Resolved, opts: LaunchAgentOptions): Promise<LaunchAgentUninstallEntry[]> {
-  const dir = launchAgentsDirOf(opts);
+async function removeAgent(r: Resolved, label: string, dir: string): Promise<LaunchAgentUninstallEntry> {
   const domain = `gui/${r.deps.uid()}`;
-  const out: LaunchAgentUninstallEntry[] = [];
-  for (const label of [WORKER_LAUNCH_AGENT_LABEL]) {
-    const plist = plistPath(dir, label);
-    const loaded = await isLoaded(r, domain, label);
-    if (loaded) await bootout(r, domain, label);
-    const removedPlist = await r.deps.fs.remove(plist);
-    out.push({ label, plist, bootedOut: loaded, removedPlist });
+  const plist = plistPath(dir, label);
+  const loaded = await isLoaded(r, domain, label);
+  if (loaded) await bootout(r, domain, label);
+  const removedPlist = await r.deps.fs.remove(plist);
+  return { label, plist, bootedOut: loaded, removedPlist };
+}
+
+// ── Planner service ─────────────────────────────────────────────────────────
+
+export interface PlannerStatus {
+  healthy: boolean;
+  url: string;
+  serviceId?: string;
+  protocol?: number;
+  /** The commit it runs. Null when its source is no Git checkout. */
+  commit?: string | null;
+}
+
+export interface PlannerInstallResult extends PlannerStatus {
+  plist: string;
+  /** The planner agents in the given folder that can run. */
+  agents: string[];
+  stateDir: string;
+  /** An installed planner service was stopped and replaced. */
+  replaced: boolean;
+}
+
+// The address variables of the ordinary worker don't count here, or both would want the same port.
+function resolvePlanner(opts: DaemonManagerOptions): Resolved {
+  return resolveOpts({
+    ...opts,
+    config: opts.config ?? defaultDaemonConfig({ SDD_WORKER_PORT: String(PLANNER_PORT) }),
+    stateDir: opts.stateDir ?? plannerStateDir(opts.env),
+  });
+}
+
+async function plannerHealth(r: Resolved): Promise<PlannerStatus> {
+  const url = r.config.workerUrl;
+  let body: unknown;
+  try {
+    body = await (await r.deps.fetch(`${trimBase(url)}/healthz`, { signal: AbortSignal.timeout(1_000) })).json();
+  } catch {
+    return { healthy: false, url };
   }
-  return out;
+  // An ordinary worker on this port has no service id.
+  if (!isRecord(body) || body.ok !== true || typeof body.serviceId !== "string") return { healthy: false, url };
+  return {
+    healthy: true, url, serviceId: body.serviceId,
+    ...(typeof body.protocol === "number" ? { protocol: body.protocol } : {}),
+    commit: typeof body.commit === "string" ? body.commit : null,
+  };
+}
+
+export async function plannerStatus(opts: DaemonManagerOptions = {}): Promise<PlannerStatus> {
+  return plannerHealth(resolvePlanner(opts));
+}
+
+/** Install, update or restart the planner service, and wait until it answers. Its data stays. */
+export async function installPlanner(agentsDir: string, opts: LaunchAgentOptions = {}): Promise<PlannerInstallResult> {
+  const r = resolvePlanner(opts);
+  const { paths, config, deps } = r;
+  const source = resolve(agentsDir);
+  // The service gets this PATH and leaves out an agent whose program is not on it.
+  const agents = discoverAdapters(source).filter(a => deps.which(a.binary ?? a.name) !== null).map(a => a.name);
+  if (agents.length === 0) throw new Error(`no planner agents in ${source} with their program on PATH`);
+  const bunBin = absoluteBin(r, r.bunBin);
+  return withLifecycleLock(r, async () => {
+    const dir = launchAgentsDirOf(opts);
+    await deps.fs.mkdir(paths.logDir, 0o700);
+    await deps.fs.mkdir(dir, 0o755);
+    const plist = plistPath(dir, PLANNER_LAUNCH_AGENT_LABEL);
+    const path = opts.path ?? r.env.PATH;
+    await deps.fs.writeFile(plist, renderPlist({
+      label: PLANNER_LAUNCH_AGENT_LABEL,
+      programArguments: [...workerArgv(bunBin, r.workerEntryPath), "--planner", paths.stateDir],
+      // Only these. A codex command can read its environment, so no token or API key goes in here.
+      env: {
+        ...workerDaemonEnv({ host: config.host, workerPort: config.workerPort }),
+        SDD_ADAPTER_DIRS: source,
+        ...(path !== undefined ? { PATH: path } : {}),
+      },
+      logPath: paths.workerLog,
+      workingDirectory: paths.stateDir,
+    }), 0o600);
+    const { replaced } = await loadAgent(r, PLANNER_LAUNCH_AGENT_LABEL, plist);
+    const deadline = deps.now() + r.healthTimeoutMs;
+    let status = await plannerHealth(r);
+    while (!status.healthy) {
+      if (deps.now() >= deadline) {
+        throw new Error(`installed, but no planner service answers at ${config.workerUrl} after ${r.healthTimeoutMs}ms; see ${paths.workerLog}`);
+      }
+      await deps.sleep(r.healthPollMs);
+      status = await plannerHealth(r);
+    }
+    return { ...status, plist, agents, stateDir: paths.stateDir, replaced: replaced.length > 0 };
+  });
+}
+
+/** Stop the planner service and remove its job. Its data stays for the next install. */
+export async function uninstallPlanner(opts: LaunchAgentOptions = {}): Promise<LaunchAgentUninstallEntry> {
+  const r = resolvePlanner(opts);
+  return withLifecycleLock(r, () => removeAgent(r, PLANNER_LAUNCH_AGENT_LABEL, launchAgentsDirOf(opts)));
 }

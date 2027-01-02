@@ -18,6 +18,7 @@ import { createResultTool } from "../tools/result.ts";
  *   sdd route [--account <name>] [--profile <name>] [--task default|review|code|spec] [--exclude a,b] [--panel [N]] [--commit] [--candidates a,b] [--model <name>] [--kind <kind>] [--allow-metered] [--refresh] [--json]
  *   sdd preflight
  *   sdd daemon start|stop|status|install|uninstall|check-mcp [--json]
+ *   sdd planner install <agents folder> | status | uninstall [--json]
  *   sdd session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
  *   sdd session status <sessionId> [--json]
  *   sdd session close <sessionId> [--json]
@@ -37,13 +38,17 @@ import { checkMcpEndpoint, type McpCheckResult } from "../daemon/http-api.ts";
 import {
   daemonStatus,
   installLaunchAgents,
+  installPlanner,
+  plannerStatus,
   startDaemon,
   stopDaemon,
   uninstallLaunchAgents,
+  uninstallPlanner,
   type DaemonManagerStatus,
   type DaemonProcessState,
   type LaunchAgentInstallResult,
   type LaunchAgentUninstallEntry,
+  type PlannerStatus,
   type StartDaemonResult,
   type StopDaemonResult,
 } from "../daemon/manager.ts";
@@ -110,6 +115,8 @@ Commands:
   preflight                    Check video-pipeline binaries (yt-dlp, mlx_whisper, ffmpeg, uv)
   daemon start|stop|status|install|uninstall|check-mcp [--json]
                                Manage the standalone sdd daemon, LaunchAgents, and HTTP /mcp health
+  planner install <agents folder> | status | uninstall [--json]
+                               Manage the planner service of o3b, a second worker; install again to update or restart it
   session turn <sessionId> <prompt> [--account <name>] [--adapter auto|claude|codex|agy] [--profile <name>] [--cwd <dir>] [--model <m>] [--effort <e>] [--on-quota fail|wait|fallback] [--handoff] [--json]
                                Run a durable session turn through the running sdd daemon
   session status <sessionId> [--json]
@@ -414,6 +421,9 @@ export interface DaemonCliDeps {
   daemonStatus: typeof daemonStatus;
   installLaunchAgents: typeof installLaunchAgents;
   uninstallLaunchAgents: typeof uninstallLaunchAgents;
+  installPlanner: typeof installPlanner;
+  plannerStatus: typeof plannerStatus;
+  uninstallPlanner: typeof uninstallPlanner;
   defaultDaemonConfig: typeof defaultDaemonConfig;
   probeDaemonHealth: typeof probeDaemonHealth;
   createDaemonClient: typeof createDaemonClient;
@@ -431,6 +441,9 @@ const DEFAULT_DAEMON_CLI_DEPS: DaemonCliDeps = {
   daemonStatus,
   installLaunchAgents,
   uninstallLaunchAgents,
+  installPlanner,
+  plannerStatus,
+  uninstallPlanner,
   defaultDaemonConfig,
   probeDaemonHealth,
   createDaemonClient,
@@ -722,11 +735,22 @@ function formatDaemonInstall(result: LaunchAgentInstallResult, workerUrl: string
 }
 
 function formatDaemonUninstall(entries: LaunchAgentUninstallEntry[]): string {
-  const lines: string[] = ["sdd daemon: uninstalled LaunchAgents"];
-  for (const e of entries) {
-    lines.push(`  ${e.label}: ${e.bootedOut ? "booted out" : "not loaded"}, ${e.removedPlist ? "plist removed" : "no plist"}`);
-  }
-  return lines.join("\n");
+  return ["sdd daemon: uninstalled LaunchAgents", ...entries.map(formatRemovedAgent)].join("\n");
+}
+
+function formatRemovedAgent(e: LaunchAgentUninstallEntry): string {
+  return `  ${e.label}: ${e.bootedOut ? "booted out" : "not loaded"}, ${e.removedPlist ? "plist removed" : "no plist"}`;
+}
+
+function formatPlannerStatus(status: PlannerStatus): string {
+  if (!status.healthy) return `sdd planner: no planner service answers at ${status.url}`;
+  return [
+    "sdd planner: healthy",
+    `  URL:       ${status.url}`,
+    `  Protocol:  ${status.protocol ?? "-"}`,
+    `  Service:   ${status.serviceId ?? "-"}`,
+    `  Commit:    ${status.commit ?? "unknown"}`,
+  ].join("\n");
 }
 
 function formatDaemonCheckMcp(result: McpCheckResult): string {
@@ -862,6 +886,41 @@ async function handleDaemonCommand(args: readonly string[], deps: DaemonCliDeps,
     return 0;
   } catch (err) {
     io.stderr(`sdd daemon ${subcommand}: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+async function handlePlannerCommand(args: readonly string[], deps: DaemonCliDeps, io: CliIo): Promise<number> {
+  const json = args.includes("--json");
+  const [sub, ...rest] = args.filter(a => a !== "--json");
+  const folder = sub === "install" ? rest.shift() : undefined;
+  if (!["install", "status", "uninstall"].includes(sub ?? "") || rest.length > 0
+    || (sub === "install" && (!folder || folder.startsWith("-")))) {
+    io.stderr("sdd planner: expected install <agents folder> | status | uninstall [--json]\n");
+    return 2;
+  }
+  const print = (value: unknown, text: string) => io.stdout(`${json ? JSON.stringify(value, null, 2) : text}\n`);
+  try {
+    if (folder) {
+      const result = await deps.installPlanner(folder);
+      print(result, [
+        formatPlannerStatus(result),
+        `  Agents:    ${result.agents.join(", ")}`,
+        `  Data:      ${result.stateDir}`,
+        `  Job file:  ${result.plist}${result.replaced ? " (replaced)" : ""}`,
+      ].join("\n"));
+      return 0;
+    }
+    if (sub === "status") {
+      const status = await deps.plannerStatus();
+      print(status, formatPlannerStatus(status));
+      return status.healthy ? 0 : 1;
+    }
+    const entry = await deps.uninstallPlanner();
+    print(entry, `sdd planner: uninstalled, its data stays\n${formatRemovedAgent(entry)}`);
+    return 0;
+  } catch (err) {
+    io.stderr(`sdd planner ${sub}: ${errorMessage(err)}\n`);
     return 1;
   }
 }
@@ -1004,6 +1063,10 @@ export async function runCliCommand(
 
   if (cmd === "daemon") {
     return handleDaemonCommand(rest, daemonDeps, io);
+  }
+
+  if (cmd === "planner") {
+    return handlePlannerCommand(rest, daemonDeps, io);
   }
 
   if (cmd === "session") {

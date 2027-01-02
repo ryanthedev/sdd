@@ -643,6 +643,29 @@ Addresses can be overridden through the environment, and nothing widens the host
 
 
 
+### Planner service
+
+o3b plans with jobs that must survive a restart of the worker. They run in a second worker, so the ordinary one keeps its name, port, data and routes.
+
+| Command | Effect |
+|---|---|
+| `sdd planner install <agents folder>` | Install the `dev.ryanthedev.sdd.planner` LaunchAgent and wait until the service answers |
+| `sdd planner status` | Show URL, protocol number, service ID and commit. Exit 1 when it does not answer |
+| `sdd planner uninstall` | Stop the service and remove the LaunchAgent. Its data stays |
+
+Every subcommand takes `--json`.
+
+- **Address.** `http://127.0.0.1:9081`. `SDD_DAEMON_HOST` and `SDD_WORKER_PORT` do not change it.
+- **Agents.** The folder holds [custom adapters](#custom-adapters-and-development). Install lists the ones whose program is on your `PATH` and refuses a folder without any. The service reads the folder at every start, so keep it in place.
+- **Data.** `~/.local/state/sdd-planner` (or `sdd-planner` under `XDG_STATE_HOME`): `planner.db`, job history, ledger, cooldowns and `logs/worker.log`. `sdd usage` and `sdd status` do not show planner jobs.
+- **Start.** launchd starts the service at your login, so after a boot it starts once you have logged in. It also starts it again after a crash.
+- **Update or restart.** Update this checkout, then run `sdd planner install <agents folder>` again. The database and the service ID stay. A job that runs at that moment is stopped, and the service does not launch it again.
+- **One service per folder.** The service holds a lock on `service.lock`. A second one on the same folder exits with an error.
+- **Environment.** The LaunchAgent sets only the address, the agents folder and `PATH`. Tokens and API keys of the installing shell are not copied, because a harness can read its environment. Agents use your normal login.
+- **Routes.** It serves the durable dispatch routes below. Session and wake routes answer `503`, and it does not poll quotas. The ordinary worker does those.
+
+`GET /healthz` on a worker with durable dispatch also gives `protocol`, `serviceId` and `commit`. The commit is the one the process started from, or `null` when the source is not a Git checkout.
+
 ### Local HTTP API (`/v1`) and `SddHttpClient`
 
 The worker also serves a local HTTP/JSON API at `http://127.0.0.1:9080/v1/` (`src/daemon/http-api.ts`) on the same port. It is for callers that are not MCP clients: Omni Floor, theGrid, and scripts. Every route delegates to the same code the MCP tools run (`runGate`, the `decide`, `dispatch`, `ensemble`, `wait`, `cancel` and `list_jobs` tools, and the session store). It never reimplements them.
@@ -682,7 +705,7 @@ Dispatch and ensemble reject missing or relative `cwd` with HTTP 400. Forward th
 
 **Durable structured jobs on a dedicated worker**
 
-An embedded worker can opt in with `createRuntime({ jobStoreOptions: { durablePath } })`. Give it an absolute file path in its own private directory. The normal daemon leaves these routes off. Use one worker per database. Preserve the database and its journal together. The database retains job keys, request digests, adapter names, job IDs, structured results and cancellation records. It has no automatic deletion policy.
+The [planner service](#planner-service) offers these routes. An embedded worker can opt in with `createRuntime({ jobStoreOptions: { durablePath } })`. Give it an absolute file path in its own private directory. The normal daemon leaves these routes off. Use one worker per database. Preserve the database and its journal together. The database retains job keys, request digests, adapter names, job IDs, structured results and cancellation records. It has no automatic deletion policy.
 
 1. `GET /v1/dispatches` returns `protocol` 2, the persistent `serviceId` and the installed adapters, including custom ones. Protocol 1 required `readOnly`, so a client must refuse a number it does not know. Save the ID alongside each key. A new database has a new ID even if the worker reuses a port.
 2. `POST /v1/dispatches/:service/:key` accepts `adapter`, `model`, `prompt`, absolute `cwd`, `timeoutMs` and `outputSchema`. Optional fields are `effort` and `waitTimeoutMs`. Choose one adapter explicitly, built-in or [custom](#custom-adapters-and-development). SDD adds no permission limits here either. A caller that needs them names a custom adapter that passes the harness its own flags. A request with `readOnly` gets `400 read_only_removed` and leaves the key unused. The worker reserves the request before admission and binds a job ID before launch. A repeat with the same inputs returns the recorded outcome. Different inputs conflict. Changing the wait limit alone has no effect on identity.

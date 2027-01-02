@@ -1,16 +1,19 @@
+import { basename, join } from "node:path";
+import { parseArgs } from "node:util";
 import { openStateDb, stateDbPath } from "../lib/state-db.ts";
 import { createSessionStore, startQuotaPoller } from "./local-state.ts";
 import { defaultAccountsConfigPath } from "../lib/accounts.ts";
 import { defaultCooldownPath } from "../lib/cooldown.ts";
 import { defaultQuotaSamplesPath, defaultRouteHistoryPath, defaultRouterConfigPath } from "../lib/credit-policy.ts";
 import { defaultJobHistoryPath } from "../lib/job-history.ts";
-import { appendLedger } from "../lib/ledger.ts";
+import { appendLedger, ledgerPath } from "../lib/ledger.ts";
 import { log } from "../lib/log.ts";
 import { defaultPidRegistryPath } from "../lib/pid-registry.ts";
 import { readVersion } from "../register.ts";
 import { defaultPluginDirs } from "../lib/plugins.ts";
 import { createRuntime } from "../tools/runtime.ts";
 import { DAEMON_SERVICE_NAMES, defaultDaemonConfig, hostUrl } from "./client.ts";
+import { defaultTryLock } from "./manager.ts";
 import { createRuntimeExecutor, type DaemonExecutor } from "./executor.ts";
 import { WakeOutbox } from "./wakes.ts";
 import { localHeaders, createHttpApiHandler, HTTP_API_PREFIX, remoteClientRefused, type HttpApiDeps } from "./http-api.ts";
@@ -33,6 +36,19 @@ export interface HealthzBody {
   ok: true;
   version: string;
   services: string[];
+  /** Only a worker with durable dispatch names these. */
+  protocol?: number;
+  serviceId?: string;
+  /** The commit this process started from. Null when its source is no Git checkout. */
+  commit?: string | null;
+}
+
+/** Same number as `GET /v1/dispatches` gives. A test holds the two together. */
+export const DURABLE_PROTOCOL = 2;
+
+function sourceCommit(): string | null {
+  const git = Bun.spawnSync(["git", "-C", import.meta.dir, "rev-parse", "HEAD"], { stderr: "ignore" });
+  return git.success ? git.stdout.toString().trim() : null;
 }
 
 /** Where the worker learns a request's peer address. `Bun.Server` satisfies it as-is. */
@@ -79,8 +95,16 @@ function isApiPath(request: Request): boolean {
 /** Build the fetch handler serving `/healthz`, and (with `opts.api`) `/v1/*` and `/mcp`. */
 export function createWorkerFetch(opts: WorkerOptions, version: string): WorkerFetch {
   const services = DAEMON_SERVICE_NAMES;
-  const health: HealthzBody = { ok: true, version, services: [...services] };
-  const httpApi = opts.api ? createHttpApiHandler({ version, services, ...opts.api }) : null;
+  const durable = opts.api?.runtime.jobStore.durable;
+  const health: HealthzBody = {
+    ok: true, version, services: [...services],
+    ...(durable && {
+      // A planner service has no session database behind it.
+      services: opts.api?.daemon ? [...services] : [],
+      protocol: DURABLE_PROTOCOL, serviceId: durable.serviceId, commit: sourceCommit(),
+    }),
+  };
+  const httpApi = opts.api ? createHttpApiHandler({ version, services: health.services, ...opts.api }) : null;
 
   return async (request, peer) => {
     if (request.method === "GET" && new URL(request.url).pathname === "/healthz") {
@@ -170,25 +194,36 @@ export async function startStandaloneWorker(opts: WorkerOptions & { api: HttpApi
   }
 }
 
-export async function runWorker(): Promise<void> {
+/** The ordinary worker, or with `plannerDir` the planner service, which keeps all its state in that folder. */
+export async function runWorker(plannerDir?: string): Promise<void> {
   const cfg = defaultDaemonConfig();
-  const cooldownPath = defaultCooldownPath();
+  // Held until this process ends, however it ends. Two services on one database would each miss the other's jobs.
+  if (plannerDir !== undefined && !defaultTryLock(join(plannerDir, "service.lock"))) {
+    throw new Error(`another planner service uses ${plannerDir}`);
+  }
+  const own = (path: string) => plannerDir === undefined ? path : join(plannerDir, basename(path));
+  const ledger = own(ledgerPath());
+  const cooldownPath = own(defaultCooldownPath());
   const runtime = createRuntime({
     accountsConfigPath: defaultAccountsConfigPath(),
     pluginDirs: defaultPluginDirs(),
     cooldownPath,
-    quotaSamplesPath: defaultQuotaSamplesPath(),
-    routeHistoryPath: defaultRouteHistoryPath(),
+    ledgerPath: ledger,
+    quotaSamplesPath: own(defaultQuotaSamplesPath()),
+    routeHistoryPath: own(defaultRouteHistoryPath()),
     routerConfigPath: defaultRouterConfigPath(),
     jobStoreOptions: {
-      ledger: (entry) => appendLedger(entry),
-      pidRegistryPath: defaultPidRegistryPath(),
-      historyPath: defaultJobHistoryPath(),
+      ...(plannerDir !== undefined ? { durablePath: join(plannerDir, "planner.db") } : {}),
+      ledger: (entry) => appendLedger(entry, ledger),
+      pidRegistryPath: own(defaultPidRegistryPath()),
+      historyPath: own(defaultJobHistoryPath()),
       cooldownPath,
     },
   });
   const exec = createRuntimeExecutor(runtime);
-  const worker = await startStandaloneWorker({ exec, config: cfg, api: { runtime } });
+  // Sessions, wakes and quota polls stay with the ordinary worker.
+  const start = plannerDir === undefined ? startStandaloneWorker : startWorker;
+  const worker = await start({ exec, config: cfg, api: { runtime } });
   log(`sdd daemon worker listening on ${worker.url}`);
   log(describeApiReach(worker.hostname, worker.port));
 
@@ -219,7 +254,9 @@ export async function runWorker(): Promise<void> {
 }
 
 if (import.meta.main) {
-  runWorker().catch((e: unknown) => {
+  // Strict, so a planner without its folder can't start as a second ordinary worker.
+  const { planner } = parseArgs({ options: { planner: { type: "string" } } }).values;
+  runWorker(planner).catch((e: unknown) => {
     log("worker failed to start:", e instanceof Error ? e.stack ?? e.message : String(e));
     process.exit(1);
   });

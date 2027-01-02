@@ -724,3 +724,48 @@ test("retired commands fail explicitly without contacting a daemon", async () =>
     expect(result.stderr).toContain("unsupported");
   }
 });
+
+describe("sdd planner CLI", () => {
+  const status = { healthy: true, url: "http://127.0.0.1:9081", serviceId: "svc-1", protocol: 2, commit: "abc" };
+
+  test("install passes the agents folder on and shows what runs", async () => {
+    const folders: string[] = [];
+    const result = { ...status, plist: "/la/planner.plist", agents: ["one", "two"], stateDir: "/s/sdd-planner", replaced: true };
+    const daemon: Partial<DaemonCliDeps> = { installPlanner: async folder => { folders.push(folder); return result; } };
+    const human = await runCliInProcess(["planner", "install", "/repo/planner-agents"], daemon);
+    expect(human.code).toBe(0);
+    for (const part of ["healthy", "9081", "svc-1", "abc", "one, two", "/s/sdd-planner", "(replaced)"]) expect(human.stdout).toContain(part);
+    const json = await runCliInProcess(["planner", "install", "/repo/planner-agents", "--json"], daemon);
+    expect(JSON.parse(json.stdout)).toEqual(result);
+    expect(folders).toEqual(["/repo/planner-agents", "/repo/planner-agents"]);
+  });
+
+  test("status exits 1 when no planner service answers, and a failed install says why", async () => {
+    const up = await runCliInProcess(["planner", "status", "--json"], { plannerStatus: async () => status });
+    expect(up.code).toBe(0);
+    expect(JSON.parse(up.stdout)).toEqual(status);
+    const down = await runCliInProcess(["planner", "status"], { plannerStatus: async () => ({ healthy: false, url: status.url }) });
+    expect(down.code).toBe(1);
+    expect(down.stdout).toContain(`no planner service answers at ${status.url}`);
+    const failed = await runCliInProcess(["planner", "install", "/x"], { installPlanner: async () => { throw new Error("no planner agents in /x"); } });
+    expect(failed).toMatchObject({ code: 1, stderr: "sdd planner install: no planner agents in /x\n" });
+  });
+
+  test("uninstall removes the planner only", async () => {
+    const entry = { label: "dev.ryanthedev.sdd.planner", plist: "/la/planner.plist", bootedOut: true, removedPlist: true };
+    const res = await runCliInProcess(["planner", "uninstall"], {
+      uninstallPlanner: async () => entry,
+      uninstallLaunchAgents: async () => { throw new Error("the ordinary worker"); },
+    });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("dev.ryanthedev.sdd.planner: booted out, plist removed");
+  });
+
+  test("anything else is a usage error that calls nothing", async () => {
+    const fail = async (): Promise<never> => { throw new Error("must not be called"); };
+    const daemon = { installPlanner: fail, plannerStatus: fail, uninstallPlanner: fail };
+    for (const args of [[], ["install"], ["install", "--force"], ["install", "/a", "/b"], ["status", "x"], ["stop"]]) {
+      expect(await runCliInProcess(["planner", ...args], daemon)).toMatchObject({ code: 2, stdout: "" });
+    }
+  });
+});
