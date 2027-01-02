@@ -1,7 +1,7 @@
 import { constants, Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, lstatSync, openSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Job } from "../types.ts";
 
 const tables = {
@@ -28,8 +28,12 @@ function checkHistory(db: Database) {
 // whose owner died are all insufficient evidence to start a second child.
 export class DurableDispatches {
   readonly serviceId: string;
-  constructor(private readonly path: string) {
-    if (!isAbsolute(path)) throw Error("Durable dispatch needs an absolute database path");
+  private readonly path: string;
+  constructor(location: string) {
+    if (!isAbsolute(location)) throw Error("Durable dispatch needs an absolute database path");
+    // SQLite refuses a link anywhere in the path, and on a Mac /tmp and /var are links. Links on the way to the
+    // folder are followed once, so the check and every open name the same file. The file itself may not be a link.
+    const path = this.path = join(realpathSync(dirname(location)), basename(location));
     let fresh = false;
     try { closeSync(openSync(path, "wx", 0o600)); fresh = true; }
     catch (e) {

@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { linkSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHttpApiHandler } from "../src/daemon/http-api.ts";
+import { DurableDispatches } from "../src/lib/durable-dispatch.ts";
 import { createRuntime, type Runtime } from "../src/tools/runtime.ts";
 
 const roots: string[] = [], runtimes: Runtime[] = [];
@@ -125,4 +126,50 @@ test("a refusal persists and a request for another service, invalid schema or wr
   expect(refused).toMatchObject({ status: "failed", adapter: "missing" });
   expect(await restart()(path)).toEqual(refused);
   expect(counts()).toBe(0);
+});
+
+// A real folder with a link beside it, so the result does not depend on where the temporary folder is.
+function linkedFolder() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sdd-link-")));
+  roots.push(root);
+  const real = join(root, "real"), link = join(root, "link");
+  mkdirSync(join(real, "data"), { recursive: true });
+  symlinkSync(real, link);
+  return { real: join(real, "data"), linked: join(link, "data"), link };
+}
+
+test("a database below a linked folder opens, and is the same database as on the real path", () => {
+  const { real, linked } = linkedFolder();
+  const first = new DurableDispatches(join(linked, "dispatch.db"));
+  expect(first.claim("trial", { adapter: "sample" })).toBe("claimed");
+  for (const folder of [linked, real]) {
+    const again = new DurableDispatches(join(folder, "dispatch.db"));
+    expect(again.serviceId).toBe(first.serviceId);
+    expect(again.claim("trial", { adapter: "sample" })).toBe("existing");
+  }
+});
+
+test("a database file that is itself a link is refused, on a real and on a linked path", () => {
+  const { real, linked } = linkedFolder();
+  new DurableDispatches(join(real, "dispatch.db"));
+  symlinkSync(join(real, "dispatch.db"), join(real, "symbolic.db"));
+  symlinkSync(join(real, "absent.db"), join(real, "dangling.db"));
+  for (const folder of [real, linked]) for (const name of ["symbolic.db", "dangling.db"]) {
+    expect(() => new DurableDispatches(join(folder, name))).toThrow(/without links/);
+  }
+  expect(existsSync(join(real, "absent.db"))).toBe(false);
+  linkSync(join(real, "dispatch.db"), join(real, "hard.db"));
+  expect(() => new DurableDispatches(join(linked, "hard.db"))).toThrow(/without links/);
+});
+
+test("a running service refuses a database file replaced by a link, and ignores a folder link that moves", () => {
+  const { real, linked, link } = linkedFolder();
+  const service = new DurableDispatches(join(linked, "dispatch.db"));
+  service.stop("before");
+  rmSync(link);
+  symlinkSync(join(real, "missing"), link);
+  expect(service.read("before")?.stopped).toBe(1);
+  renameSync(join(real, "dispatch.db"), join(real, "moved.db"));
+  symlinkSync(join(real, "moved.db"), join(real, "dispatch.db"));
+  expect(() => service.read("before")).toThrow(/unable to open/);
 });
