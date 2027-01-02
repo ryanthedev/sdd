@@ -96,6 +96,8 @@ export interface DispatchOpts {
   callerDepth?: number;
   /** Store-local retry key for a single dispatch request. */
   idempotencyKey?: string;
+  /** Only the durable HTTP route can reserve this key before submission. */
+  durableKey?: string;
   cwd?: string;
   timeoutMs?: number;
   readOnly?: boolean;

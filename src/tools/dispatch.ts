@@ -241,7 +241,7 @@ function supportingTargets(adapters: readonly Adapter[], wanted: readonly MediaM
 
 export function createDispatchTool(
   rt: Runtime,
-  { callerDepth, idempotencyKey }: Pick<DispatchOpts, "callerDepth" | "idempotencyKey"> = {},
+  { callerDepth, idempotencyKey, durableKey }: Pick<DispatchOpts, "callerDepth" | "idempotencyKey" | "durableKey"> = {},
 ): ToolModule<typeof inputShape> {
   return {
     name,
@@ -527,6 +527,7 @@ export function createDispatchTool(
         ...(args.params !== undefined ? { params: args.params } : {}),
         ...(callerDepth !== undefined ? { callerDepth } : {}),
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+        ...(durableKey !== undefined ? { durableKey } : {}),
         ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         ...(resolved.model !== undefined ? { model: resolved.model } : {}),

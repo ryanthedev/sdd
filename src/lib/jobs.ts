@@ -39,6 +39,7 @@ import { recordCooldown } from "./cooldown.ts";
 import { classifyFailure } from "./error-classify.ts";
 import { newJobId } from "./ids.ts";
 import { appendJobHistory, loadJobHistory } from "./job-history.ts";
+import { DurableDispatches } from "./durable-dispatch.ts";
 import type { LedgerInput } from "./ledger.ts";
 import { log } from "./log.ts";
 import { reapOrphanedPids, registerActivePid, unregisterActivePid } from "./pid-registry.ts";
@@ -250,6 +251,8 @@ export function buildChildEnv(
 
 /** Tunables for a JobStore instance. All optional; sane defaults for production. */
 export interface JobStoreOptions {
+  /** Enable durable structured requests on this worker only. */
+  durablePath?: string;
   /** Synchronous, once per new dispatch. Throw to veto before spawn. */
   admit?: (request: { id: string; adapter: WorkUnit; prompt: string; opts: DispatchOpts }) => void;
   /** Safe to release a hold only after a confirmed write or a failed pre-spawn setup. */
@@ -363,6 +366,7 @@ function fingerprint(adapter: WorkUnit, prompt: string, opts: DispatchOpts): str
 }
 
 export class JobStore {
+  readonly durable?: DurableDispatches;
   readonly instanceId = randomUUID();
   readonly #admit: JobStoreOptions["admit"];
   readonly #onSettle: JobStoreOptions["onSettle"];
@@ -393,6 +397,7 @@ export class JobStore {
   #shutdownPromise?: Promise<void>;
 
   constructor(opts: JobStoreOptions = {}) {
+    if (opts.durablePath !== undefined) this.durable = new DurableDispatches(opts.durablePath);
     this.#admit = opts.admit;
     this.#onSettle = opts.onSettle;
     this.#eventCapacity = opts.eventBufferSize ?? 500;
@@ -557,6 +562,10 @@ export class JobStore {
       this.#admit?.({ id, adapter, prompt, opts: effectiveOpts });
       admitted = this.#admit !== undefined;
       this.#openLogPath(job.logPath);
+      if (opts.durableKey !== undefined) {
+        if (!this.durable) throw Error("Durable dispatch not configured");
+        this.durable.attach(opts.durableKey, id, adapter.name);
+      }
       this.#spawnAndTrack(job, adapter, argv, effectiveOpts, currentDepth + 1, account, worktree);
     } catch (e) {
       if (admitted) {
@@ -940,6 +949,13 @@ export class JobStore {
           recordCooldown(tracked.poolKey, job.result.summary, undefined, this.#cooldownPath);
         }
         job.finishedAt = Date.now();
+        if (tracked.opts.durableKey !== undefined) {
+          try { this.durable!.finish(tracked.opts.durableKey, job); }
+          catch (e) {
+            // Durable callers read only the journal. Without a receipt they keep the key unresolved.
+            log(`Job ${id} has no confirmed durable result: ${errMessage(e)}`);
+          }
+        }
         const confirmed = this.#record(tracked); // ledger line + usage, on EVERY terminal state; never throws
         this.#notifySettle(job, confirmed);
         if (this.#historyPath) appendJobHistory(this.#historyPath, job);

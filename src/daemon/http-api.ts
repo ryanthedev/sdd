@@ -301,6 +301,18 @@ export const dispatchRequestSchema = z
   });
 export type DispatchRequest = z.output<typeof dispatchRequestSchema>;
 
+const durableRequest = z.strictObject({
+  adapter: dispatchInputShape.adapter.refine(name => name !== "auto"),
+  cwd: absoluteCwd,
+  model: dispatchInputShape.model.unwrap(),
+  effort: dispatchInputShape.effort,
+  prompt: dispatchInputShape.prompt,
+  timeoutMs: dispatchInputShape.timeoutMs.unwrap(),
+  readOnly: z.literal(true),
+  outputSchema: dispatchInputShape.outputSchema.unwrap(),
+  waitTimeoutMs: dispatchRequestSchema.shape.waitTimeoutMs,
+});
+
 export const ensembleRequestSchema = z.object({ ...ensembleInputShape, cwd: absoluteCwd, callerDepth: dispatchRequestSchema.shape.callerDepth }).strict();
 export type EnsembleRequest = z.output<typeof ensembleRequestSchema>;
 
@@ -1134,6 +1146,72 @@ export function createHttpApiHandler(deps: HttpApiDeps): HttpApiHandler {
     compileRoute("/v1/workflows/:id/signal", { POST: unsupported }),
   ];
 
+  const journal = rt.jobStore.durable;
+  if (journal) {
+    const { serviceId } = journal;
+    const scope = (ctx: RouteContext) => {
+      refuseQuery(ctx);
+      if (param(ctx, "service") !== serviceId) throw new HttpError(409, "wrong_service", "Dispatch service changed");
+      return param(ctx, "key");
+    };
+    const report = (key: string) => {
+      const row = journal.read(key);
+      const base = { ok: true, serviceId, key, adapter: row?.adapter, jobId: row?.jobId };
+      if (row?.stopped && (!row.jobId || row.result)) return json(200, { ...base, status: "cancelled" });
+      if (row?.result) {
+        const result = JSON.parse(row.result);
+        if (result.status === "failed") result.reason = sanitizeErrorText(result.reason);
+        return json(200, { ...result, ...base });
+      }
+      if (row?.jobId && rt.jobStore.get(row.jobId)?.state === "running") return json(202, { ...base, status: "running" });
+      return json(200, { ...base, status: "unknown" });
+    };
+    routes.push(
+      compileRoute("/v1/dispatches", { GET: async ctx => {
+        refuseQuery(ctx);
+        const adapters = listAdapters(rt).filter(a => a.supportsReadOnly && binaryPresent(a.binary ?? a.name)).map(a => a.name);
+        return json(200, { ok: true, serviceId, protocol: 1, adapters });
+      } }),
+      compileRoute("/v1/dispatches/:service/:key", {
+        GET: async ctx => report(scope(ctx)),
+        POST: async ctx => {
+          const key = scope(ctx);
+          const { waitTimeoutMs, ...args } = parseWith(durableRequest, await body(ctx));
+          const reserved = journal.claim(key, args);
+          if (reserved === "conflict") throw new HttpError(409, "idempotency_conflict", "Different request for this key");
+          if (reserved === "claimed") {
+            try {
+              if (!listAdapters(rt).some(a => a.name === args.adapter && a.supportsReadOnly)) {
+                throw Error("Requested read-only adapter is unavailable");
+              }
+              const tool = createDispatchTool(rt, { durableKey: key });
+              const reply = await tool.handler(args);
+              if (reply.isError) journal.refuse(key, sanitizeErrorText(textOf(reply)));
+            } catch (error) {
+              journal.refuse(key, sanitizeErrorText(String(error)));
+            }
+          }
+          const row = journal.read(key);
+          if (waitTimeoutMs && row?.jobId && !row.result && !row.stopped && rt.jobStore.get(row.jobId)?.state === "running") {
+            await rt.jobStore.wait([row.jobId], waitTimeoutMs, "all", ctx.request.signal);
+          }
+          return report(key);
+        },
+      }),
+      compileRoute("/v1/dispatches/:service/:key/cancel", { POST: async ctx => {
+        const key = scope(ctx);
+        parseWith(z.strictObject({}), await body(ctx));
+        journal.stop(key);
+        const row = journal.read(key)!;
+        if (row.jobId && !row.result && rt.jobStore.get(row.jobId)?.state === "running") {
+          await rt.jobStore.cancel(row.jobId);
+        }
+        // A missing process after a restart is not proof of a successful stop.
+        const final = journal.read(key)!;
+        return json(200, { ok: true, serviceId, key, cancelled: !final.jobId || final.result !== null });
+      } }),
+    );
+  }
   const endpoints: HttpApiEndpoint[] = routes.flatMap((r) => allowedMethods(r).map((method) => ({ method, path: r.path })));
 
   async function route(request: Request, url: URL, peer?: HttpPeer): Promise<Response> {
